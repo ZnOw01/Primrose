@@ -45,6 +45,7 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/native_tensor_programs.h"
 
 namespace Tegra::Engines {
 
@@ -399,6 +400,11 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
             [&](u64 address, u32 payload, u32 flags) {
                 const bool four_words = (flags >> 30) == 0;
                 if (!memory_manager.IsFullyMappedRange(address, four_words ? 16 : sizeof(payload))) return false;
+                if (const auto device = memory_manager.GpuToCpuAddress(address);
+                    device && (flags & ((1U << 26) | (1U << 19)))) {
+                    Tegra::Nx2SemaphoreWaiters::Get().Note(
+                        *device, payload, Tegra::Nx2SemaphoreWaiters::Event::Queued);
+                }
                 if (flags & (1U << 26)) {
                     rasterizer->SignalFence([this, address, payload, flags] {
                         const u32 value = ReduceSemaphore((flags >> 20) & 7, (flags >> 24) & 1,
@@ -940,13 +946,12 @@ bool KeplerCompute::EmulatesNativeTensorPrograms() const {
         return dlss_chain.failure == VideoCore::GameDlssReason::None &&
                GameDlssBlocker() == VideoCore::GameDlssReason::None;
     }
-    // Donkey Kong Bananza's programs are emulated: rejected, they write nothing and the screen is
-    // purple from its mode select on. Ocarina of Time's end-of-frame network is emulated in the
-    // compact form (UsesCompactTensorPrograms). Other titles keep the upscale stand-in (emulating
-    // title 4's network takes the host driver minutes to compile). Chosen per title, not per
-    // dispatch: the shader cache keeps the result of a program's first dispatch.
-    constexpr u64 DonkeyKongBananzaProgramId = 0x040074A01BF12000ULL;
-    return Settings::GetCurrentProgramID() == DonkeyKongBananzaProgramId ||
+    // The titles VideoCommon::LowersNativeTensorPrograms names; the compact ones only in the
+    // compact form (UsesCompactTensorPrograms). Other titles keep the upscale stand-in. Chosen per
+    // title, not per dispatch: the shader cache keeps the result of a program's first dispatch.
+    const u64 program_id = Settings::GetCurrentProgramID();
+    return (VideoCommon::LowersNativeTensorPrograms(program_id) &&
+            !VideoCommon::UsesCompactNativeTensorPrograms(program_id)) ||
            UsesCompactTensorPrograms();
 }
 
@@ -955,8 +960,8 @@ bool KeplerCompute::UsesCompactTensorPrograms() const {
     // stand-in blits the network's input instead, which leaves the frame flat and far too bright
     // (Kokiri Forest median luma ~0.29 against ~0.10 with the network). The compact form calls a
     // helper that shuffles across 32 lanes, so it needs compute shaders created 32 threads wide.
-    constexpr u64 OcarinaOfTimeProgramId = 0x0400486024DEC000ULL;
-    return !dlss_chain.active && Settings::GetCurrentProgramID() == OcarinaOfTimeProgramId &&
+    return !dlss_chain.active &&
+           VideoCommon::UsesCompactNativeTensorPrograms(Settings::GetCurrentProgramID()) &&
            rasterizer != nullptr && rasterizer->SupportsGameDlssNetwork();
 }
 
@@ -1461,6 +1466,37 @@ bool KeplerCompute::UpscaleInsteadOfNativeProgram() {
             if (input) break;
         }
     }
+    if (!have_pair && !(has_program_handles && input)) {
+        // Named slots holding images of different formats (Orchid's converting pair, from zortos293
+        // 0f9b1c31e): the output at least as large as the input, both formats ones the blit takes
+        // (else the search goes on, and the generic scan below still runs).
+        const auto blittable = [](const Texture::TICEntry& tic, bool as_input) {
+            switch (tic.format) {
+            case Texture::TextureFormat::A2B10G10R10:
+            case Texture::TextureFormat::A8B8G8R8:
+            case Texture::TextureFormat::B10G11R11:
+            case Texture::TextureFormat::R16G16B16A16:
+                return true;
+            case Texture::TextureFormat::E5B9G9R9:
+                return as_input;
+            default:
+                return false;
+            }
+        };
+        for (const auto& [from, to] : {std::pair{0x90U, 0xa0U}, {0x328U, 0x348U}, {0x60U, 0x70U}}) {
+            const auto in = image(from), out = image(to);
+            if (in && out && blittable(*in, true) && blittable(*out, false) &&
+                in->Address() != 0 && out->Address() != 0 && in->Address() != out->Address() &&
+                in->IsBlockLinear() && out->IsBlockLinear() && in->Width() >= 64 &&
+                out->Width() >= in->Width() && out->Height() >= in->Height() &&
+                out->Width() <= in->Width() * 4) {
+                input = in;
+                output = out;
+                have_pair = true;
+                break;
+            }
+        }
+    }
     if (!have_pair && !has_program_handles && !upscale_pair(input, output, false)) {
         input.reset();
         output.reset();
@@ -1486,8 +1522,30 @@ bool KeplerCompute::UpscaleInsteadOfNativeProgram() {
         }
         return false;
     };
-    if (!input || !output)
+    if (!input || !output) {
+        // Describe what was there, so a new game's pair can be told apart from its other images.
+        const auto describe = [&](u32 offset) {
+            const auto tic = image(offset);
+            return tic ? fmt::format(" +{:#x}:{:#x} {}x{} f{:#x}{}", offset, tic->Address(), tic->Width(),
+                                     tic->Height(), static_cast<u32>(tic->format.Value()),
+                                     tic->IsBlockLinear() ? "" : " pitch")
+                       : std::string{};
+        };
+        std::string reads_text, stores_text, slots_text;
+        if (has_program_handles) {
+            const auto& [reads, stores] = NativeImageHandles(regs.code_loc.Address());
+            for (const u32 read : reads) reads_text += describe(read);
+            for (const u32 store : stores) stores_text += describe(store);
+        }
+        for (u32 offset = 0x60; offset < 0x120; offset += 0x10) slots_text += describe(offset);
+        slots_text += describe(0x328) + describe(0x348);
+        static std::unordered_set<GPUVAddr> described;
+        if (described.insert(regs.code_loc.Address()).second && described.size() <= 32) {
+            LOG_INFO(HW_GPU, "Upscale fallback candidates for {:#x}: reads[{} ] stores[{} ] slots[{} ]",
+                     regs.code_loc.Address(), reads_text, stores_text, slots_text);
+        }
         return skip("no input/output image pair in the program's handles or cbuf0+0x80..0x11c");
+    }
     using RTFormat = Tegra::RenderTargetFormat;
     const auto blit_format = [](const Texture::TICEntry& tic) -> std::optional<RTFormat> {
         switch (tic.format) {

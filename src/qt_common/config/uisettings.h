@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <set>
+#include <string_view>
 #include <vector>
 #include <QByteArray>
 #include <QMetaType>
@@ -43,8 +44,6 @@ extern template class Setting<unsigned long long>;
 
 namespace UISettings {
 
-bool IsDarkTheme();
-
 struct ContextualShortcut {
     std::string keyseq;
     std::string controller_keyseq;
@@ -58,25 +57,17 @@ struct Shortcut {
     ContextualShortcut shortcut;
 };
 
-enum class Theme {
-    Default,
-    DefaultColorful,
-    Dark,
-    DarkColorful,
-    MidnightBlue,
-    MidnightBlueColorful,
+struct Theme {
+    const char* name;
+    const char* id;
+    bool dark;
+    bool branded;
 };
 
-static constexpr Theme default_theme{
-#ifdef _WIN32
-    Theme::DarkColorful
-#else
-    Theme::DefaultColorful
-#endif
-};
-
-using Themes = std::array<std::pair<const char*, const char*>, 6>;
-extern const Themes themes;
+inline constexpr char system_theme[] = "system";
+inline constexpr char default_theme[] = "default_dark";
+extern const std::array<Theme, 5> themes;
+const Theme& GetTheme(std::string_view id);
 
 struct GameDir {
     std::string path;
@@ -148,6 +139,9 @@ struct Values {
     // Unset until a tagged release or daily build first runs, then only the user changes it
     Setting<Settings::UpdateChannel> update_channel{linkage, Settings::UpdateChannel::Unset,
                                                     "update_channel", Category::UiGeneral};
+    // Which build updates and tester builds download; Auto keeps the one this build is
+    Setting<Settings::UpdateVariant> update_variant{linkage, Settings::UpdateVariant::Auto,
+                                                    "update_variant", Category::UiGeneral};
     // Tag of the release the user chose not to be reminded of
     Setting<std::string> skipped_update{linkage, {}, "skipped_update", Category::Ui};
 
@@ -166,13 +160,13 @@ struct Values {
 #endif
 
     // Discord RPC
-    Setting<bool> enable_discord_presence{linkage, false, "enable_discord_presence", Category::Ui};
+    Setting<bool> enable_discord_presence{linkage, true, "enable_discord_presence", Category::Ui};
 
     // logging
     Setting<bool> show_console{linkage, false, "showConsole", Category::Ui};
 
     // Screenshots
-    Setting<bool> enable_screenshot_save_as{linkage, true, "enable_screenshot_save_as",
+    Setting<bool> enable_screenshot_save_as{linkage, false, "enable_screenshot_save_as",
                                             Category::Screenshots};
     Setting<u32> screenshot_height{linkage, 0, "screenshot_height", Category::Screenshots};
 
@@ -239,6 +233,11 @@ struct Values {
                                              Category::UiGameList};
     /// How many stacked cards the carousel shows on each side of the centered one.
     Setting<u8> carousel_side_count{linkage, 6, "carousel_side_count", Category::UiGameList};
+    /// Widths the home screen sidebars were dragged to, in logical pixels.
+    Setting<u32, true> home_details_panel_width{
+        linkage, 340, 280, 800, "home_details_panel_width", Category::UiGameList};
+    Setting<u32, true> home_customize_panel_width{
+        linkage, 340, 280, 800, "home_customize_panel_width", Category::UiGameList};
     Setting<std::string> home_background{linkage, {}, "home_background", Category::UiGameList};
     QStringList recent_home_backgrounds;
     /// The home screen background's fill: 0 picture, 1 solid color, 2 two-color gradient.
@@ -265,6 +264,8 @@ struct Values {
 
     // Play time
     Setting<bool> show_play_time{linkage, true, "show_play_time", Category::UiGameList};
+
+    Setting<bool> show_path{linkage, true, "show_path", Category::UiGameList};
 
     // misc
     Setting<bool> show_fw_warning{linkage, true, "show_fw_warning", Category::Miscellaneous};

@@ -351,7 +351,7 @@ ConfigurePerformance::ConfigurePerformance(Performance::Platform platform_,
 
     // Launch argument | Status, one row per argument; the flag and details are in the tooltips.
     auto* const frame = new QFrame(this);
-    frame->setFrameShape(QFrame::StyledPanel);
+    frame->setObjectName(QStringLiteral("performanceOptions"));
     auto* const grid = new QGridLayout(frame);
     grid->setContentsMargins(12, 8, 12, 8);
     grid->setHorizontalSpacing(16);
@@ -368,8 +368,8 @@ ConfigurePerformance::ConfigurePerformance(Performance::Platform platform_,
     add_header(0, tr("Launch argument"));
     add_header(1, tr("Status"));
     auto* const rule = new QFrame(frame);
-    rule->setFrameShape(QFrame::HLine);
-    rule->setFrameShadow(QFrame::Sunken);
+    rule->setObjectName(QStringLiteral("performanceOptionsDivider"));
+    rule->setFixedHeight(1);
     grid->addWidget(rule, 1, 0, 1, 2);
 
     int grid_row = 2;
@@ -558,6 +558,9 @@ ConfigureGpu::ConfigureGpu(Performance::State& state,
     selector->addWidget(selector_label);
     selector->addStretch(1);
     vendor_combo = new QComboBox(this);
+    vendor_combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    vendor_combo->setMinimumContentsLength(24);
+    connect(vendor_combo, &QComboBox::currentTextChanged, vendor_combo, &QWidget::setToolTip);
     vendor_combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     vendor_combo->setToolTip(tr("Pick another vendor to compare its flags. Ticked flags of every "
                                 "vendor are saved together."));
@@ -572,6 +575,7 @@ ConfigureGpu::ConfigureGpu(Performance::State& state,
                        : tr("%1 (this system)").arg(text);
         }
         vendor_combo->addItem(text);
+        vendor_combo->setItemData(vendor_combo->count() - 1, text, Qt::ToolTipRole);
         pages->addWidget(new ConfigurePerformance(platform, state, records, pages));
     }
     selector->addWidget(vendor_combo);
@@ -631,7 +635,8 @@ ConfigureShaders::ConfigureShaders(const Core::System& system_,
         layout->addWidget(group);
     };
 
-    add_group(tr("Compilation"), {&values.use_asynchronous_shaders, &values.mesh_shader_mode});
+    add_group(tr("Compilation"), {&values.use_asynchronous_shaders, &values.mesh_shader_mode,
+                                  &values.graphics_pipeline_library});
     add_group(tr("Caches"),
               {&values.use_disk_shader_cache, &values.use_vulkan_driver_pipeline_cache,
                &values.driver_shader_cache_size});
@@ -643,6 +648,7 @@ ConfigureShaders::~ConfigureShaders() = default;
 bool ConfigureShaders::IsShaderSetting(u32 id) {
     const auto& v = Settings::values;
     return id == v.use_asynchronous_shaders.Id() || id == v.mesh_shader_mode.Id() ||
+           id == v.graphics_pipeline_library.Id() ||
            id == v.use_disk_shader_cache.Id() || id == v.use_vulkan_driver_pipeline_cache.Id() ||
            id == v.private_driver_shader_cache.Id() || id == v.driver_shader_cache_size.Id();
 }
