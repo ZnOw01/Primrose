@@ -8,9 +8,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstddef>
-#include <future>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
@@ -19,7 +19,9 @@
 #include <ranges>
 #include <vulkan/vulkan_core.h>
 #include "core/frontend/emu_window.h"
+#include "video_core/vulkan_common/vulkan_address_log.h"
 #include "video_core/vulkan_common/vulkan_instance.h"
+#include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #ifdef EGLANTINE_STREAMLINE
 #include <algorithm>
@@ -82,17 +84,13 @@ namespace {
     if (window_type != Core::Frontend::WindowSystemType::Headless) {
         extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     }
-    // Probe optional extensions against the same snapshot the caller verifies against, so the
-    // check here and the verification in CreateInstance can never disagree (see TOCTOU note below).
 #ifdef __APPLE__
     if (AreExtensionsSupported(dld, properties, std::array{VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME}))
         extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
 #endif
-    if (enable_validation && AreExtensionsSupported(dld, properties, std::array{VK_EXT_DEBUG_UTILS_EXTENSION_NAME}))
+    if ((enable_validation || AddressLog::Enabled()) && AreExtensionsSupported(dld, properties, std::array{VK_EXT_DEBUG_UTILS_EXTENSION_NAME}))
         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 #ifdef EGLANTINE_STREAMLINE
-    // What NVIDIA's DLSS asks for through Streamline, where available. Static: the returned
-    // pointers must outlive this call.
     static std::vector<std::string> streamline;
     streamline = Streamline::InstanceExtensions();
     for (const std::string& name : streamline) {
@@ -117,54 +115,55 @@ namespace {
 }
 
 void RemoveUnavailableLayers(const vk::InstanceDispatch& dld, std::vector<const char*>& layers) {
-    const std::optional layer_properties = vk::EnumerateInstanceLayerProperties(dld);
-    if (!layer_properties) {
-        LOG_ERROR(Render_Vulkan, "Failed to query layer properties, disabling layers");
+    std::vector<VkLayerProperties> layer_properties;
+    if (const VkResult result = vk::EnumerateInstanceLayerProperties(dld, layer_properties);
+        result != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "Failed to query layer properties ({}), disabling layers",
+                  string_VkResult(result));
         layers.clear();
+        return;
     }
     std::erase_if(layers, [&layer_properties](const char* layer) {
         const auto comp = [layer](const VkLayerProperties& layer_property) {
             return std::strcmp(layer, layer_property.layerName) == 0;
         };
-        const auto it = std::ranges::find_if(*layer_properties, comp);
-        if (it == layer_properties->end()) {
+        const auto it = std::ranges::find_if(layer_properties, comp);
+        if (it == layer_properties.end()) {
             LOG_ERROR(Render_Vulkan, "Layer {} not available, removing it", layer);
             return true;
         }
         return false;
     });
 }
-} // Anonymous namespace
+}
 
-vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceDispatch& dld,
-                            u32 required_version, Core::Frontend::WindowSystemType window_type,
-                            bool enable_validation) {
+VkResult TryCreateInstance(const Common::DynamicLibrary& library, vk::InstanceDispatch& dld,
+                           u32 required_version, vk::Instance& output,
+                           Core::Frontend::WindowSystemType window_type, bool enable_validation) {
     if (!library.IsOpen()) {
         LOG_ERROR(Render_Vulkan, "Vulkan library not available");
-        throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (!library.GetSymbol("vkGetInstanceProcAddr", &dld.vkGetInstanceProcAddr)) {
         LOG_ERROR(Render_Vulkan, "vkGetInstanceProcAddr not present in Vulkan");
-        throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (!vk::Load(dld)) {
         LOG_ERROR(Render_Vulkan, "Failed to load Vulkan function pointers");
-        throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
-    // Enumerate instance extensions exactly once. RequiredExtensions() used to enumerate a second
-    // time internally; if the driver returned a different set between the two calls (a real TOCTOU
-    // seen on some AMD iGPU drivers), an extension added to the list could be missing from the
-    // verification snapshot, throwing EXTENSION_NOT_PRESENT on an otherwise valid launch. Sharing
-    // one snapshot for both the optional-extension probe and the final check removes that window.
-    auto const properties = vk::EnumerateInstanceExtensionProperties(dld);
-    if (!properties) {
-        LOG_ERROR(Render_Vulkan, "Failed to query instance extension properties");
-        throw vk::Exception(VK_ERROR_EXTENSION_NOT_PRESENT);
+    std::vector<VkExtensionProperties> properties;
+    if (const VkResult result = vk::EnumerateInstanceExtensionProperties(dld, properties);
+        result != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "Failed to query instance extension properties: {}",
+                  string_VkResult(result));
+        return result;
     }
     std::vector<const char*> const extensions =
-        RequiredExtensions(dld, *properties, window_type, enable_validation);
-    if (!AreExtensionsSupported(dld, *properties, extensions))
-        throw vk::Exception(VK_ERROR_EXTENSION_NOT_PRESENT);
+        RequiredExtensions(dld, properties, window_type, enable_validation);
+    if (!AreExtensionsSupported(dld, properties, extensions)) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
     std::vector<const char*> layers = Layers(enable_validation);
     RemoveUnavailableLayers(dld, layers);
 
@@ -173,17 +172,39 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
         LOG_ERROR(Render_Vulkan, "Vulkan {}.{} is not supported, {}.{} is required",
                   VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version),
                   VK_VERSION_MAJOR(required_version), VK_VERSION_MINOR(required_version));
-        throw vk::Exception(VK_ERROR_INCOMPATIBLE_DRIVER);
+        return VK_ERROR_INCOMPATIBLE_DRIVER;
     }
-    vk::Instance instance =
-        std::async([&] {
-            return vk::Instance::Create(available_version, layers, extensions, dld);
-        }).get();
+    vk::Instance instance;
+    if (const VkResult result = vk::Instance::Create(layers, extensions, dld, instance);
+        result != VK_SUCCESS) {
+        return result;
+    }
+    const auto destroy = dld.vkDestroyInstance;
     if (!vk::Load(*instance, dld)) {
         LOG_ERROR(Render_Vulkan, "Failed to load Vulkan instance function pointers");
-        throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
+        dld.vkDestroyInstance = destroy;
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
-    return instance;
+    output = std::move(instance);
+    return VK_SUCCESS;
 }
 
-} // namespace Vulkan
+VkResult TryGetFirstPhysicalDevice(const Common::DynamicLibrary& library, vk::InstanceDispatch& dld,
+                                   vk::Instance& instance, vk::PhysicalDevice& physical_device) {
+    if (const VkResult result = TryCreateInstance(library, dld, VK_API_VERSION_1_1, instance);
+        result != VK_SUCCESS) {
+        return result;
+    }
+    std::vector<VkPhysicalDevice> devices;
+    if (const VkResult result = instance.EnumeratePhysicalDevices(devices);
+        result != VK_SUCCESS) {
+        return result;
+    }
+    if (devices.empty()) {
+        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    }
+    physical_device = vk::PhysicalDevice{devices.front(), dld};
+    return VK_SUCCESS;
+}
+
+}

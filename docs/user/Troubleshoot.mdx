@@ -2,13 +2,14 @@
 
 ## Quick checks
 
-| Symptom | Likely cause | What to try |
-| --- | --- | --- |
-| A game reports missing or invalid keys, or cannot decrypt content | Decryption keys are absent, outdated, or in the wrong location | Install your legally obtained keys using **Tools > Install Decryption Keys**. |
-| A game requires system firmware or system applications | Firmware has not been installed, or the installed version is insufficient | Use **Tools > Install Firmware** and install firmware dumped from your console. |
-| Vulkan fails to initialize or the game window is blank | GPU driver, selected GPU, or Vulkan device compatibility | Update the graphics driver from your GPU vendor. In **Emulation > Configure > Graphics**, try another available **API** or select the intended **Device** (Vulkan only), then restart the game. |
-| A mod behaves differently on repeated runs | The game uses random values | If appropriate for the mod, enable **RNG Seed** and set it to `0` for a repeatable seed. |
-| The application exits immediately and creates no log | A startup dependency or system-level problem may be preventing initialization | On Windows, check the Microsoft Visual C++ Redistributable and Event Viewer as described below. |
+| Symptom                                                                                                                       | Likely cause                                                                  | What to try                                                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A game reports missing or invalid keys, or cannot decrypt content                                                             | Decryption keys are absent, outdated, or in the wrong location                | Install your legally obtained keys using **Tools > Install Decryption Keys**.                                                                                                                                                                                               |
+| A game requires system firmware or system applications                                                                        | Firmware has not been installed, or the installed version is insufficient     | Use **Tools > Install Firmware** and install firmware dumped from your console.                                                                                                                                                                                             |
+| A game aborts at boot with an AES assertion (`EVP_CipherInit_ex2`) and `Installed firmware: No firmware available` in the log | Keys or firmware are missing, so decryption cannot start                      | Install keys with **Tools > Install Decryption Keys** and firmware with **Tools > Install Firmware**; see [Keys or firmware are not recognized](#keys-or-firmware-are-not-recognized). Reports include [#192](https://github.com/Eglantine-Community/Eglantine/issues/192). |
+| Vulkan fails to initialize or the game window is blank                                                                        | GPU driver, selected GPU, or Vulkan device compatibility                      | Update the graphics driver from your GPU vendor. In **Emulation > Configure > Graphics**, try another available **API** or select the intended **Device** (Vulkan only), then restart the game.                                                                             |
+| A mod behaves differently on repeated runs                                                                                    | The game uses random values                                                   | If appropriate for the mod, enable **RNG Seed** and set it to `0` for a repeatable seed.                                                                                                                                                                                    |
+| The application exits immediately and creates no log                                                                          | A startup dependency or system-level problem may be preventing initialization | On Windows, check the Microsoft Visual C++ Redistributable and Event Viewer as described below.                                                                                                                                                                             |
 
 :::warning
 Only use keys and firmware dumped from your own console. Do not download or share copyrighted console files.
@@ -18,7 +19,7 @@ Only use keys and firmware dumped from your own console. Do not download or shar
 
 ### Cause
 
-The emulator cannot decrypt some game content without valid keys. Firmware is separately installed and may be required by particular games or system components. A key file in an arbitrary directory is not necessarily installed.
+The emulator cannot decrypt some game content without valid keys. Firmware is separately installed and may be required by particular games or system components. A key file in an arbitrary directory is not necessarily installed. A launch that stops inside the AES helper (an asserted `EVP_CipherInit_ex2`) with `Installed firmware: No firmware available` in the log is the same missing-file problem, not a game or shader defect.
 
 ### Fix
 
@@ -28,11 +29,15 @@ Use **Tools > Install Decryption Keys** and select your key file. To install fir
 The expected key directory is the emulator's data directory `keys`. Key loading recognizes `prod.keys` (or `dev.keys` when development keys are enabled) and `title.keys`; generated variants are also read. Installing through the UI is recommended.
 :::
 
+## Windows reports a backing memory allocation failure
+
+Error 1455 means Windows could not commit the requested amount of memory. Close other memory-heavy applications and check the system commit limit and paging-file settings before retrying. If fastmem setup fails but a fallback allocation succeeds, stopping the game releases that fallback allocation; it is not kept for the next launch.
+
 ## Vulkan initialization error
 
 ### Cause
 
-The installed graphics driver may be outdated or Vulkan may not work correctly with the selected GPU or API.
+The installed graphics driver may be outdated or Vulkan may not work correctly with the selected GPU or API. The instance-extension query retries incomplete enumeration and reports the original Vulkan error if it cannot finish; an enumeration failure does not necessarily mean an extension is missing.
 
 ### Fix
 
@@ -60,9 +65,15 @@ Corrupted Windows system files are only one possible cause of a no-log startup f
 
 :::
 
-1. Check whether a log was created. Logs are stored in the emulator data directory's `log` folder; the log file is `eden_log.txt`. See [How to Access Logs](./HowToAccessLogs.mdx) for the directory location.
+1. Check whether a log was created. Logs are stored in the emulator data directory's `log` folder; the log file is `eglantine_log.txt`. See [How to Access Logs](./HowToAccessLogs.mdx) for the directory location.
 2. Open **Event Viewer** (`eventvwr.msc`), then check **Windows Logs > Application** for an error at the time of the failed launch.
 3. If the runtime is installed and the issue persists, use Microsoft's guidance to diagnose Windows system-file problems.
+
+## A game shows an error dialog
+
+The desktop app shows the error code supplied by the game. Choose **OK** to dismiss the dialog, or use the window close control or system close shortcut to quit Eglantine while the dialog is open.
+
+If a game shows `2162-0102`, it reported a userland assertion. Include the emulator log and the steps leading up to the dialog when reporting the issue. See [How to Access Logs](./HowToAccessLogs.mdx).
 
 ## Linux: frames take seconds after a firmware TSC desync
 

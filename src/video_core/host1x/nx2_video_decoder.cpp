@@ -4,13 +4,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "common/logging.h"
 #include "common/settings.h"
@@ -42,7 +46,6 @@ std::optional<NvdecCommon::VideoCodec> CodecFromMime(std::string_view mime) {
     if (mime.find("vp8") != std::string_view::npos) {
         return NvdecCommon::VideoCodec::VP8;
     }
-    // "video/av01" or "video/av1". FFmpeg decodes AV1 with libdav1d.
     if (mime.find("av01") != std::string_view::npos || mime.find("av1") != std::string_view::npos) {
         return NvdecCommon::VideoCodec::AV1;
     }
@@ -52,7 +55,472 @@ std::optional<NvdecCommon::VideoCodec> CodecFromMime(std::string_view mime) {
     return std::nullopt;
 }
 
-} // namespace
+bool IsAnnexB(std::span<const u8> data) {
+    return data.size() >= 4 && data[0] == 0 && data[1] == 0 &&
+           (data[2] == 1 || (data[2] == 0 && data[3] == 1));
+}
+
+template <typename Visit>
+void ForEachH264Nal(std::span<const u8> data, Visit&& visit) {
+    if (IsAnnexB(data)) {
+        size_t start = std::string_view::npos;
+        for (size_t i = 0; i + 3 < data.size(); ++i) {
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+                if (start != std::string_view::npos) {
+                    const size_t end = i > start && data[i - 1] == 0 ? i - 1 : i;
+                    visit(data.subspan(start, end - start));
+                }
+                start = i + 3;
+                i += 2;
+            }
+        }
+        if (start != std::string_view::npos && start < data.size()) {
+            visit(data.subspan(start));
+        }
+        return;
+    }
+    size_t pos = 0;
+    while (pos + 5 <= data.size()) {
+        const u32 len = (u32{data[pos]} << 24) | (u32{data[pos + 1]} << 16) |
+                        (u32{data[pos + 2]} << 8) | u32{data[pos + 3]};
+        if (len == 0 || len > data.size() - pos - 4) {
+            break;
+        }
+        visit(data.subspan(pos + 4, len));
+        pos += 4 + len;
+    }
+}
+
+bool IsH264(std::string_view mime, std::span<const u8> data) {
+    return mime.empty() ? IsH264Stream(data) : CodecFromMime(mime) == NvdecCommon::VideoCodec::H264;
+}
+
+bool IsParameterSetNal(std::span<const u8> nal) {
+    if (nal.empty()) {
+        return false;
+    }
+    const u8 type = nal[0] & 0x1F;
+    return type == 7 || type == 8;
+}
+
+std::vector<u8> UnescapeNalHead(std::span<const u8> nal) {
+    std::vector<u8> out;
+    out.reserve(64);
+    size_t zeros = 0;
+    for (size_t i = 1; i < nal.size() && out.size() < 64; ++i) {
+        if (zeros >= 2 && nal[i] == 3) {
+            zeros = 0;
+            continue;
+        }
+        zeros = nal[i] == 0 ? zeros + 1 : 0;
+        out.push_back(nal[i]);
+    }
+    return out;
+}
+
+class UeReader {
+public:
+    explicit UeReader(std::span<const u8> data) : m_data{data} {}
+
+    std::optional<u32> Next() {
+        u32 zeros = 0;
+        while (true) {
+            const auto bit = ReadBit();
+            if (!bit) {
+                return std::nullopt;
+            }
+            if (*bit) {
+                break;
+            }
+            if (++zeros > 31) {
+                return std::nullopt;
+            }
+        }
+        u32 value = 0;
+        for (u32 i = 0; i < zeros; ++i) {
+            const auto bit = ReadBit();
+            if (!bit) {
+                return std::nullopt;
+            }
+            value = (value << 1) | *bit;
+        }
+        return ((1U << zeros) - 1U) + value;
+    }
+
+private:
+    std::optional<u32> ReadBit() {
+        if (m_pos >= m_data.size() * 8) {
+            return std::nullopt;
+        }
+        const u32 bit = (m_data[m_pos / 8] >> (7 - m_pos % 8)) & 1U;
+        ++m_pos;
+        return bit;
+    }
+
+    std::span<const u8> m_data;
+    size_t m_pos = 0;
+};
+
+std::optional<u32> ReadSpsId(std::span<const u8> nal) {
+    const auto head = UnescapeNalHead(nal);
+    if (head.size() <= 3) {
+        return std::nullopt;
+    }
+    UeReader reader{std::span<const u8>{head}.subspan(3)};
+    return reader.Next();
+}
+
+std::optional<std::pair<u32, u32>> ReadPpsIds(std::span<const u8> nal) {
+    const auto head = UnescapeNalHead(nal);
+    UeReader reader{head};
+    const auto pps_id = reader.Next();
+    const auto sps_id = reader.Next();
+    if (!pps_id || !sps_id) {
+        return std::nullopt;
+    }
+    return std::pair{*pps_id, *sps_id};
+}
+
+std::optional<u32> ReadSlicePpsId(std::span<const u8> nal) {
+    const auto head = UnescapeNalHead(nal);
+    UeReader reader{head};
+    if (!reader.Next() || !reader.Next()) {
+        return std::nullopt;
+    }
+    return reader.Next();
+}
+
+}
+
+void CollectVideoParameterSets(std::string_view mime, std::span<const u8> data,
+                               std::vector<std::vector<u8>>& sets) {
+    if (!IsH264(mime, data)) {
+        return;
+    }
+    ForEachH264Nal(data, [&](std::span<const u8> nal) {
+        if (!IsParameterSetNal(nal) || nal.size() > MaxVideoParameterSetSize) {
+            return;
+        }
+        const auto same = std::find_if(sets.begin(), sets.end(), [&](const std::vector<u8>& set) {
+            return std::ranges::equal(set, nal);
+        });
+        if (same != sets.end()) {
+            sets.erase(same);
+        }
+        sets.emplace_back(nal.begin(), nal.end());
+        if (sets.size() > MaxVideoParameterSets) {
+            sets.erase(sets.begin());
+        }
+    });
+}
+
+void PrependVideoParameterSets(std::string_view mime, const std::vector<std::vector<u8>>& sets,
+                               std::vector<u8>& packet) {
+    if (sets.empty() || !IsH264(mime, packet)) {
+        return;
+    }
+    bool has_sps = false;
+    bool has_pps = false;
+    bool ids_known = true;
+    size_t last_sps_end = 0;
+    std::vector<u32> packet_sps_ids;
+    std::vector<std::pair<u32, u32>> packet_pps_ids;
+    std::optional<u32> slice_pps_id;
+    ForEachH264Nal(packet, [&](std::span<const u8> nal) {
+        if (nal.empty()) {
+            return;
+        }
+        const u8 type = nal[0] & 0x1F;
+        if (type == 7) {
+            has_sps = true;
+            last_sps_end = static_cast<size_t>(nal.data() - packet.data()) + nal.size();
+            if (const auto id = ReadSpsId(nal)) {
+                packet_sps_ids.push_back(*id);
+            } else {
+                ids_known = false;
+            }
+        } else if (type == 8) {
+            has_pps = true;
+            if (const auto ids = ReadPpsIds(nal)) {
+                packet_pps_ids.push_back(*ids);
+            } else {
+                ids_known = false;
+            }
+        } else if (type >= 1 && type <= 5 && !slice_pps_id) {
+            slice_pps_id = ReadSlicePpsId(nal);
+        }
+    });
+    const bool resolve_by_id = ids_known && slice_pps_id.has_value();
+    if (!resolve_by_id && has_sps && has_pps) {
+        return;
+    }
+    std::vector<const std::vector<u8>*> add_sps;
+    std::vector<const std::vector<u8>*> add_pps;
+    if (resolve_by_id) {
+        std::optional<u32> needed_sps_id;
+        const auto in_packet = std::find_if(
+            packet_pps_ids.begin(), packet_pps_ids.end(),
+            [&](const std::pair<u32, u32>& ids) { return ids.first == *slice_pps_id; });
+        if (in_packet != packet_pps_ids.end()) {
+            needed_sps_id = in_packet->second;
+        } else {
+            for (auto it = sets.rbegin(); it != sets.rend(); ++it) {
+                if (it->empty() || (it->front() & 0x1F) != 8) {
+                    continue;
+                }
+                const auto ids = ReadPpsIds(*it);
+                if (ids && ids->first == *slice_pps_id) {
+                    add_pps.push_back(&*it);
+                    needed_sps_id = ids->second;
+                    break;
+                }
+            }
+        }
+        if (needed_sps_id &&
+            std::ranges::find(packet_sps_ids, *needed_sps_id) == packet_sps_ids.end()) {
+            for (auto it = sets.rbegin(); it != sets.rend(); ++it) {
+                if (it->empty() || (it->front() & 0x1F) != 7) {
+                    continue;
+                }
+                const auto id = ReadSpsId(*it);
+                if (id && *id == *needed_sps_id) {
+                    add_sps.push_back(&*it);
+                    break;
+                }
+            }
+        }
+    } else {
+        for (const auto& set : sets) {
+            if (set.empty()) {
+                continue;
+            }
+            const u8 type = set[0] & 0x1F;
+            if (type == 7 && !has_sps) {
+                add_sps.push_back(&set);
+            } else if (type == 8 && !has_pps) {
+                add_pps.push_back(&set);
+            }
+        }
+    }
+    const bool annex_b = IsAnnexB(packet);
+    const auto append_set = [annex_b](std::vector<u8>& dst, const std::vector<u8>& set) {
+        const u32 size = static_cast<u32>(set.size());
+        if (annex_b) {
+            dst.insert(dst.end(), {0, 0, 0, 1});
+        } else {
+            dst.insert(dst.end(), {static_cast<u8>(size >> 24), static_cast<u8>(size >> 16),
+                                   static_cast<u8>(size >> 8), static_cast<u8>(size)});
+        }
+        dst.insert(dst.end(), set.begin(), set.end());
+    };
+    std::vector<u8> prefix;
+    std::vector<u8> after_sps;
+    for (const auto* set : add_sps) {
+        append_set(prefix, *set);
+    }
+    for (const auto* set : add_pps) {
+        append_set(has_sps ? after_sps : prefix, *set);
+    }
+    if (prefix.empty() && after_sps.empty()) {
+        return;
+    }
+    std::vector<u8> out;
+    out.reserve(prefix.size() + after_sps.size() + packet.size());
+    out.insert(out.end(), prefix.begin(), prefix.end());
+    out.insert(out.end(), packet.begin(), packet.begin() + static_cast<ptrdiff_t>(last_sps_end));
+    out.insert(out.end(), after_sps.begin(), after_sps.end());
+    out.insert(out.end(), packet.begin() + static_cast<ptrdiff_t>(last_sps_end), packet.end());
+    packet = std::move(out);
+}
+
+namespace {
+
+std::vector<std::vector<u8>> ReadAvcConfiguration(std::span<const u8> data) {
+    if (data.size() < 7 || data[0] != 1 || (data[5] & 0xE0) != 0xE0) {
+        return {};
+    }
+    std::vector<std::vector<u8>> sets;
+    size_t pos = 5;
+    for (const u8 type : {u8{7}, u8{8}}) {
+        if (pos >= data.size()) {
+            return {};
+        }
+        const u32 count = type == 7 ? data[pos] & 0x1FU : u32{data[pos]};
+        ++pos;
+        for (u32 i = 0; i < count; ++i) {
+            if (data.size() - pos < 2) {
+                return {};
+            }
+            const size_t size = (size_t{data[pos]} << 8) | data[pos + 1];
+            pos += 2;
+            if (size == 0 || size > data.size() - pos || (data[pos] & 0x1F) != type) {
+                return {};
+            }
+            sets.emplace_back(data.begin() + pos, data.begin() + pos + size);
+            pos += size;
+        }
+    }
+    return sets;
+}
+
+}
+
+bool VideoSetupData::Configure(std::span<const u8> data) {
+    constexpr std::string_view Name{"video/avc"};
+    if (data.size() > Name.size() && std::ranges::equal(data.first(Name.size()), Name)) {
+        data = data.subspan(Name.size());
+        const auto start = std::ranges::find_if(data, [](u8 byte) { return byte != 0; });
+        const auto zeros = static_cast<size_t>(start - data.begin());
+        if (Configure(data.subspan(zeros))) {
+            return true;
+        }
+        data = data.subspan(zeros - std::min<size_t>(zeros, 3));
+    }
+    sets = ReadAvcConfiguration(data);
+    if (sets.empty()) {
+        CollectVideoParameterSets({}, data, sets);
+    }
+    if (std::ranges::none_of(sets, [](const auto& set) { return (set[0] & 0x1F) == 7; })) {
+        sets.clear();
+    }
+    pending = !sets.empty();
+    return pending;
+}
+
+void VideoSetupData::Restore(std::vector<std::vector<u8>> sets_) {
+    sets = std::move(sets_);
+    pending = !sets.empty();
+}
+
+void VideoSetupData::Restart() {
+    pending = !sets.empty();
+}
+
+void VideoSetupData::Apply(std::string_view mime, std::vector<u8>& packet) {
+    if (!pending || packet.empty()) {
+        return;
+    }
+    pending = false;
+    PrependVideoParameterSets(mime, sets, packet);
+}
+
+namespace {
+
+bool StartsWithAv1KeyFrame(std::span<const u8> data) {
+    constexpr u32 ObuSequenceHeader = 1;
+    constexpr u32 ObuFrameHeader = 3;
+    constexpr u32 ObuFrame = 6;
+    bool has_sequence = false;
+    bool reduced_header = false;
+    while (!data.empty()) {
+        const u8 header = data[0];
+        const u32 type = (header >> 3) & 0xF;
+        const bool has_extension = (header & 4) != 0;
+        const bool has_size = (header & 2) != 0;
+        size_t offset = has_extension ? 2 : 1;
+        if ((header & 0x80) != 0 || offset > data.size()) {
+            return false;
+        }
+        u64 size = data.size() - offset;
+        if (has_size) {
+            size = 0;
+            bool complete = false;
+            for (u32 i = 0; i < 8 && offset < data.size() && !complete; ++i) {
+                const u8 byte = data[offset++];
+                size |= static_cast<u64>(byte & 0x7F) << (i * 7);
+                complete = (byte & 0x80) == 0;
+            }
+            if (!complete || size > data.size() - offset) {
+                return false;
+            }
+        }
+        const auto payload = data.subspan(offset, static_cast<size_t>(size));
+        if (type == ObuSequenceHeader && !payload.empty()) {
+            has_sequence = true;
+            reduced_header = (payload[0] & 0x08) != 0;
+        } else if (type == ObuFrameHeader || type == ObuFrame) {
+            return has_sequence && !payload.empty() &&
+                   (reduced_header || (payload[0] & 0xF0) == 0x10);
+        }
+        data = data.subspan(offset + static_cast<size_t>(size));
+    }
+    return false;
+}
+
+}
+
+bool CanDetectVideoKeyframe(std::string_view mime) {
+    if (mime.empty()) {
+        return true;
+    }
+    const auto codec = CodecFromMime(mime);
+    return codec == NvdecCommon::VideoCodec::H264 ||
+           codec == NvdecCommon::VideoCodec::VP9 ||
+           codec == NvdecCommon::VideoCodec::VP8 ||
+           codec == NvdecCommon::VideoCodec::AV1;
+}
+
+VideoRecoveryPacket ClassifyVideoRecoveryPacket(std::string_view mime, std::span<const u8> data) {
+    const std::optional<NvdecCommon::VideoCodec> codec =
+        mime.empty() ? (IsH264Stream(data) ? std::optional{NvdecCommon::VideoCodec::H264}
+                                           : std::nullopt)
+                     : CodecFromMime(mime);
+    if (codec == NvdecCommon::VideoCodec::H264) {
+        bool has_idr = false;
+        bool has_param_set = false;
+        bool has_non_idr_slice = false;
+        const auto record_nal = [&](std::span<const u8> nal) {
+            if (nal.empty()) {
+                return;
+            }
+            const u8 type = nal[0] & 0x1F;
+            if (type == 5) {
+                has_idr = true;
+            } else if (type == 7 || type == 8) {
+                has_param_set = true;
+            } else if (type >= 1 && type <= 4) {
+                has_non_idr_slice = true;
+            }
+        };
+        ForEachH264Nal(data, record_nal);
+        if (has_idr) {
+            return VideoRecoveryPacket::Keyframe;
+        }
+        if (has_param_set && !has_non_idr_slice) {
+            return VideoRecoveryPacket::ParameterSet;
+        }
+        return VideoRecoveryPacket::Drop;
+    }
+    if (codec == NvdecCommon::VideoCodec::VP9) {
+        if (data.empty()) {
+            return VideoRecoveryPacket::Drop;
+        }
+        const u8 b = data[0];
+        if ((b >> 6) != 2) {
+            return VideoRecoveryPacket::Drop;
+        }
+        const u32 profile = ((b >> 5) & 1) | (((b >> 4) & 1) << 1);
+        const u32 bit = profile == 3 ? 2 : 3;
+        const bool show_existing = ((b >> bit) & 1) != 0;
+        if (show_existing) {
+            return VideoRecoveryPacket::Drop;
+        }
+        return ((b >> (bit - 1)) & 1) == 0 ? VideoRecoveryPacket::Keyframe
+                                           : VideoRecoveryPacket::Drop;
+    }
+    if (codec == NvdecCommon::VideoCodec::AV1) {
+        return StartsWithAv1KeyFrame(data) ? VideoRecoveryPacket::Keyframe
+                                           : VideoRecoveryPacket::Drop;
+    }
+    if (codec == NvdecCommon::VideoCodec::VP8) {
+        if (data.size() >= 10 && (data[0] & 1) == 0 && data[3] == 0x9d && data[4] == 0x01 &&
+            data[5] == 0x2a) {
+            return VideoRecoveryPacket::Keyframe;
+        }
+        return VideoRecoveryPacket::Drop;
+    }
+    return VideoRecoveryPacket::Drop;
+}
 
 bool IsH264Stream(std::span<const u8> data) {
     if (data.size() >= 4) {
@@ -100,14 +568,13 @@ struct Nx2VideoDecoder::Impl {
     SwsContext* scaler{};
     bool open{};
     bool on_gpu{};
+    bool frame_threads{};
     bool received{};
     H264PacketConverter h264_packets;
-    /// FFmpeg normally propagates pts. Some hardware decoders lose theirs, so use the earliest
-    /// pending timestamp in that case.
     std::multiset<u64> pending_pts;
-    std::vector<std::pair<std::vector<u8>, u64>> gpu_packets;
-    bool gpu_packets_lost{};
-    std::vector<u8> packet; ///< FFmpeg reads up to AV_INPUT_BUFFER_PADDING_SIZE past the data
+    std::vector<std::pair<std::vector<u8>, u64>> kept_packets;
+    bool kept_packets_lost{};
+    std::vector<u8> packet;
 
     ~Impl() {
         sws_freeContext(scaler);
@@ -122,8 +589,12 @@ struct Nx2VideoDecoder::Impl {
         return backend.open(*context, *decoder, on_gpu);
     }
 
-    std::unique_ptr<FFmpeg::DecoderContext> OpenCpu() const {
+    std::unique_ptr<FFmpeg::DecoderContext> OpenCpu(u32 threads) const {
         auto cpu = std::make_unique<FFmpeg::DecoderContext>(*decoder);
+        if (threads > 1 && decoder->GetCodec()->id == AV_CODEC_ID_H264) {
+            cpu->GetCodecContext()->thread_type = FF_THREAD_FRAME;
+            cpu->GetCodecContext()->thread_count = static_cast<int>(threads);
+        }
         if (!backend.open(*cpu, *decoder, false)) {
             return {};
         }
@@ -134,6 +605,11 @@ struct Nx2VideoDecoder::Impl {
         context = std::move(cpu);
         hardware.reset();
         on_gpu = false;
+        frame_threads = context && context->GetCodecContext()->active_thread_type == FF_THREAD_FRAME;
+    }
+
+    bool KeepsPackets() const {
+        return (on_gpu || frame_threads) && !received;
     }
 
     static bool Rejected(int ret) {
@@ -149,7 +625,7 @@ struct Nx2VideoDecoder::Impl {
     }
 
     bool Replay(const AVPacket* unsent_packet, bool drain, std::vector<Nx2Picture>& pictures) {
-        for (const auto& [data, pts] : gpu_packets) {
+        for (const auto& [data, pts] : kept_packets) {
             FFmpeg::Packet replay{
                 std::span<const u8>{data.data(), data.size() - AV_INPUT_BUFFER_PADDING_SIZE}};
             replay.GetPacket()->pts = static_cast<s64>(pts);
@@ -166,7 +642,7 @@ struct Nx2VideoDecoder::Impl {
     }
 
     void FallBackToCpu(const AVPacket* unsent_packet, bool drain, std::vector<Nx2Picture>& pictures) {
-        auto cpu = gpu_packets_lost ? nullptr : OpenCpu();
+        auto cpu = kept_packets_lost ? nullptr : OpenCpu(1);
         if (!cpu) {
             return;
         }
@@ -213,10 +689,27 @@ struct Nx2VideoDecoder::Impl {
     }
 };
 
-Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime)
+u32 Nx2VideoDecoder::CpuFrameThreads(std::string_view mime, u32 hardware_threads) {
+    constexpr u32 GuestCores = 6;
+    const auto codec = CodecFromMime(mime);
+    return !codec || *codec != Tegra::Host1x::NvdecCommon::VideoCodec::H264 ||
+                   hardware_threads <= GuestCores
+               ? 1
+               : (std::min)(hardware_threads - GuestCores, MaxCpuFrameThreads);
+}
+
+u32 Nx2VideoDecoder::CpuFrameThreads(std::string_view mime) {
+    return CpuFrameThreads(mime, std::thread::hardware_concurrency());
+}
+
+Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime, u32 cpu_frame_threads)
     : Nx2VideoDecoder{mime, {
           .initialize_hardware = [](auto& hardware, auto& context, const auto& decoder) {
-              return hardware.InitializeForDecoder(context, decoder);
+              static const bool gpu_decode = [] {
+                  const char* value = std::getenv("EDEN_NX2_VIDEO_GPU");
+                  return value != nullptr && value[0] == '1';
+              }();
+              return gpu_decode && hardware.InitializeForDecoder(context, decoder);
           },
           .open = [](auto& context, const auto& decoder, bool) { return context.OpenContext(decoder); },
           .send = [](auto& context, const AVPacket* packet, bool) {
@@ -226,9 +719,10 @@ Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime)
               auto frame = context.ReceiveFrame();
               return ReceiveResult{std::move(frame), context.ReceiveFailed()};
           },
-      }} {}
+      }, cpu_frame_threads} {}
 
-Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime, CodecBackend backend)
+Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime, CodecBackend backend,
+                                 u32 cpu_frame_threads)
     : impl{std::make_unique<Impl>(std::move(backend))} {
     impl->name = std::string{mime};
     const auto codec = CodecFromMime(mime);
@@ -248,7 +742,7 @@ Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime, CodecBackend backend)
         if (impl->on_gpu) {
             LOG_WARNING(HW_GPU, "nx2 video: host GPU decoder failed to open, decoding on the CPU");
         }
-        impl->UseCpu(impl->OpenCpu());
+        impl->UseCpu(impl->OpenCpu(cpu_frame_threads));
         impl->open = impl->context != nullptr;
     }
     LOG_INFO(HW_GPU, "nx2 video: decoder for \"{}\" {}", mime, impl->open ? "open" : "failed to open");
@@ -271,34 +765,32 @@ void Nx2VideoDecoder::Decode(std::span<const u8> data, u64 pts, std::vector<Nx2P
     impl->packet.assign(data.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
     std::memcpy(impl->packet.data(), data.data(), data.size());
 
-    // Convert MP4/avcC length-prefixed NALUs to Annex-B start codes for FFmpeg if needed.
     if (impl->name.find("avc") != std::string::npos || impl->name.find("264") != std::string::npos) {
         impl->h264_packets.Convert(std::span<u8>{impl->packet.data(), data.size()});
     }
 
     FFmpeg::Packet packet{std::span<const u8>{impl->packet.data(), data.size()}};
     packet.GetPacket()->pts = static_cast<s64>(pts);
-    const bool waiting = impl->on_gpu && !impl->received;
+    const bool waiting = impl->KeepsPackets();
     const int ret = impl->Send(packet.GetPacket());
     if (ret == 0) {
-        // Hidden VP9 frames never come out: keep the set from growing over a long movie.
         if (impl->pending_pts.size() >= 64) {
             impl->pending_pts.erase(impl->pending_pts.begin());
         }
         impl->pending_pts.insert(pts);
-        if (waiting && impl->gpu_packets.size() == 64) {
-            impl->gpu_packets.clear();
-            impl->gpu_packets_lost = true;
-        } else if (waiting && !impl->gpu_packets_lost) {
-            impl->gpu_packets.emplace_back(impl->packet, pts);
+        if (waiting && impl->kept_packets.size() == 64) {
+            impl->kept_packets.clear();
+            impl->kept_packets_lost = true;
+        } else if (waiting && !impl->kept_packets_lost) {
+            impl->kept_packets.emplace_back(impl->packet, pts);
         }
     }
     const bool receive_ok = impl->Receive(pictures);
     if (impl->on_gpu && !impl->received && (Impl::Rejected(ret) || !receive_ok)) {
         impl->FallBackToCpu(ret == 0 ? nullptr : packet.GetPacket(), false, pictures);
     }
-    if (impl->received || !impl->on_gpu) {
-        impl->gpu_packets.clear();
+    if (!impl->KeepsPackets()) {
+        impl->kept_packets.clear();
     }
 }
 
@@ -319,9 +811,27 @@ void Nx2VideoDecoder::Reset() {
         avcodec_flush_buffers(impl->context->GetCodecContext());
     }
     impl->pending_pts.clear();
-    impl->gpu_packets.clear();
-    impl->gpu_packets_lost = false;
+    impl->kept_packets.clear();
+    impl->kept_packets_lost = false;
     impl->received = false;
+}
+
+bool Nx2VideoDecoder::HoldsFirstPicture() const {
+    return impl->open && impl->frame_threads && !impl->received && !impl->kept_packets.empty();
+}
+
+void Nx2VideoDecoder::ContinueOnOneThread(std::vector<Nx2Picture>& pictures) {
+    if (!HoldsFirstPicture()) {
+        return;
+    }
+    auto cpu = impl->OpenCpu(1);
+    if (!cpu) {
+        return;
+    }
+    impl->UseCpu(std::move(cpu));
+    impl->pending_pts.clear();
+    static_cast<void>(impl->Replay(nullptr, false, pictures));
+    impl->kept_packets.clear();
 }
 
 void Nx2VideoDecoder::Render(const Nx2Picture& picture, Nx2PictureFormat format, u32 width,
@@ -336,9 +846,6 @@ void Nx2VideoDecoder::Render(const Nx2Picture& picture, Nx2PictureFormat format,
     const AVPixelFormat target = format == Nx2PictureFormat::Nv12    ? AV_PIX_FMT_NV12
                                  : format == Nx2PictureFormat::Rgba8 ? AV_PIX_FMT_RGBA
                                                                      : AV_PIX_FMT_BGRA;
-    // Frames copied back from a host GPU decoder are already NV12. Copy them as they are:
-    // FFmpeg 6.1's swscale leaves the chroma plane of an NV12 to NV12 copy at zero, which shows
-    // the movies green.
     if (target == AV_PIX_FMT_NV12 && f->format == AV_PIX_FMT_NV12 &&
         static_cast<u32>(f->width) == width && static_cast<u32>(f->height) == height) {
         for (u32 y = 0; y < height; ++y) {
@@ -361,7 +868,6 @@ void Nx2VideoDecoder::Render(const Nx2Picture& picture, Nx2PictureFormat format,
         return;
     }
     if (format != Nx2PictureFormat::Nv12) {
-        // The stream's matrix and range; untagged HD video is BT.709.
         int space = SWS_CS_ITU601;
         if (f->colorspace == AVCOL_SPC_BT709 ||
             (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720)) {
@@ -382,4 +888,4 @@ void Nx2VideoDecoder::Render(const Nx2Picture& picture, Nx2PictureFormat format,
     sws_scale(impl->scaler, f->data, f->linesize, 0, f->height, planes.data(), strides.data());
 }
 
-} // namespace Tegra::Host1x
+}

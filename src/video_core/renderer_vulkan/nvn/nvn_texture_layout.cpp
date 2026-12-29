@@ -4,15 +4,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-License-Identifier: GPL-3.0-or-later AND MIT AND Zlib
 
-// Storage size / alignment / per-level offsets of NVN textures (Tegra X1 block-linear layout),
-// ported from nxnative dm/gfx/nvn/nvn_tex.c. That file credits deko3d source/dk_image.cpp (zlib
 // license, Copyright (C) 2018-2020 fincs) for the algorithm, the packaged-layout derivation, and
-// the block depth nibble / pixel rows found by digitalhivehub against the original NVN driver
-// (nxnative PR #11), taken from MacNativeGames 3c482a7.
 
 #include <array>
+#include <optional>
 
+#include "common/alignment.h"
+#include "common/div_ceil.h"
 #include "video_core/renderer_vulkan/nvn/nvn_texture_layout.h"
+#include "video_core/textures/decoders.h"
 
 namespace Vulkan::Nvn {
 namespace {
@@ -25,7 +25,6 @@ struct FormatEntry {
     u8 bytes;
 };
 
-// Uncompressed formats: NVNformat range -> bytes per pixel.
 constexpr std::array<FormatEntry, 37> UNCOMPRESSED_FORMATS{{
     {0x01, 0x04, 1},  {0x05, 0x09, 2},  {0x0A, 0x0C, 4},  {0x0D, 0x10, 2},  {0x11, 0x15, 4},
     {0x16, 0x18, 8},  {0x19, 0x1C, 3},  {0x1D, 0x21, 6},  {0x22, 0x24, 12}, {0x25, 0x28, 4},
@@ -72,7 +71,7 @@ u32 AdjTile(u32 shift, u32 unit, u32 dim) {
 }
 
 struct Shape {
-    u32 dims_per_layer; // 1, 2 or 3
+    u32 dims_per_layer;
     bool layered;
     u32 w, h, z;
 };
@@ -87,7 +86,7 @@ Shape ShapeOf(const TextureLayoutDesc& d) {
         break;
     case TexTarget::Dim1DArray:
         s.dims_per_layer = 1;
-        s.z = d.height; // the layer count is in height
+        s.z = d.height;
         s.h = 1;
         s.layered = true;
         break;
@@ -103,7 +102,7 @@ Shape ShapeOf(const TextureLayoutDesc& d) {
         s.layered = true;
         break;
     case TexTarget::CubemapArray:
-        s.layered = true; // the depth counts layer-faces
+        s.layered = true;
         break;
     default:
         s.z = 1;
@@ -132,9 +131,32 @@ bool IsSparse(const TextureLayoutDesc& d) {
            d.target != static_cast<s32>(TexTarget::Buffer);
 }
 
-// Block height (log2 GOBs) of a sparse texture's 64 KiB tile for a block size, -1 for others.
 int SparseTileHeight(u32 bytes) {
     return bytes == 1 ? 5 : (bytes == 2 || bytes == 4) ? 4 : (bytes == 8 || bytes == 16) ? 3 : -1;
+}
+
+struct SparseTile {
+    u32 h;
+    u32 d;
+};
+
+std::optional<SparseTile> SparseTileOf(const TextureLayoutDesc& d, const Shape& s,
+                                       const BlockInfo& t) {
+    if (!IsSparse(d) || s.dims_per_layer < 2 || SparseTileHeight(t.bytes) < 0) {
+        return std::nullopt;
+    }
+    SparseTile tile{static_cast<u32>(SparseTileHeight(t.bytes)), 0};
+    if (s.dims_per_layer == 3) {
+        tile = t.bytes >= 8 ? SparseTile{1, 4} : t.bytes == 4 ? SparseTile{2, 4} : SparseTile{2, 5};
+    }
+    u32 sx, sy;
+    SamplesXY(d.samples, sx, sy);
+    const u32 tile_columns = (128u >> (tile.h + tile.d)) * 64 / t.bytes;
+    if (s.w * sx < tile_columns * t.width || s.h * sy < (8u << tile.h) * t.height ||
+        (s.dims_per_layer == 3 && s.z < (1u << tile.d))) {
+        return std::nullopt;
+    }
+    return tile;
 }
 
 u32 TileShapeHeight(const TextureLayoutDesc& d, u32 dims, const BlockInfo& t, u32 tile_h) {
@@ -148,11 +170,11 @@ u64 LevelWalk(const TextureLayoutDesc& d, u32 level, const Shape& s, u32 tile_h,
     u32 sx, sy;
     SamplesXY(d.samples, sx, sy);
     const u32 sh = TileShapeHeight(d, s.dims_per_layer, t, tile_h);
-    u32 tw = 128u >> (sh + tile_d); // GOB columns of a 64 KiB tile
+    u32 tw = 128u >> (sh + tile_d);
     if (!tw) {
         tw = 1;
     }
-    bool tiled = IsSparse(d);
+    bool tiled = IsSparse(d) && (d.pkg_block_h || SparseTileOf(d, s, t));
     u64 off = 0;
     for (u32 i = 0;; ++i) {
         const u32 lw = Blk(Mip(s.w * sx, i), t.width);
@@ -182,9 +204,6 @@ u64 LevelWalk(const TextureLayoutDesc& d, u32 level, const Shape& s, u32 tile_h,
 u64 LayerBytes(const TextureLayoutDesc& d, const Shape& s, u32 tile_h, u32 tile_d,
                const BlockInfo& t) {
     u64 ls = LevelWalk(d, d.levels ? d.levels : 1, s, tile_h, tile_d, t, nullptr);
-    if (IsSparse(d)) {
-        ls = (ls + SPARSE_TILE - 1) & ~(SPARSE_TILE - 1);
-    }
     if (s.layered) {
         const u32 hh = Blk(s.h, t.height);
         u32 th = tile_h;
@@ -204,14 +223,14 @@ u64 LayerBytes(const TextureLayoutDesc& d, const Shape& s, u32 tile_h, u32 tile_
     return ls;
 }
 
-} // Anonymous namespace
+}
 
 BlockInfo FormatBlockInfo(s32 f) {
     if (f >= 0x79 && f <= 0x94) {
         const auto& block = ASTC_BLOCKS[static_cast<size_t>((f - 0x79) % 14)];
         return {16, block[0], block[1]};
     }
-    if (f >= 0x41 && f <= 0x50) { // DXT / RGTC / BPTC: 4x4 blocks
+    if (f >= 0x41 && f <= 0x50) {
         const bool b8 = f <= 0x42 || f == 0x45 || f == 0x46 || f == 0x49 || f == 0x4A;
         return {b8 ? 8u : 16u, 4, 4};
     }
@@ -244,16 +263,17 @@ TextureLayout ComputeTextureLayout(const TextureLayoutDesc& d) {
         o.align = t.bytes == 12 ? 4 : t.bytes;
         return o;
     }
-    if (d.flags & 0x50) { // LINEAR or LINEAR_RENDER_TARGET
+    if (d.flags & 0x50) {
         o.align = (d.flags & TexFlag::LinearRenderTarget) ? 128 : 32;
         const u32 stride =
             d.stride ? d.stride : (t.bytes * Blk(s.w, t.width) + o.align - 1) & ~(o.align - 1);
         o.layer_size = o.size = static_cast<u64>(stride) * s.h;
         return o;
     }
+    const std::optional<SparseTile> sparse = SparseTileOf(d, s, t);
     u32 tile_h = 0;
     u32 tile_d = 0;
-    if (d.pkg_block_h) { // packaged byte 0: low nibble block height, high nibble block depth
+    if (d.pkg_block_h) {
         const u32 pl = static_cast<u32>(d.pkg_block_h - 1) & 0xff;
         if (s.dims_per_layer >= 2) {
             tile_h = pl & 0xf;
@@ -261,11 +281,9 @@ TextureLayout ComputeTextureLayout(const TextureLayoutDesc& d) {
         if (s.dims_per_layer == 3) {
             tile_d = pl >> 4;
         }
-    } else if (s.dims_per_layer == 2 && IsSparse(d) && SparseTileHeight(t.bytes) >= 0 &&
-               Blk(s.w * sx, t.width) * t.bytes >=
-                   (128u >> SparseTileHeight(t.bytes)) * 64 &&
-               Blk(s.h * sy, t.height) >= (8u << SparseTileHeight(t.bytes))) {
-        tile_h = static_cast<u32>(SparseTileHeight(t.bytes));
+    } else if (sparse) {
+        tile_h = sparse->h;
+        tile_d = sparse->d;
     } else if (s.dims_per_layer == 2) {
         const u32 ah = Blk(s.h * sy, t.height);
         tile_h = PickTile(ah * 3 / 16);
@@ -273,11 +291,7 @@ TextureLayout ComputeTextureLayout(const TextureLayoutDesc& d) {
         tile_d = PickTile(s.z + s.z / 2);
     }
     u64 ls = LayerBytes(d, s, tile_h, tile_d, t);
-    // MINIMAL_LAYOUT keeps the automatic block height and depth only when the whole layer is no
-    // larger than with 1-GOB blocks, else it takes 1-GOB blocks. A packaged layout and a sparse
-    // texture's tiles keep their own.
-    if ((d.flags & TexFlag::MinimalLayout) && !d.pkg_block_h && !IsSparse(d) &&
-        (tile_h || tile_d)) {
+    if ((d.flags & TexFlag::MinimalLayout) && !d.pkg_block_h && !sparse && (tile_h || tile_d)) {
         const u64 one = LayerBytes(d, s, 0, 0, t);
         if (one != ls) {
             tile_h = tile_d = 0;
@@ -286,9 +300,9 @@ TextureLayout ComputeTextureLayout(const TextureLayoutDesc& d) {
     }
     o.tile_h = tile_h;
     o.tile_d = tile_d;
-    o.layer_size = ls;
-    o.size = s.layered ? ls * s.z : ls;
-    o.align = IsSparse(d) ? static_cast<u32>(SPARSE_TILE) : 512;
+    o.layer_size = sparse ? (ls + SPARSE_TILE - 1) & ~(SPARSE_TILE - 1) : ls;
+    o.size = s.layered ? o.layer_size * s.z : ls;
+    o.align = sparse ? static_cast<u32>(SPARSE_TILE) : 512;
     return o;
 }
 
@@ -312,6 +326,26 @@ u32 TextureLevelGobs(const TextureLayoutDesc& d, u32 level) {
     u32 gobs = 0;
     LevelWalk(d, level, s, layout.tile_h, layout.tile_d, t, &gobs);
     return gobs;
+}
+
+u32 TextureLevelStrideAlignment(const TextureLayoutDesc& d, u32 level) {
+    u32 sx, sy;
+    SamplesXY(d.samples, sx, sy);
+    if (!IsSparse(d) || sx * sy != 1) {
+        return 0;
+    }
+    const u32 gobs = TextureLevelGobs(d, level);
+    if (gobs == 0) {
+        return 0;
+    }
+    const BlockInfo t = FormatBlockInfo(d.format);
+    const u32 columns = Blk(Mip(static_cast<u32>(d.width), level), t.width);
+    u32 alignment = 0;
+    while (Common::DivCeilLog2(Common::AlignUpLog2(columns, alignment) * t.bytes,
+                               Tegra::Texture::GOB_SIZE_X_SHIFT) < gobs) {
+        ++alignment;
+    }
+    return alignment;
 }
 
 void TextureLevelTiles(const TextureLayoutDesc& d, u32 level, u32& tile_h, u32& tile_d) {
@@ -340,8 +374,6 @@ std::optional<BlockViewAlias> BlockViewAliasOf(const TextureLayoutDesc& base, s3
         return std::nullopt;
     }
     const Shape s = ShapeOf(base);
-    // A 3D level interleaves its slices in GOB blocks of 2^tile_d slices: no slice is a 2D image
-    // of its own, so the alias of a 3D level is a 3D texture of all its slices (layer 0).
     const bool volume = s.dims_per_layer == 3;
     if ((s.dims_per_layer != 2 && !volume) || level >= (base.levels ? base.levels : 1) ||
         layer >= (s.layered ? s.z : 1)) {
@@ -362,9 +394,8 @@ std::optional<BlockViewAlias> BlockViewAliasOf(const TextureLayoutDesc& base, s3
         .depth = volume ? Mip(s.z, level) : 1,
         .levels = 1,
         .stride = 0,
-        // The level's own block height and depth: a single-level texture would pick its own
-        // otherwise.
         .pkg_block_h = static_cast<s32>(tile_h | tile_d << 4) + 1,
+        .maxwell_gob_layout = base.maxwell_gob_layout,
     };
     alias.offset = static_cast<u64>(layer) * ComputeTextureLayout(base).layer_size +
                    TextureLevelOffset(base, level);
@@ -373,7 +404,7 @@ std::optional<BlockViewAlias> BlockViewAliasOf(const TextureLayoutDesc& base, s3
     TextureLevelTiles(alias.desc, 0, alias_h, alias_d);
     if (alias_h != tile_h || alias_d != tile_d ||
         TextureLevelGobs(alias.desc, 0) != TextureLevelGobs(base, level)) {
-        return std::nullopt; // e.g. a sparse texture pads its tiled levels to whole tiles
+        return std::nullopt;
     }
     return alias;
 }
@@ -388,7 +419,7 @@ std::optional<SparseShape> SparseTileShape(const TextureLayoutDesc& d, u32 level
     const u32 sh = static_cast<u32>(SparseTileHeight(t.bytes));
     const TextureLayout layout = ComputeTextureLayout(d);
     if (layout.tile_h != sh || layout.tile_d != 0) {
-        return std::nullopt; // the texture is too small for tiles: ordinary block-linear
+        return std::nullopt;
     }
     SparseShape shape{
         .tile_cols = ((128u >> sh) * 64) / t.bytes,
@@ -396,8 +427,6 @@ std::optional<SparseShape> SparseTileShape(const TextureLayoutDesc& d, u32 level
         .tile_h = sh,
         .tiled_levels = 0,
     };
-    // The levels LevelWalk pads to whole tiles: the leading ones that are at least a tile wide
-    // and tall.
     for (u32 level = 0; level < levels; ++level) {
         const u32 cols = Blk(Mip(s.w, level), t.width);
         const u32 rows = Blk(Mip(s.h, level), t.height);
@@ -412,4 +441,4 @@ std::optional<SparseShape> SparseTileShape(const TextureLayoutDesc& d, u32 level
     return shape;
 }
 
-} // namespace Vulkan::Nvn
+}

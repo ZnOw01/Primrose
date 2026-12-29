@@ -10,21 +10,24 @@
 
 namespace Vulkan {
 
-/**
- * Create a Vulkan instance
- *
- * @param library            Dynamic library to load the Vulkan instance from
- * @param dld                Dispatch table to load function pointers into
- * @param required_version   Required Vulkan version (for example, VK_API_VERSION_1_1)
- * @param window_type        Window system type's enabled extension
- * @param enable_validation  Whether to enable Vulkan validation layers or not
- *
- * @return A new Vulkan instance
- * @throw vk::Exception on failure
- */
-[[nodiscard]] vk::Instance CreateInstance(
+[[nodiscard]] VkResult TryCreateInstance(
     const Common::DynamicLibrary& library, vk::InstanceDispatch& dld, u32 required_version,
+    vk::Instance& instance,
     Core::Frontend::WindowSystemType window_type = Core::Frontend::WindowSystemType::Headless,
     bool enable_validation = false);
 
-} // namespace Vulkan
+[[nodiscard]] inline vk::Instance CreateInstance(
+    const Common::DynamicLibrary& library, vk::InstanceDispatch& dld, u32 required_version,
+    Core::Frontend::WindowSystemType window_type = Core::Frontend::WindowSystemType::Headless,
+    bool enable_validation = false) {
+    vk::Instance instance;
+    vk::Check(TryCreateInstance(library, dld, required_version, instance, window_type,
+                                enable_validation));
+    return instance;
+}
+
+[[nodiscard]] VkResult TryGetFirstPhysicalDevice(const Common::DynamicLibrary& library,
+                                                 vk::InstanceDispatch& dld, vk::Instance& instance,
+                                                 vk::PhysicalDevice& physical_device);
+
+}

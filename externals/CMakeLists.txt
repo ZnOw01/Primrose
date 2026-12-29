@@ -116,7 +116,8 @@ if(ENABLE_CUBEB)
             endif()
             set_target_properties(cubeb PROPERTIES COMPILE_OPTIONS "")
             target_compile_options(cubeb INTERFACE
-                $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-implicit-const-int-float-conversion>
+                $<$<COMPILE_LANG_AND_ID:C,Clang,AppleClang>:-Wno-implicit-const-int-float-conversion>
+                $<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:-Wno-implicit-const-int-float-conversion>
                 $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-shadow>
                 $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-declarations>
                 $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-return-type>
@@ -196,7 +197,7 @@ if (YUZU_USE_BUNDLED_SIRIT)
     AddJsonPackage(sirit-ci)
 else()
     AddJsonPackage(sirit)
-    if(MSVC AND CXX_CLANG)
+    if(CXX_CLANG_CL)
         target_compile_options(siritobj PRIVATE
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-error=unused-command-line-argument>
         )
@@ -462,4 +463,8 @@ if (APPLE)
 
         set(MOLTENVK_LIBRARY "${moltenvk_SOURCE_DIR}/MoltenVK/dylib/macOS/libMoltenVK.dylib" CACHE STRING "" FORCE)
     endif()
+endif()
+
+if (ENABLE_SW2_NATIVE_CONTROLLERS)
+    add_subdirectory(sw2_input_bridge)
 endif()

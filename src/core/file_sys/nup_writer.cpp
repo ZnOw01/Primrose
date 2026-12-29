@@ -28,6 +28,9 @@
 
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
+#include "common/logging.h"
+#include "common/scope_exit.h"
+#include "core/file_sys/extraction_boundary.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/nup_container.h"
@@ -136,9 +139,6 @@ std::optional<u64> ParseDecimal(const std::string& name) {
 
 fs::path LaunchProgramDir(const fs::path& storage);
 
-// The exefs folder a dump boots from: the newest updates/<version>, else base, else the root
-// (in a multi-program storage, its launch program). Each must hold main, main.npdm and a romfs
-// folder next to it or under base.
 bool HasBootableExeFS(const fs::path& root) {
     const auto bootable = [](const fs::path& exefs) {
         return !exefs.empty() && IsFile(exefs / "main") && IsFile(exefs / "main.npdm");
@@ -217,7 +217,6 @@ std::vector<u8> ReadWholeFile(const fs::path& path) {
     return data;
 }
 
-// Same as pack.py: the program ID at ACI0 + 0x10, whatever the NPDM header revision.
 std::optional<u64> NpdmProgramId(std::span<const u8> npdm) {
     static constexpr std::array<u8, 4> aci0{'A', 'C', 'I', '0'};
     const auto it = std::search(npdm.begin(), npdm.end(), aci0.begin(), aci0.end());
@@ -232,8 +231,6 @@ std::optional<u64> NpdmProgramId(std::span<const u8> npdm) {
     return id;
 }
 
-// Multi-program dumps keep each program of base/ and updates/<version>/ in program/<index>/.
-// The folders by index; empty for the plain layout.
 std::vector<fs::path> ProgramDirs(const fs::path& storage) {
     std::vector<std::pair<u64, fs::path>> found;
     const auto programs = FindDirectory(storage, "program");
@@ -270,8 +267,6 @@ bool IsSwitch2TitleId(u64 title_id) {
     return (title_id >> 56) == 0x04;
 }
 
-// The folder a storage boots from: the storage itself, or in a multi-program storage the Switch
-// 2 program (a Switch 2 Edition is a later program of its application), else the first.
 fs::path LaunchProgramDir(const fs::path& storage) {
     const auto dirs = ProgramDirs(storage);
     if (dirs.empty()) {
@@ -334,9 +329,6 @@ private:
 
 class ZstdContext {
 public:
-    // Archives must be byte-identical across platforms, so compression is always
-    // single-threaded (zstd's multithreaded frames differ) and every frame parameter is set
-    // explicitly instead of relying on library defaults.
     explicit ZstdContext(int level) : cctx{ZSTD_createCCtx()} {
         if (!cctx || ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level)) ||
             ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, 0)) ||
@@ -352,8 +344,6 @@ public:
     ZstdContext(const ZstdContext&) = delete;
     ZstdContext& operator=(const ZstdContext&) = delete;
 
-    // The pledged size makes zstd record the content size in the frame header, which the
-    // format requires.
     void Begin(u64 size) {
         if (ZSTD_isError(ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only)) ||
             ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(cctx, size))) {
@@ -369,8 +359,6 @@ private:
     ZSTD_CCtx* cctx;
 };
 
-// One package and the metadata it is written with. The plan is everything that must survive a
-// low-storage run deleting its sources, so it is what the journal stores.
 struct PlanPackage {
     u8 kind{};
     u8 flags{};
@@ -381,8 +369,8 @@ struct PlanPackage {
 
 struct PlanEntry {
     u32 package{};
-    std::string path;   // inside the package tree, e.g. "romfs/Data/file.bin"
-    std::string source; // relative to the dump root
+    std::string path;
+    std::string source;
     bool directory{};
 };
 
@@ -416,7 +404,7 @@ struct Layout {
     };
     std::vector<Dir> dirs;
     std::vector<File> files;
-    std::vector<u64> children; // FileTag | file index, or dir index
+    std::vector<u64> children;
     std::vector<Package> packages;
     std::string pool;
     std::unordered_map<std::string, u32> pool_index;
@@ -434,7 +422,6 @@ struct Layout {
     }
 };
 
-// Children sorted by the bytes of their names: std::string compares as unsigned char.
 struct TreeDir {
     struct Child {
         std::unique_ptr<TreeDir> dir;
@@ -453,8 +440,6 @@ struct TreeDir {
     }
 };
 
-// Lays out nodes as pack.py does: directories in pre-order, each directory's child slots
-// contiguous, its files numbered in slot order before its subdirectories are visited.
 u32 AssignDir(TreeDir& dir, Layout& layout) {
     const auto id = static_cast<u32>(layout.dirs.size());
     layout.dirs.push_back({dir.name, static_cast<u32>(layout.children.size()),
@@ -585,8 +570,6 @@ std::vector<u8> StringBytes(const std::string& value) {
     return {value.begin(), value.end()};
 }
 
-// The dump's own loader supplies control data and the display version, the same way a loose
-// dump reports them when it boots (control.nacp beside it, else the RomFS's version tag).
 std::unique_ptr<Loader::AppLoader_DeconstructedRomDirectory> OpenLoader(
     RealVfsFilesystem& vfs, const fs::path& package_dir) {
     const auto exefs = FindDirectory(package_dir, "exefs");
@@ -619,9 +602,6 @@ public:
         }
 
         if (!dlc.empty()) {
-            // dlc/<add-on title ID>/<content>/ holds exefs/romfs directly, or base/ and
-            // updates/<version>/ (plain or with program/0/). Dumped add-on updates are complete
-            // trees, so only the newest is packed.
             struct Addon {
                 std::string name;
                 fs::path path;
@@ -680,7 +660,6 @@ public:
     }
 
 private:
-    // updates/<version>/ folders, oldest first.
     static std::vector<std::pair<u64, fs::path>> UpdateDirs(const fs::path& updates) {
         std::vector<std::pair<u64, fs::path>> versions;
         std::error_code ec;
@@ -697,7 +676,6 @@ private:
         return versions;
     }
 
-    // The packable folder of an add-on storage: itself, or its first program with content.
     static fs::path AddonContentDir(const fs::path& storage) {
         if (storage.empty()) {
             return {};
@@ -722,9 +700,6 @@ private:
         });
     }
 
-    // Multi-program dumps: base/ and updates/<version>/ hold program/<index>/ folders (a plain
-    // storage counts as one program). Packages are grouped by NPDM program ID; the Switch 2
-    // program starts, and a program without a base boots from its standalone updates.
     void AddProgramFolders(const fs::path& base, const fs::path& updates) {
         struct Program {
             fs::path base;
@@ -773,7 +748,6 @@ private:
         for (const auto& [id, program] : programs) {
             order.push_back(id);
         }
-        // The launch program goes first, so its control data names the application.
         const auto launch = std::ranges::find_if(order, IsSwitch2TitleId);
         if (launch != order.end()) {
             std::rotate(order.begin(), launch, launch + 1);
@@ -806,9 +780,6 @@ private:
         const u8 update_flags = base_title_id ? 0 : FlagStandaloneUpdate;
         AddUpdates(updates, update_flags, base_title_id.value_or(0));
 
-        // Further programs of a multi-program application (SPEC §3.1.3):
-        // programs/<program ID>/ holds that program's exefs/romfs and its updates/<version>/.
-        // base/ stays the program that starts.
         const auto programs = FindDirectory(dump_root, "programs");
         if (!programs.empty() && base_title_id) {
             std::vector<std::pair<u64, fs::path>> extra;
@@ -835,7 +806,6 @@ private:
         }
     }
 
-    // Adds updates/<version>/ folders as update packages, oldest first.
     void AddUpdates(const fs::path& updates, u8 flags, u64 title_id) {
         if (updates.empty()) {
             return;
@@ -874,7 +844,6 @@ private:
         return false;
     }
 
-    // Returns the package's title ID: the NPDM program ID, else the folder's or base's.
     u64 AddPackage(u8 kind, const fs::path& dir, u32 version,
                    const std::vector<std::string>& skip, u8 flags = 0, u64 fallback_id = 0) {
         const auto index = static_cast<u32>(plan.packages.size());
@@ -921,9 +890,6 @@ private:
                 std::ranges::find(skip, lower) != skip.end()) {
                 continue;
             }
-            // Keep the dump's own layout for anything that is not exefs/romfs, the
-            // same way the reference packer does: a root-level data/ folder stays
-            // data/, and other extras keep their name instead of moving under data/.
             if (entry.is_directory(ec)) {
                 CollectTree(index, entry.path(), name);
             } else {
@@ -933,10 +899,7 @@ private:
         return plan.packages.back().title_id;
     }
 
-    // Names, icon and control data belong to the base package, or the first one without a base.
-    // Our dumps rarely carry a control folder; when one does, the base's own wins, then updates.
     void AddApplicationMetadata() {
-        // With several programs, the one that starts names the application.
         auto app = std::ranges::find_if(plan.packages, [](const PlanPackage& package) {
             return package.kind != KindAddon && (package.flags & FlagLaunchProgram) != 0;
         });
@@ -983,7 +946,6 @@ private:
             SetTlv(tlvs, TlvIcon, overrides.icon);
         }
         if (!overrides.display_version.empty()) {
-            // The loader reports the newest update's version when there is one.
             SetTlv(tlvs, TlvDisplayVersion, StringBytes(overrides.display_version));
             std::optional<u32> newest;
             for (u32 i = 0; i < plan.packages.size(); ++i) {
@@ -1020,7 +982,6 @@ private:
             throw PackError(PackResult::InvalidSource,
                             "unsupported file type: " + ToUtf8(entry.path()));
         }
-        // Dump-tool listings are excluded by the spec.
         if (entry.path().filename() == ".listing" || IsExcluded(entry.path())) {
             return;
         }
@@ -1150,7 +1111,9 @@ public:
         if (fs::exists(archive, ec)) {
             throw PackError(PackResult::IoError, "archive already exists: " + ToUtf8(archive));
         }
-        // A journal without a complete plan line was cut short before anything was deleted.
+        if (ec) {
+            throw PackError(PackResult::IoError, "cannot inspect archive: " + ec.message());
+        }
         const bool resume =
             options.delete_sources && HasResumableJournal(archive) && LoadJournal();
         if (resume) {
@@ -1208,7 +1171,7 @@ public:
 
     void Abort() {
         out.Close();
-        if (!options.delete_sources) {
+        if (opened_part && !options.delete_sources) {
             RemoveFile(part);
         }
     }
@@ -1220,6 +1183,7 @@ private:
         if (!out.IsOpen()) {
             throw PackError(PackResult::IoError, "cannot create " + ToUtf8(part));
         }
+        opened_part = true;
         WriteZeros(layout.blob_offset);
         cursor = layout.blob_offset;
         if (options.delete_sources) {
@@ -1243,7 +1207,6 @@ private:
             try {
                 json = Json::parse(line);
             } catch (const Json::exception&) {
-                // Only the tail can be torn: the journal is synced before sources are deleted.
                 break;
             }
             if (!have_plan) {
@@ -1284,7 +1247,6 @@ private:
         }
         cursor = end;
 
-        // Journaled before an interruption, but the delete never happened.
         for (const auto& [index, extent] : journaled) {
             RemoveFile(SourceOf(index));
         }
@@ -1347,8 +1309,6 @@ private:
         }
     }
 
-    // Reads the whole source through `sink`, checking that it still has the expected size. A file
-    // read more than once (hashed for dedup, or compressed and then stored raw) counts once.
     template <typename Sink>
     void ReadSource(Common::FS::IOFile& in, u64 size, Sink&& sink) {
         if (!in.Seek(0)) {
@@ -1397,8 +1357,6 @@ private:
         return *compressor;
     }
 
-    // Streams one zstd frame into the archive. Gives up (returns false) as soon as the output is
-    // no smaller than the input.
     bool WriteCompressed(Common::FS::IOFile& in, u64 size, u64& stored) {
         auto& zstd = Compressor();
         zstd.Begin(size);
@@ -1453,8 +1411,6 @@ private:
         if (extent.size == 0) {
             known_hash = HashSource(in, 0);
         } else if (sizes_seen.contains(extent.size)) {
-            // Only a file whose size matches an earlier extent can be a duplicate; hash it before
-            // writing anything so the shared extent costs no output.
             known_hash = HashSource(in, extent.size);
             if (const auto it = by_hash.find(*known_hash);
                 it != by_hash.end() && it->second.size == extent.size) {
@@ -1526,7 +1482,6 @@ private:
         }
     }
 
-    // Archive data first, then the journal, then the deletes, so an interruption loses nothing.
     void Checkpoint() {
         if (chunk.empty()) {
             return;
@@ -1555,7 +1510,6 @@ private:
     }
 
     void Finish() {
-        // Meta blocks follow the last extent, as pack.py writes them.
         Seek(cursor);
         std::vector<std::pair<u64, u32>> meta;
         for (const auto& package : plan.packages) {
@@ -1574,7 +1528,6 @@ private:
         unsigned int hash_length{};
         EVP_Digest(toc.data(), toc.size(), toc_hash.data(), &hash_length, EVP_sha256(), nullptr);
 
-        // UUID: SHA-256 over title_id (u64), version (u32) and kind (u8) of each package.
         Sha256 uuid_hash;
         for (const auto& package : plan.packages) {
             std::vector<u8> identity(13);
@@ -1605,8 +1558,6 @@ private:
         }
     }
 
-    // Every field is written little-endian at its documented offset. The package record is
-    // 0x40 bytes with 20 reserved bytes at 0x2C, as NupContainer reads it.
     std::vector<u8> BuildToc(const std::vector<std::pair<u64, u32>>& meta) const {
         std::vector<u8> toc(layout.toc_size);
         const u64 dir_count = layout.dirs.size();
@@ -1643,7 +1594,6 @@ private:
             PutLE(toc, pos + 0x00, layout.pool_index.at(file.name), 4);
             PutLE(toc, pos + 0x04, file.name.size(), 4);
             PutLE(toc, pos + 0x08, extent.size, 8);
-            // Empty files have no extent: offset, size and codec are all zero.
             if (extent.size != 0) {
                 PutLE(toc, pos + 0x10, extent.offset, 8);
                 PutLE(toc, pos + 0x18, extent.stored_size, 8);
@@ -1708,6 +1658,7 @@ private:
     std::unordered_set<u64> sizes_seen;
 
     Common::FS::IOFile out;
+    bool opened_part = false;
     u64 cursor = 0;
     u64 resume_end = 0;
     std::vector<size_t> chunk;
@@ -1721,21 +1672,22 @@ private:
     u64 file_counted = 0;
 };
 
-} // namespace
-
-bool IsLooseDump(const fs::path& dir) {
-    return HasBootableExeFS(dir);
 }
 
-std::optional<fs::path> DumpRootFromMain(const fs::path& main) {
-    // The Qt game list stores the exefs folder rather than exefs/main.
+bool IsLooseDump(const fs::path& dir) try {
+    return HasBootableExeFS(dir);
+} catch (const std::exception& error) {
+    LOG_WARNING(Loader, "Could not inspect loose dump: {}", error.what());
+    return false;
+}
+
+std::optional<fs::path> DumpRootFromMain(const fs::path& main) try {
     std::error_code ec;
     const auto exefs = fs::is_directory(main, ec) ? main : main.parent_path();
     if (Lower(ToUtf8(exefs.filename())) != "exefs") {
         return std::nullopt;
     }
     auto root = exefs.parent_path();
-    // Multi-program dumps: <storage>/program/<index>/exefs.
     if (ParseDecimal(Lower(ToUtf8(root.filename()))) &&
         Lower(ToUtf8(root.parent_path().filename())) == "program") {
         root = root.parent_path().parent_path();
@@ -1750,14 +1702,16 @@ std::optional<fs::path> DumpRootFromMain(const fs::path& main) {
         return std::nullopt;
     }
     return root;
+} catch (const std::exception& error) {
+    LOG_WARNING(Loader, "Could not find loose dump root: {}", error.what());
+    return std::nullopt;
 }
 
-Metadata ProbeMetadata(const fs::path& dump_root) {
+Metadata ProbeMetadata(const fs::path& dump_root) try {
     RealVfsFilesystem vfs;
     const auto base = FindDirectory(dump_root, "base");
     const auto updates = FindDirectory(dump_root, "updates");
 
-    // Newest update first, then the base (or a bare dump's root).
     std::vector<std::pair<u64, fs::path>> update_dirs;
     std::error_code ec;
     if (!updates.empty()) {
@@ -1810,7 +1764,6 @@ Metadata ProbeMetadata(const fs::path& dump_root) {
     if (!base_dir.empty()) {
         probe(base_dir, "base", true);
     }
-    // Names and icons fall back to the updates when the base has none.
     for (const auto& [version, dir] : update_dirs) {
         if (!result.title_name.empty() && !result.icon.empty() && !result.publisher.empty()) {
             break;
@@ -1818,6 +1771,9 @@ Metadata ProbeMetadata(const fs::path& dump_root) {
         probe(dir, "update " + std::to_string(version), true);
     }
     return result;
+} catch (const std::exception& error) {
+    LOG_WARNING(Loader, "Could not read loose dump metadata: {}", error.what());
+    return {};
 }
 
 fs::path DefaultArchivePath(const fs::path& dump_root) {
@@ -1825,44 +1781,46 @@ fs::path DefaultArchivePath(const fs::path& dump_root) {
     if (!root.has_filename()) {
         root = root.parent_path();
     }
-    return root.parent_path() / (root.filename().u8string() + u8".nup");
+    auto filename = root.filename();
+    filename += ".nup";
+    return root.parent_path() / filename;
 }
 
-bool HasResumableJournal(const fs::path& archive) {
+bool HasResumableJournal(const fs::path& archive) try {
     std::error_code ec;
     return fs::exists(WithSuffix(archive, ".part"), ec) &&
            fs::exists(WithSuffix(archive, ".journal"), ec);
+} catch (const std::exception& error) {
+    LOG_WARNING(Loader, "Could not inspect NUP journal: {}", error.what());
+    return false;
 }
 
 PackResult PackDump(const fs::path& dump_root, const fs::path& archive, const PackOptions& options,
                     const std::function<void(const PackProgress&)>& progress,
-                    const std::atomic_bool* cancel, std::string* error_out) {
+                    const std::atomic_bool* cancel, std::string* error_out) try {
     Packer packer{dump_root, archive, options, progress, cancel};
-    try {
-        return packer.Run();
-    } catch (const PackError& e) {
-        packer.Abort();
-        if (error_out) {
-            *error_out = e.what();
-        }
-        return e.result;
-    } catch (const std::exception& e) {
-        packer.Abort();
-        if (error_out) {
-            *error_out = e.what();
-        }
-        return PackResult::IoError;
+    auto cleanup = SCOPE_GUARD { packer.Abort(); };
+    const auto result = packer.Run();
+    cleanup.Cancel();
+    return result;
+} catch (const PackError& error) {
+    if (error_out) {
+        *error_out = error.what();
     }
+    return error.result;
+} catch (const std::exception& error) {
+    if (error_out) {
+        *error_out = error.what();
+    }
+    return PackResult::IoError;
+} catch (...) {
+    if (error_out) {
+        *error_out = "archive packing failed";
+    }
+    return PackResult::IoError;
 }
 
 namespace {
-
-class ExtractError : public std::runtime_error {
-public:
-    ExtractError(ExtractResult result_, const std::string& message)
-        : std::runtime_error(message), result{result_} {}
-    ExtractResult result;
-};
 
 u64 ReadLe(const std::vector<u8>& buf, size_t offset, size_t bytes) {
     u64 value = 0;
@@ -1872,235 +1830,12 @@ u64 ReadLe(const std::vector<u8>& buf, size_t offset, size_t bytes) {
     return value;
 }
 
-void CountDir(const FileSys::VirtualDir& dir, u64& files, u64& bytes) {
-    if (dir == nullptr) {
-        return;
-    }
-    for (const auto& file : dir->GetFiles()) {
-        ++files;
-        bytes += file->GetSize();
-    }
-    for (const auto& sub : dir->GetSubdirectories()) {
-        CountDir(sub, files, bytes);
-    }
-}
-
-// Archive member names are labels, not paths. Reject anything that is not exactly one
-// relative filename component so a crafted archive cannot escape the output directory.
-void CheckedName(const std::string& name) {
-    const auto path = FromUtf8(name);
-    if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
-        name.find('\\') != std::string::npos || name.find(':') != std::string::npos ||
-        name.find('\0') != std::string::npos || path.filename() != path) {
-        throw ExtractError(ExtractResult::InvalidSource, "invalid file name in archive: " + name);
-    }
-}
-
-void WriteDir(const FileSys::VirtualDir& dir, const fs::path& dest, PackProgress& progress,
-              const std::function<void(const PackProgress&)>& progress_cb,
-              const std::atomic_bool* cancel, u64& last_report) {
-    if (dir == nullptr) {
-        return;
-    }
-    std::error_code ec;
-    fs::create_directories(dest, ec);
-    if (ec) {
-        throw ExtractError(ExtractResult::IoError, "cannot create " + ToUtf8(dest));
-    }
-    for (const auto& sub : dir->GetSubdirectories()) {
-        if (cancel && cancel->load()) {
-            throw ExtractError(ExtractResult::Cancelled, "cancelled");
-        }
-        CheckedName(sub->GetName());
-        WriteDir(sub, dest / FromUtf8(sub->GetName()), progress, progress_cb, cancel,
-                 last_report);
-    }
-    std::vector<u8> buffer(ReadBufferSize);
-    for (const auto& file : dir->GetFiles()) {
-        if (cancel && cancel->load()) {
-            throw ExtractError(ExtractResult::Cancelled, "cancelled");
-        }
-        CheckedName(file->GetName());
-        const auto out_path = dest / FromUtf8(file->GetName());
-        Common::FS::IOFile out{out_path, Common::FS::FileAccessMode::Write};
-        if (!out.IsOpen()) {
-            throw ExtractError(ExtractResult::IoError, "cannot write " + ToUtf8(out_path));
-        }
-        const u64 size = file->GetSize();
-        u64 offset = 0;
-        while (offset < size) {
-            if (cancel && cancel->load()) {
-                throw ExtractError(ExtractResult::Cancelled, "cancelled");
-            }
-            const size_t chunk =
-                static_cast<size_t>(std::min<u64>(buffer.size(), size - offset));
-            const size_t got = file->Read(buffer.data(), chunk, static_cast<size_t>(offset));
-            if (got == 0) {
-                throw ExtractError(ExtractResult::IoError,
-                                   "short read of " + file->GetName());
-            }
-            if (out.WriteSpan(std::span<const u8>{buffer.data(), got}) != got) {
-                throw ExtractError(ExtractResult::IoError,
-                                   "write failed, the disk may be full");
-            }
-            offset += got;
-            progress.bytes_done += got;
-            if (progress.bytes_done - last_report >= ProgressStep) {
-                last_report = progress.bytes_done;
-                if (progress_cb) {
-                    progress_cb(progress);
-                }
-            }
-        }
-        out.Close();
-        ++progress.files_done;
-        if (progress_cb) {
-            progress_cb(progress);
-        }
-    }
-}
-
-} // namespace
-
-std::filesystem::path DefaultExtractPath(const std::filesystem::path& archive) {
-    auto parent = archive.parent_path();
-    auto stem = archive.stem();
-    if (stem.empty()) {
-        stem = archive.filename();
-    }
-    return parent / stem;
-}
-
-ExtractResult ExtractNup(const std::filesystem::path& archive, const std::filesystem::path& out_dir,
-                         const std::function<void(const PackProgress&)>& progress_cb,
-                         const std::atomic_bool* cancel, std::string* error_out) {
-    // True once this call has claimed out_dir by creating it or verifying that it is
-    // empty. Cleanup only removes output this call can safely claim; failures before that
-    // point (missing archive, uncreatable or non-empty output) leave everything untouched.
-    bool created = false;
-    bool claimed = false;
-    const auto cleanup = [&] {
-        if (!claimed) {
-            return;
-        }
-        std::error_code rm_ec;
-        if (created) {
-            fs::remove_all(out_dir, rm_ec);
-        } else {
-            for (auto it = fs::directory_iterator(out_dir, rm_ec);
-                 !rm_ec && it != fs::directory_iterator{}; it.increment(rm_ec)) {
-                fs::remove_all(it->path(), rm_ec);
-            }
-        }
-    };
-    try {
-        std::error_code ec;
-        if (!fs::is_regular_file(archive, ec)) {
-            throw ExtractError(ExtractResult::InvalidSource, "not a file: " + ToUtf8(archive));
-        }
-        if (fs::exists(out_dir, ec)) {
-            if (!fs::is_directory(out_dir, ec)) {
-                throw ExtractError(ExtractResult::IoError,
-                                   "output exists and is not a directory: " + ToUtf8(out_dir));
-            }
-            for (auto it = fs::directory_iterator(out_dir, ec); !ec && it != fs::directory_iterator{};
-                 it.increment(ec)) {
-                throw ExtractError(ExtractResult::IoError,
-                                   "output directory already exists: " + ToUtf8(out_dir));
-            }
-            if (ec) {
-                throw ExtractError(ExtractResult::IoError,
-                                   "cannot list " + ToUtf8(out_dir) + ": " + ec.message());
-            }
-            claimed = true;
-        } else {
-            fs::create_directories(out_dir, ec);
-            if (ec) {
-                throw ExtractError(ExtractResult::IoError,
-                                   "cannot create " + ToUtf8(out_dir) + ": " + ec.message());
-            }
-            created = true;
-            claimed = true;
-        }
-
-        RealVfsFilesystem vfs;
-        const auto file =
-            vfs.OpenFile(Common::FS::PathToUTF8String(archive), FileSys::OpenMode::Read);
-        if (!file) {
-            throw ExtractError(ExtractResult::IoError, "cannot open " + ToUtf8(archive));
-        }
-        FileSys::NupContainer nup{file};
-        if (nup.GetStatus() != Loader::ResultStatus::Success) {
-            throw ExtractError(ExtractResult::InvalidSource,
-                               "not a valid NUP file: " + ToUtf8(archive));
-        }
-        const auto& packages = nup.GetPackages();
-        if (packages.empty()) {
-            throw ExtractError(ExtractResult::InvalidSource, "NUP has no packages");
-        }
-
-        const bool bare =
-            packages.size() == 1 && packages[0].kind == FileSys::NupContainer::PackageKind::Base;
-        // Programs other than the one that starts go to programs/<program ID>/ (SPEC §3.1.3).
-        const bool multi_program = nup.GetProgramIds().size() > 1;
-        const auto launch = nup.FindLaunchProgram();
-        const auto program_dir = [&](u64 title_id) {
-            return multi_program && title_id != launch
-                       ? out_dir / "programs" / fmt::format("{:016X}", title_id)
-                       : out_dir;
-        };
-
-        PackProgress progress{};
-        std::vector<std::pair<size_t, fs::path>> targets;
-        for (size_t i = 0; i < packages.size(); ++i) {
-            const auto& package = packages[i];
-            fs::path dest;
-            if (bare) {
-                dest = out_dir;
-            } else if (package.kind == FileSys::NupContainer::PackageKind::Base) {
-                const auto root = program_dir(package.title_id);
-                dest = root == out_dir ? out_dir / "base" : root;
-            } else if (package.kind == FileSys::NupContainer::PackageKind::Update) {
-                dest = program_dir(package.title_id) / "updates" / std::to_string(package.version);
-            } else {
-                // Named by version, which packing reads back from the folder name.
-                dest = out_dir / "dlc" / fmt::format("{:016X}", package.title_id) /
-                       std::to_string(package.version);
-            }
-            targets.emplace_back(i, dest);
-            u64 files = 0, bytes = 0;
-            CountDir(nup.GetPackageDir(i), files, bytes);
-            progress.files_total += files;
-            progress.bytes_total += bytes;
-        }
-        if (progress_cb) {
-            progress_cb(progress);
-        }
-        u64 last_report = 0;
-        for (const auto& [index, dest] : targets) {
-            WriteDir(nup.GetPackageDir(index), dest, progress, progress_cb, cancel, last_report);
-        }
-        return ExtractResult::Success;
-    } catch (const ExtractError& e) {
-        if (e.result != ExtractResult::Success) {
-            cleanup();
-        }
-        if (error_out) {
-            *error_out = e.what();
-        }
-        return e.result;
-    } catch (const std::exception& e) {
-        cleanup();
-        if (error_out) {
-            *error_out = e.what();
-        }
-        return ExtractResult::IoError;
-    }
 }
 
 namespace {
 
-std::vector<std::pair<u16, std::vector<u8>>> ParseTlvs(const std::vector<u8>& block) {
+std::optional<std::vector<std::pair<u16, std::vector<u8>>>> ParseTlvs(
+    const std::vector<u8>& block) {
     std::vector<std::pair<u16, std::vector<u8>>> out;
     size_t pos = 0;
     while (pos + 8 <= block.size()) {
@@ -2110,8 +1845,8 @@ std::vector<std::pair<u16, std::vector<u8>>> ParseTlvs(const std::vector<u8>& bl
                                           (static_cast<u32>(block[pos + 6]) << 16) |
                                           (static_cast<u32>(block[pos + 7]) << 24));
         pos += 8;
-        if (pos + size > block.size()) {
-            throw std::runtime_error("malformed meta block");
+        if (size > block.size() - pos) {
+            return std::nullopt;
         }
         out.emplace_back(type, std::vector<u8>(block.begin() + pos, block.begin() + pos + size));
         pos += size;
@@ -2130,7 +1865,6 @@ void SetOrRemoveTlv(std::vector<std::pair<u16, std::vector<u8>>>& tlvs, u16 type
     }
 }
 
-// Records of: u8 tag length, tag, u32 name length, name.
 std::vector<u8> SerializeLocalizedTitles(
     const std::vector<std::pair<std::string, std::string>>& titles) {
     std::vector<u8> out;
@@ -2148,7 +1882,6 @@ std::vector<u8> SerializeLocalizedTitles(
     return out;
 }
 
-// Highest-version Update package, if any. Pack and load treat this as the effective update.
 std::optional<size_t> NewestUpdateIndex(
     const std::vector<FileSys::NupContainer::PackageInfo>& packages) {
     std::optional<size_t> best;
@@ -2163,8 +1896,6 @@ std::optional<size_t> NewestUpdateIndex(
     return best;
 }
 
-// Base package, or the first package when the container has no base: the same target the
-// packer attaches application metadata to.
 size_t NupEditTargetIndex(const std::vector<FileSys::NupContainer::PackageInfo>& packages) {
     for (size_t i = 0; i < packages.size(); ++i) {
         if (packages[i].kind == FileSys::NupContainer::PackageKind::Base) {
@@ -2174,9 +1905,9 @@ size_t NupEditTargetIndex(const std::vector<FileSys::NupContainer::PackageInfo>&
     return 0;
 }
 
-} // namespace
+}
 
-Metadata ProbeNupMetadata(const fs::path& archive) {
+Metadata ProbeNupMetadata(const fs::path& archive) try {
     Metadata out;
     RealVfsFilesystem vfs;
     const auto file =
@@ -2195,7 +1926,6 @@ Metadata ProbeNupMetadata(const fs::path& archive) {
     out.icon = package.icon;
     out.publisher = package.publisher;
     out.localized_titles = package.localized_titles;
-    // Prefill the version the loader actually displays: the newest update's when one exists.
     if (const auto update = NewestUpdateIndex(packages);
         update && !packages[*update].display_version.empty()) {
         out.display_version = packages[*update].display_version;
@@ -2204,11 +1934,14 @@ Metadata ProbeNupMetadata(const fs::path& archive) {
     }
     out.version_source = "NUP";
     return out;
+} catch (const std::exception& error) {
+    LOG_WARNING(Loader, "Could not read NUP metadata: {}", error.what());
+    return {};
 }
 
 EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
                            std::string* error_out, const std::atomic_bool* cancel,
-                           const std::function<void(const PackProgress&)>& progress_cb) {
+                           const std::function<void(const PackProgress&)>& progress_cb) try {
     const auto fail = [&](EditResult result, const std::string& message) {
         if (error_out) {
             *error_out = message;
@@ -2223,10 +1956,7 @@ EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
     if (!fs::is_regular_file(archive, ec)) {
         return fail(EditResult::InvalidSource, "not a file: " + ToUtf8(archive));
     }
-    // The probe objects hold the archive open; release them before rewriting it so the
-    // replace below never runs against an open handle.
     size_t target = 0;
-    // The newest update when it is not the target itself; NoUpdate otherwise.
     constexpr size_t NoUpdate = std::numeric_limits<size_t>::max();
     size_t update = NoUpdate;
     size_t package_total = 0;
@@ -2353,7 +2083,11 @@ EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
             }
         }
         if (i == target || (edit.display_version && update != NoUpdate && i == update)) {
-            auto tlvs = ParseTlvs(block);
+            auto parsed = ParseTlvs(block);
+            if (!parsed) {
+                return fail(EditResult::InvalidSource, "malformed meta block");
+            }
+            auto& tlvs = *parsed;
             if (i == target) {
                 if (edit.title_name) {
                     SetOrRemoveTlv(tlvs, TlvTitleName, StringBytes(*edit.title_name));
@@ -2396,8 +2130,9 @@ EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
     eprogress.bytes_total = new_file_size;
     eprogress.files_total = 1;
     u64 last_write_report = 0;
-    if (progress_cb) {
-        progress_cb(eprogress);
+    std::string write_error;
+    if (!NotifyExtractionProgress(progress_cb, eprogress, write_error)) {
+        return fail(EditResult::IoError, write_error);
     }
 
     std::vector<u8> new_toc = toc;
@@ -2435,69 +2170,75 @@ EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
     if (!out.IsOpen()) {
         return fail(EditResult::IoError, "cannot create " + ToUtf8(part));
     }
-    const auto write_all = [&](const u8* data, size_t size) {
-        if (out.WriteSpan(std::span<const u8>{data, size}) != size) {
-            throw std::runtime_error("write failed, the disk may be full");
-        }
-        eprogress.bytes_done += size;
-        if (eprogress.bytes_done - last_write_report >= ProgressStep && progress_cb) {
-            last_write_report = eprogress.bytes_done;
-            progress_cb(eprogress);
+    auto cleanup = SCOPE_GUARD {
+        out.Close();
+        std::error_code remove_error;
+        fs::remove(part, remove_error);
+        if (remove_error) {
+            LOG_WARNING(Loader, "Could not clean up temporary NUP edit: {}", remove_error.message());
         }
     };
-    try {
-        write_all(new_super.data(), new_super.size());
-        write_all(new_toc.data(), new_toc.size());
-        // Extent offsets are absolute: preserve any padding between the TOC and the blob
-        // region instead of shifting the blob down.
-        const u64 toc_end = SuperblockSize + new_toc.size();
-        if (toc_end > blob_offset) {
-            throw std::runtime_error("rewritten TOC overlaps the blob region");
+    const auto write_all = [&](std::span<const u8> data) {
+        if (out.WriteSpan(data) != data.size()) {
+            write_error = "write failed, the disk may be full";
+            return false;
         }
-        u64 gap = blob_offset - toc_end;
-        static constexpr std::array<u8, 4096> zeros{};
-        while (gap > 0) {
-            const size_t chunk = static_cast<size_t>(std::min<u64>(gap, zeros.size()));
-            write_all(zeros.data(), chunk);
-            gap -= chunk;
+        eprogress.bytes_done += data.size();
+        if (eprogress.bytes_done - last_write_report >= ProgressStep) {
+            last_write_report = eprogress.bytes_done;
+            return NotifyExtractionProgress(progress_cb, eprogress, write_error);
         }
-        std::vector<u8> buffer(ReadBufferSize);
-        u64 remaining = meta_start - blob_offset;
-        if (!in.Seek(static_cast<s64>(blob_offset))) {
-            throw std::runtime_error("cannot seek to blob");
+        return true;
+    };
+    if (!write_all(new_super) || !write_all(new_toc)) {
+        return fail(EditResult::IoError, write_error);
+    }
+    const u64 toc_end = SuperblockSize + new_toc.size();
+    if (toc_end > blob_offset) {
+        return fail(EditResult::InvalidSource, "rewritten TOC overlaps the blob region");
+    }
+    u64 gap = blob_offset - toc_end;
+    static constexpr std::array<u8, 4096> zeros{};
+    while (gap > 0) {
+        const size_t chunk = static_cast<size_t>(std::min<u64>(gap, zeros.size()));
+        if (!write_all(std::span{zeros}.first(chunk))) {
+            return fail(EditResult::IoError, write_error);
         }
-        while (remaining > 0) {
-            if (cancel && cancel->load()) {
-                out.Close();
-                std::error_code rm_ec;
-                fs::remove(part, rm_ec);
-                return EditResult::Cancelled;
-            }
-            const size_t chunk = static_cast<size_t>(std::min<u64>(buffer.size(), remaining));
-            const size_t got = in.ReadSpan(std::span<u8>{buffer.data(), chunk});
-            if (got == 0) {
-                throw std::runtime_error("short read of blob");
-            }
-            write_all(buffer.data(), got);
-            remaining -= got;
+        gap -= chunk;
+    }
+    std::vector<u8> buffer(ReadBufferSize);
+    u64 remaining = meta_start - blob_offset;
+    if (!in.Seek(static_cast<s64>(blob_offset))) {
+        return fail(EditResult::IoError, "cannot seek to blob");
+    }
+    while (remaining > 0) {
+        if (cancel && cancel->load()) {
+            return EditResult::Cancelled;
         }
-        for (const auto& block : new_metas) {
-            if (!block.empty()) {
-                write_all(block.data(), block.size());
-            }
+        const size_t chunk = static_cast<size_t>(std::min<u64>(buffer.size(), remaining));
+        const size_t got = in.ReadSpan(std::span{buffer}.first(chunk));
+        if (got == 0) {
+            return fail(EditResult::IoError, "short read of blob");
         }
-        eprogress.files_done = 1;
-        if (progress_cb) {
-            progress_cb(eprogress);
+        if (!write_all(std::span{buffer}.first(got))) {
+            return fail(EditResult::IoError, write_error);
         }
-        if (!out.SetSize(new_file_size) || !out.Commit()) {
-            throw std::runtime_error("cannot finish " + ToUtf8(part));
+        remaining -= got;
+    }
+    for (const auto& block : new_metas) {
+        if (!block.empty() && !write_all(block)) {
+            return fail(EditResult::IoError, write_error);
         }
-    } catch (const std::exception& e) {
-        out.Close();
-        std::error_code rm_ec;
-        fs::remove(part, rm_ec);
-        return fail(EditResult::IoError, e.what());
+    }
+    eprogress.files_done = 1;
+    if (!NotifyExtractionProgress(progress_cb, eprogress, write_error)) {
+        return fail(EditResult::IoError, write_error);
+    }
+    if (cancel && cancel->load()) {
+        return EditResult::Cancelled;
+    }
+    if (!out.SetSize(new_file_size) || !out.Commit()) {
+        return fail(EditResult::IoError, "cannot finish " + ToUtf8(part));
     }
     out.Close();
     in.Close();
@@ -2508,8 +2249,6 @@ EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
             check_vfs.OpenFile(Common::FS::PathToUTF8String(part), FileSys::OpenMode::Read);
         FileSys::NupContainer check{check_file};
         if (check.GetStatus() != Loader::ResultStatus::Success) {
-            std::error_code rm_ec;
-            fs::remove(part, rm_ec);
             return fail(EditResult::IoError, "edited file failed validation");
         }
     }
@@ -2517,12 +2256,15 @@ EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
     std::error_code rename_ec;
     fs::rename(part, archive, rename_ec);
     if (rename_ec) {
-        std::error_code rm_ec;
-        fs::remove(part, rm_ec);
         return fail(EditResult::IoError, "cannot replace archive: " + rename_ec.message());
     }
+    cleanup.Cancel();
     return EditResult::Success;
+} catch (const std::exception& error) {
+    if (error_out) {
+        *error_out = error.what();
+    }
+    return EditResult::IoError;
 }
 
-
-} // namespace FileSys::Nup
+}

@@ -8,9 +8,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 Executes the command lists the NVN recorder (`src/video_core/nvn`) produces, directly on Vulkan.
 It implements `VideoCommon::Nvn::Sink` and is only constructed when the NVN HLE is chosen for the
 game (`Settings::ResolveNvnHle`: `EDEN_NX2_NVN_HLE` (anything but `0` = on, `0` = off) when set, else
-the `graphics_path` setting, default HLE, for a Switch 2 program); with the HLE off nothing in this
-directory runs. The choice and its reason are logged (`[nvn] graphics path: ...`). A Vulkan device
-without buffer device addresses or 64-bit shader integers, a failed context creation, or a renderer
+the `graphics_path` setting for a Switch 2 program; the emulated GPU is the default and VTX-HLE is
+opt-in); with the HLE off nothing in this directory runs. The choice and its reason are logged
+(`[nvn] graphics path: ...`). A Vulkan device without buffer device addresses or 64-bit shader
+integers, a failed context creation, or a renderer
 that is not Vulkan leave the game on the emulated GPU (one log line each; the bridge's first NVN
 call finds no sink and passes through to the game's own NVN).
 
@@ -34,11 +35,33 @@ exposes it through `NvnSink()`. The core never sees the Vulkan types.
 | Thread | Role |
 |---|---|
 | caller (guest) | `Sink` calls only enqueue a command and, for `Submit`/`Present`, an `InFlight` entry (both under one mutex, so global order is preserved). |
-| `NvnReplay` | Owns every host object (pools, textures, queue state, sync table). Executes commands in order, records `vk::CommandBuffer`s, submits to `device.GetGraphicsQueue()` holding `scheduler.submit_mutex` (as `PresentManager` does). |
+| `NvnReplay` | Owns every host object (pools, textures, queue state, sync table). Processes guest commands in order, builds command buffers and submits to `device.GetGraphicsQueue()` holding `scheduler.submit_mutex` (as `PresentManager` does). |
+| `NvnEncode` | Records batches of Vulkan commands in order on behalf of replay, ends non-present command buffers and runs deferred queue submissions in the same order. Also releases replayed `Submission` objects. |
 | `NvnComplete` | Takes `InFlight` entries in seq order, waits for the timeline value, writes mirror ranges back, recycles resources, calls the completion callback in seq order and then publishes `completed_seq` for `Wait`. |
 
 `Sink::Wait(seq)` waits for `completed_seq >= seq`, i.e. for the callback of `seq` to have returned.
-Neither worker takes a guest lock.
+The workers take no guest locks. On the guest side, up to three `NvnExpand` helpers assist the submitting
+thread with command list expansion (see Replay recording cost); they never touch host objects.
+
+For non-present work, replay can prepare the next draw while the driver records the previous
+commands. The stream copies temporary arguments into a bounded ring. Each command either joins
+that stream or waits for earlier commands and runs inline. Unknown extension chains and oversized
+payloads use the inline path. Replay joins the worker before passing a raw handle to an external
+recorder, waiting for a flight, submitting synchronously or releasing a failed submission. The
+worker drains and exits with the replay thread. If the worker cannot start, replay records inline.
+
+`FlushSubmitBatchAsync` puts a prepared batch in the stream after its commands, so
+`vkEndCommandBuffer` and `vkQueueSubmit` run on `NvnEncode` in recording order, under
+`submit_mutex`. Early pieces, event-wait flushes and the flush at a fence use it.
+A submission that fences a sync is handed over at once, in every game: the game may be waiting for
+that sync, and a batch otherwise stays open until the replay queue is empty or the present.
+`FlushSubmitBatch` stays synchronous and joins the worker first: presents, immediate submits,
+sparse binds, waits, texture flushes and the idle replay use it. A flight is marked submitted only
+after its `vkQueueSubmit` returned. Each command buffer has its own `VkCommandPool`, so replay can
+begin one while the worker records another. After a failure in the worker, later deferred batches
+are not submitted; replay fails their flights at its next flush, abort or idle point
+(`SettleDeferredSubmits`). `EDEN_NX2_NVN_ASYNC_SUBMIT=0` restores the shared pool and submission on
+replay, and `EDEN_NX2_NVN_ASYNC_RELEASE=0` destroys `Submission` objects on replay.
 
 ### Lifecycle across boots (`core/hle/nvn/hle_runtime.*`, tests `src/tests/nvn/lifecycle.cpp`)
 
@@ -67,7 +90,14 @@ be inside an NVN call, and the Recorder's destructor and every call it makes go 
   callback is a no-op), and from then on completes every submission and present without running it
   (`dropped_after_device_loss` in the unsupported rows), skips the write-backs of a lost GPU and
   answers readbacks with failure, so no guest wait hangs while the frontend stops. `Device::ReportLoss`
-  (a 15 s wait for the log and Nsight Aftermath) runs once on its own thread.
+  (a 15 s wait for the log and Nsight Aftermath) runs once on its own thread. With
+  `VK_EXT_device_fault` the log also gets the driver's fault report. Any thread can notice the loss
+  (the submit thread and the completion thread do too), but the replay thread owns the objects, so
+  `NoteDeviceLost` only marks the fault as pending and the replay thread describes it before its next
+  command. `DescribeDeviceFault` names the pool, split run, mirror, import chunk or raw memory table
+  that holds each reported address, the last 64 destroyed ranges included. An address in none of them
+  belongs to an image, an internal buffer or freed memory; the log then gives the nearest ranges on
+  both sides.
 - Not NVN, found while measuring boots in one GUI process (private bytes after Stop grew ~185 MiB
   per boot, with and without the HLE): the `Common::Fiber`s of ~72 guest threads (a 2 MiB stack
   each) are still alive when the kernel shuts down, boot after boot. `KernelCore::Impl::Shutdown`
@@ -193,28 +223,51 @@ hazard that the setting off does not have) and timed with `EDEN_NX2_NVN_GPU_PROF
 and town, 2 interleaved reps: about 0.45 ms less GPU busy time per frame of 21-26 ms, fps and p99
 unchanged at the 30 fps pace).
 
-### Dispatch ordering (`EDEN_NX2_TRY_DISPATCH_ORDER=1`, candidate)
+### Dispatch ordering (`EDEN_NX2_TRY_DISPATCH_ORDER`)
 
 NVN does not order a dispatch after the shader writes of an earlier one: the game separates
 dependent dispatches with `nvnCommandBufferBarrier` (OoT's compute queue in Kokiri: 131 dispatches,
 51 barriers, e.g. `ORDER_INDIRECT_DATA | INVALIDATE_SHADER` before each indirect dispatch whose
 arguments the previous one wrote). The replay puts a full memory barrier before every dispatch that
 follows a dispatch (`HostMarkDispatchWritten`, flushed by `PrepareOutsidePass`). With
-`ContextOptions::dispatch_order_by_barriers` (`EDEN_NX2_TRY_DISPATCH_ORDER=1`; off by default until
-the A/B) `HostFlushBarrierBeforeDispatch` leaves that barrier out when nothing but earlier dispatches
-wrote since the last barrier: a game `Barrier` (`HostMarkWritten`), a pass end, a copy, an upload,
+`ContextOptions::dispatch_order_by_barriers` (on by default for titled games except Mario Kart World;
+`EDEN_NX2_TRY_DISPATCH_ORDER=1` forces it and `=0` disables it for testing)
+`HostFlushBarrierBeforeDispatch` leaves that barrier out when nothing but earlier dispatches
+wrote since the last barrier: a game `Barrier` that waits or invalidates shader-visible caches
+(`NvnBarrierOrdersDispatches`: `ORDER_PRIMITIVES`, `ORDER_INDIRECT_DATA`, `INVALIDATE_TEXTURE` or
+`INVALIDATE_SHADER`; `HostMarkWritten`), a pass end, a copy, an upload,
 a shadow or an image transition of the replay all still emit it, and every other consumer
 (`FlushPending`: draws, passes, copies, shadow copies, readbacks) orders after the dispatches as
 before. Indirect dispatches keep the full flush. Synchronization validation reports the unordered
 dispatch pairs the game leaves (whole bound ranges, not the words they touch) as hazards; they are
-the console's own ordering, not replay faults. TSV rows `dispatches after a dispatch with no
+the console's own ordering, not replay faults. A barrier with only an invalidation still orders: games
+use it between dependent dispatches, so the console must run them in order. Mario Tennis Fever builds each
+text glyph with seven dispatches over the same 8192x2048 atlas (one init, five in-place passes, one
+final), separated only by `INVALIDATE_SHADER` and `INVALIDATE_TEXTURE`; left unordered they overlapped
+and every glyph came out as a mix of others. TSV rows `dispatches after a dispatch with no
 barrier between` (in both modes: the barriers the switch removes) and `memory barriers recorded`.
 
 What a game barrier waits for (`nvn_barrier.h`, from the methods the NVN driver records per bit):
 only `ORDER_PRIMITIVES` (WAIT_FOR_IDLE) and `ORDER_INDIRECT_DATA` (end of the GPFIFO segment) wait
 for all earlier work, which in Vulkan is ALL_COMMANDS to ALL_COMMANDS; no narrower stage mask is
 correct for them. `ORDER_FRAGMENTS` / `ORDER_FRAGMENTS_TILED` order pixel work only and the
-`INVALIDATE_*` bits are `_NO_WFI` cache invalidations. With the setting on, such a barrier outside a
+`INVALIDATE_*` bits are `_NO_WFI` cache invalidations.
+
+An ordering barrier of the game (`NvnBarrierOrders`) inside an open render pass ends the pass when a
+shader has already written in it. When the pass has only read, the barrier is kept without a pass end,
+and `PassReadTracker` (`nvn_barrier_track.h`) remembers what the draws before it read: one covering
+range per pool (indirect arguments and draw counts included; reads since the last barrier widen one
+range per resource in a 64-entry table, a range goes to a log at a barrier or when another resource
+needs its entry, and the log is joined when a write asks), each storage image, and each sampled
+image in `VK_IMAGE_LAYOUT_GENERAL`. A sampled image in another layout needs none of this: a storage
+write changes its layout, which ends the pass. A barrier that
+only invalidates caches does neither. A later draw of the same pass that writes any of it ends the pass first
+(`BreakCause::Barrier`), so the write waits for those reads. Xenoblade Chronicles 2 needs this: each
+mesh writes its skinning matrices from slot 0 of one shared storage buffer (points without a fragment
+shader), then draws with them, with a barrier on either side. Without the write-after-read order the
+next mesh's matrices replaced the ones still being read, and vertices stretched to another character.
+
+With the setting on, such a barrier outside a
 pass records nothing (TSV row `game barriers outside a pass without a wait for earlier work`; a
 dispatch after it counts in `dispatches after a dispatch with no barrier between`, with the setting
 off it does not): the last pass end is behind the pending barrier already, and dispatches before it
@@ -303,7 +356,7 @@ GPU address == guest VA, so a buffer address resolves to `(pool, offset)` by ran
 
 | Pool kind | Backing |
 |---|---|
-| CPU-accessible (flag other than `CPU_NO_ACCESS`) and the guest storage is one contiguous host mapping with `minImportedHostPointerAlignment` alignment of pointer and size | **Imported**: `VK_EXT_external_memory_host`, zero copy; pool buffers are bound into large (up to 256 MiB, mapped-contiguous) imported chunks shared by neighbouring pools. Needs a host-coherent memory type. |
+| CPU-accessible (flag other than `CPU_NO_ACCESS`) and the guest storage is one contiguous host mapping with `minImportedHostPointerAlignment` alignment of pointer and size | **Imported**: `VK_EXT_external_memory_host`, zero copy; pool buffers are bound into imported chunks shared by neighbouring pools. A chunk window is the pool's 16 MiB-aligned grid cells (or the import alignment, if larger), cut to the mapped-contiguous run and to the gaps between existing chunks, so chunks never overlap; a pool that overlaps an existing chunk and runs past its end cannot join it and is imported on its own (`import_fallbacks`). Needs a host-coherent memory type. |
 | CPU-accessible, import not possible or failed | **Mirror**: a device-local `VkBuffer`; see below. Counted by reason (`pools_mirrored: guest storage is several host runs` / `host import unavailable or failed`); the log line names the number of host runs and the first break. |
 | `CPU_NO_ACCESS` | **DeviceLocal** buffer (one `vkCreateBuffer` + VMA, about a millisecond). Its guest storage's current contents are uploaded at the pool's first use (the game may still fill the storage after creating the pool): by `EnsureBacking`, or for all pools at once when the raw global table is built (`UploadWholePools`: one staging buffer and one submission for many pools; all-zero chunks are written with `vkCmdFillBuffer`, buffers do not start zeroed). |
 | Virtual (`0x200`) | none: a table of mapped ranges (`MapVirtual`), see "Virtual pools" |
@@ -321,12 +374,16 @@ is no longer random (the guest cannot observe physical pages). The application p
 partition (`SetupPoolPartitionMemoryRegions`): Horizon's split at the middle of DRAM made a
 second kind of break in every allocation across the middle (DK's 448 MiB city pool kept a 1 MiB
 tail in a separate run after the contiguous allocation alone).
+`Impl::GuestPointer` compares every page of a range: a range whose first and last pages line up can
+still have pages elsewhere in the middle, and one host pointer would then read other memory.
 
 Backing (the host import of the chunk around the pool, or the device-local buffer) happens on the
 `NvnBacking` thread right after `CreatePool` (a pool inside an already imported chunk needs
 none), or at the first command that needs the pool, whichever comes first; `Pool::pending`
 (acquire/release) tells the replay thread the backing is complete, `Impl::backing_mutex`
-serializes the two threads (and the raw global table build).
+serializes the two threads (and the raw global table build). The index of the imported chunks
+(`ImportedChunkIndex`, sorted by host address, binary search) has its own lock, so `CreatePool` can
+ask whether a chunk covers the pool while the other thread imports.
 Host import cost: a chunk import is ~1 ms of `vkGetMemoryHostPointerPropertiesEXT` and 3-5 ms of
 `vkAllocateMemory` per 256 MiB once its pages are resident. Two things made it 30-470 ms in DK
 (every one a 50-300 ms frame hitch: `vkAllocateMemory` holds a driver lock, the replay thread's
@@ -344,6 +401,29 @@ dropped to 30 fps for ~15 s):
   the backing thread does it for the chunk window before taking `backing_mutex`, the import calls
   it again (cheap once resident) for its other callers. A read leaves the guest's bytes alone; on
   Windows only committed readable pages are read.
+- **Large pools at first use.** Pools of 16 MiB or more wait for their first use, because most hold
+  only textures. In Pokopia two such pools (500 and 400 MiB, several host runs each) were imported
+  in one frame: 167 + 137 ms. A 400 MiB import costs about 75 ms of page touching and 50 ms of
+  driver work, and a submit waits for the driver part. Once the same pages are imported in 16 MiB
+  slices, the import of the whole range takes 6-7 ms, and the slices delay a submit by 7 ms at most
+  (measured alone, RTX 4070). So the backing thread imports the slices ahead (`Impl::WarmPoolSlice`,
+  `Pool::warm_runs`) and drops them when the pool is backed or destroyed. The pool stays `pending`
+  until then, so nothing else changes. Smaller pools go first. Not for compressible, CPU-no-access
+  or GPU-no-access pools and not on integrated GPUs; it stops when less than a quarter of the
+  system memory would stay free or the slices reach an eighth of it. `MakeResident` touches 64 MiB or more with four threads (400 MiB: 75 to 27 ms), which
+  helps when the first use comes before the slices are ready.
+- **Pools of several host runs.** Each run used to be its own import, about 0.6 ms for 0.5 MiB, all
+  of it under `backing_mutex` while the replay thread waited to rebuild the raw table (Ocarina of
+  Time: 560 pools with 1532 runs in a walk, 930 ms; `backing_wait` in the frame statistics is that
+  wait). A run now takes its buffer from an import of the 4 MiB blocks of the backing around it
+  (`Impl::AcquireHostWindow`, `Pool::SplitRun::window`), or from the imported chunk that already
+  holds it. A block stops at memory the game was never given (`HostMemory::UsedSpanAround`), so no
+  page is added for its neighbours. Pools that come and go over the same memory share the blocks;
+  up to 512 MiB of blocks without a user stay. The import happens under `host_windows_mutex`, not
+  `backing_mutex`, and starts when the guest creates the pool (`Context::CreatePool`,
+  `Impl::RequestHostWindows`), before replay reaches the command. A block belongs to host memory
+  and not to a pool, so a pool that is gone or mapped anew by then costs one unused block at most.
+  Lock order: `backing_mutex`, then `host_windows_mutex`. Runs over 16 MiB keep their own import.
 The earlier pre-touch experiment (DkSweep) touched the pages but kept the single view, whose
 query cost hid the gain. Measurements and the benchmark: `F:/eg/results/hle-map-hitch`.
 DK's first raw-global draw used to stall for ~1.6 s backing ~300 pools; the table now builds in
@@ -381,6 +461,25 @@ The guest memory stays the CPU truth.
   guest flush with `flush_tracked` keeps the trust (the CPU's stores are in the tracker), as for
   the pool mirrors' audit below ("Guest flushes of mirrored pools"). OoT's Castle Town hashed
   ~30,500 unchanged pages (~125 MB, ~10 ms of the replay thread) per present without it.
+- **Completion readbacks land in recording order** (pools without host import). Submissions complete
+  in submission order, but a stream that waited for an event records its last readback after a newer
+  submission recorded its own. `InFlight::readback_order` numbers the recordings; when one lands
+  ahead of an older recording, `ReadbackLanding` (`CompleteMain`) keeps its ranges, and the older
+  recording skips those bytes, so the older value does not replace the newer one in guest memory.
+- **Split-imported pools** (`ImportSplitRuns`: CPU pools whose guest storage is several host
+  runs, each imported with `VK_EXT_external_memory_host`) keep a device-local mirror for the
+  whole pool, but a buffer range that lies entirely inside one run is bound to that run's
+  imported `VkBuffer` instead (`DrawContext::ResolveBuffer`, `BufferRef::direct_imported`):
+  descriptors, vertex/index/indirect buffers and inline updates read and write guest memory
+  there, and the draw plan skips their mirror uploads and completion readbacks
+  (`HostNoteDirectPoolWrite`). Ranges crossing a run boundary stay on the mirror; the mirror's
+  pages for a direct write are invalidated so a later mirror use re-reads them. A range with an
+  unfinished mirror write in the flight stays on the mirror instead of using the alias, and
+  mirror uploads of a split pool copy from the imported runs on the GPU timeline rather than
+  CPU staging, so mixed direct and mirror uses observe the same bytes. This removes
+  the per-frame round trip of large compute storage buffers (Kirby Air Riders writes a 64 MiB
+  buffer in a 64 MiB+4 KiB two-run pool every frame) while keeping raw-global memory on the
+  same imported runs.
 - **After** an op that writes a range (copy destination, clear), the range is recorded as
   GPU-dirty and, at the end of the submission, copied into a download buffer.
 - **At completion** the completion thread copies the download buffer into the guest bytes (host
@@ -405,6 +504,47 @@ conversion. Vulkan stores no sRGB format, so such textures are created with STOR
 movie is composited by a fragment shader that loads a 2560x1440 RGBA8 sRGB image: before, the draw
 was dropped (`texture ... cannot be bound as a storage image of shader type 2`, one
 `replay_ops_unsupported` per frame) and the screen stayed black.
+
+The film itself first passes a tensor network of the game that removes coding steps, upscales
+1920x1080 to 2560x1440 and dithers. FSR1 alone leaves the steps visible as bars and blocks in dark
+frames, so the game's own programs run (`MovieNetwork`, `nvn_movie_network.h`). Their programs
+(tensor maths, 32 threads in x) are compiled before other warm-up work, when the game creates them.
+Until every program of the chain is ready, the replay skips the chain and runs FSR1; it never waits
+for a film shader. The programs compile on their own low-priority threads (2, or 1 with fewer than
+8 hardware threads), so a draw's pipeline does not queue behind them. FSR1 also stays when the device has no cooperative matrices, when a resolution
+scale is active, or when the median of nine film frames takes more than 8 ms of GPU time, about half
+of a 60 fps frame.
+
+A texture whose target is a buffer has no image. If the GPU wrote its range (`TexelBufferGpuWritten`),
+it is bound as a texel buffer view of the pool's own buffer (`PoolTexelBufferView`) and tracked as a
+range of the draw plan, because guest bytes lack what the GPU wrote. Other texel buffers get a copy of
+the guest bytes (`TexelBufferView`). Unreal keeps its exposure in two such one-texel buffers, one
+written each frame. Storage texel buffers (Unreal's `RWBuffer`) are always views of the pool. A storage
+binding whose handle names no buffer gets a zeroed view of its own in the declared format
+(`EmptyStorageTexelView`), so the rest of the dispatch still runs. A buffer that cannot be viewed in
+its pool drops the draw.
+
+A shader can take its texture word and its sampler word from two uniform buffer words (Unreal's
+material tables). Nothing in the shader says which is which, but a texture id uses the low 20 bits
+and a sampler id the high 12, so the draw ORs both (`ReadUniformHandlePair`). For the texture type,
+`NvnEnvironment::CombineHandleWords` gives the pair a key of its own and asks for both words; the
+one that names a texture answers. An integer texture behind a pair is therefore declared as one.
+
+Other shaders load the handle from a buffer at a computed offset. The texture pass records that
+computation as a handle program, which the replay evaluates per draw (`EvaluateHandleProgram`). Words
+of the program's own constants (c1) are folded into it when it is built (`FoldHandleProgram`,
+`Environment::ProgramConstant`), because the evaluation only reads the game's uniform buffers. A 1D
+fetch through such a handle is declared as a texel buffer, because Unreal's `Buffer` compiles to it,
+unless the program also samples the handle, or fetches from it with an offset or another level than 0:
+only an image allows that (`TexelBufferHandlePrograms`). A real 1D image that is only fetched at level 0
+looks the same at translation and is bound as an empty buffer (`DescReason::TexelBuffer`). Before, Lies of P's compute passes read their handles from the wrong
+offset and its 3D scenes went black on some frames. A size query does not carry a type either. It takes
+the type of the sampled or storage image uses of the same handle program. Typed as 2D, the query on a
+volume returned a depth of 0 and the shader's bounds check discarded every write.
+
+A shader can also pick one of two handle tables with a select on a condition that a branch around the
+texture instruction already tests. `ConditionalSelectPass` replaces such a select with the side the
+branch proves (`KnownPredicate`), so the handle is a single table again.
 
 The same holds for an NVN texture view of another format of the same texel size: the view can be
 registered as an image even when the texture's own format cannot be stored. Every uncompressed
@@ -465,6 +605,16 @@ arrays: glslang copies such an array into local memory at every dynamically inde
 made the first port ~5x slower. Each upload's GPU time (decode or copy and encode) is
 measured with a timestamp pair per submission (`BcUploadTimes`): uploads of 16 MiB stand-ins or
 more get a log line, and every 60 presents a line sums the window's uploads.
+**BC7 upgrades** (`nvn_standin_upgrade.*`, `Recorder::UpgradeStandins`, once per present). A smart
+BC1/BC3 stand-in that was used lately and not uploaded for 60 presents is decoded again from the guest
+bytes into a new BC7 image, in chunks of tile columns and rows, and takes that image's place when all
+chunks are recorded and the guest bytes still match (`StorageNeedsCommands`). A new upload returns it to
+its first format, so uploads stay fast, and each further attempt waits four times longer. Cost is held
+to 0.5 ms of GPU time per present on average from measured times (`Rest`), with 16 presents of pause
+while the GPU is behind. No upgrade starts or goes on with `LimitedVram()` or above 75% of the
+device budget; growth may fill 80% of the image cache budget. Pinned, sparse, scaled and GPU-written
+storages are left alone. Save states restore the saved format. An upgrade that is dropped, also by a
+failed present, returns to the waiting list.
 **Smart BC stand-ins.** With the BC3 kind (the default) each stand-in gets the BC format its ASTC
 blocks need (`SmartBc`, `SmartStandinFor`). `Tegra::Texture::ASTC::ClassifyChannels` (next to
 `IsOpaque`, sharing its 11-bit mode table and endpoint-mode decoding) reads each block's colour
@@ -482,16 +632,19 @@ classifies again (`Recorder::RefitStandin`): bytes that no longer fit (alpha in 
 BC4/BC5) recreate the stand-in as BC3 for good (old image and views retired after the submission,
 logged, counted). A partial upload or a texture copy into or out of a smart stand-in first pins it
 to BC3 (`PinStandin`: copies need one format on both sides, and a later format change must not
-drop copied texels). An sRGB view rules BC4/BC5 out for its storage (one already BC4/BC5 is
+drop copied texels). A single-level texture with a footprint finer than 8x8 that would be BC1 or BC3
+becomes BC7 instead (`SmartFilterFor`): games ship interface art that way, and BC1/BC3 steps show on
+its flat gradients. The BC scratch then always carries the BC7 `modes` buffer. An sRGB view rules BC4/BC5 out for its storage (one already BC4/BC5 is
 recreated at an upload the view forces). Overlap transfers between stand-ins of two formats are
-refused, as between RGBA8 and BC ones. With smart stand-ins the BC1/BC3 colour blocks are refined
-(`bc_encoder.comp` REFINE): the better of the box fit and the extremes along the principal axis,
+refused, as between RGBA8 and BC ones. With `EDEN_NX2_NVN_BC_REFINE=1` the smart BC1/BC3 colour blocks are
+refined (`bc_encoder.comp` REFINE; it turns off the one-step `AstcBcTranscoder`): the better of the box fit and the extremes along the principal axis,
 then least-squares refits and single 565-code steps, each kept when the error of the block's
 texels inside the level drops; the emulated path's modes (0, 1, no REFINE) encode the same bits
 as before. Switches:
 `EDEN_NX2_NVN_SMART_BC=0` (BC3 everywhere, box fit: the old behaviour), `EDEN_NX2_NVN_SMART_BC1=0`
-(opaque stays BC3), `EDEN_NX2_NVN_SMART_BC45=0` (L to BC1, LA to BC3), `EDEN_NX2_NVN_BC_REFINE=0`
-(box fit); the startup line names them. The census adds `as BC4` /
+(opaque stays BC3), `EDEN_NX2_NVN_SMART_BC45=0` (L to BC1, LA to BC3), `EDEN_NX2_NVN_SMART_BC7=0` (single-level
+textures stay BC1/BC3, no upgrades); the startup line
+names them. The census adds `as BC4` /
 `as BC5` and a `smart BC so far` line (scans per class, MiB scanned and scan time, re-classified,
 pinned by copies); the 60-present window line counts the same per window.
 Block-linear storages that need no decode (every texel size, BCn blocks the device holds, 2D, arrays,
@@ -501,9 +654,10 @@ switch2-recomp's "GPU untile"): the emulated path's `block_linear_unswizzle_3d_b
 bytes, as elements of the largest power of two up to 16 bytes that divides a row (what
 `UnswizzleTexture` does), and writes the CPU path's linear rows into a device-local buffer that
 the CPU path's regions copy into the image. The pool's bytes are read in place, at the command's
-execution, where the GPU has them: an imported pool (storage shadows over it are flushed first) or
+execution, where the GPU has them: an imported pool (storage shadows over it are flushed first), an
+imported run of a split mirror with no pending mirror write in the range (`FindImportedRange`), or
 a GPU-only pool's device-local buffer (its initial upload done first; host writes are pushed into
-it, GPU writes land there). Mirrors, virtual pools, and storages whose last GOBs lie past their
+it, GPU writes land there). Other mirrors, virtual pools, and storages whose last GOBs lie past their
 bytes copy the tiled bytes into staging (zero-padded, 1 MiB slices on the decode workers) first.
 Before its pipeline is
 built (`NvnUntileInit`), for decoded formats and for levels beyond the shader's 32-bit addressing
@@ -514,6 +668,11 @@ D24S8/D32S8 are not stand-ins: copies, clears and attachments work on the host f
 
 - **Layout.** `nvn_texture_layout.*` is the nxnative layout (block height/depth from the packaged
   nibble or the automatic rule, per-level offsets, minimal layout, linear stride).
+  Its size has to equal what `nvnTextureBuilderGetStorageSize` told the game, because the game packs
+  its textures by that answer and `ResolveOverlaps` copies between storages whose ranges meet. The
+  sparse flag alone changes nothing: the sparse tile shape, and the rounding of each array layer to
+  64 KiB, apply only to a texture whose first level holds a whole tile. Rounding every sparse texture
+  up to 64 KiB made small ones overlap their neighbours and take over their texels (Lies of P).
 - **Storages are cached and lazy.** `Context::Impl::storage_cache` keeps every storage (key: pool,
   offset, size and everything the layout and the decode depend on) after its textures died, so the
   transient render targets DK re-creates over the same bytes every frame reuse one image
@@ -525,8 +684,10 @@ D24S8/D32S8 are not stand-ins: copies, clears and attachments work on the host f
   for the layouts that write).
 - **Contents.** At the first use, `UploadStorage` reads the guest bytes (`GuestBytes`: host pointer,
   copy, or gathered through a virtual pool's mappings), unswizzles/decodes them
-  (`PlanStorageUpload` + `FillStorageUpload`, Switch 2 GOB order via `native_tiling`; tiled storages
-  without a decode on the GPU, above) and copies them
+  (`PlanStorageUpload` + `FillStorageUpload`, Switch 2 GOB order via `native_tiling`, or Maxwell GOB
+  order when the device was created with the high storage class flag, `TextureDesc::maxwell_gob_layout`,
+  except textures made from a native image, whose texels the system writes in Switch 2 order;
+  tiled storages without a decode on the GPU, above) and copies them
   in. Skipped when the caller overwrites the whole storage, for multisampled images and for GPU-only
   pools' storages after the first upload (their bytes never change again).
 - **CPU writes (the video panel).** A storage uploaded from a CPU-accessible pool is
@@ -589,9 +750,9 @@ range of its own (`0x7D00...`, 2 MiB aligned) and `nvnMemoryPoolMapVirtual` reac
   range (`SparseBacking::Remap`), a CPU write notification on a physical pool marks the tiles that
   map it (`ContentChanged`), and `StorageNeedsCommands` compares a few mapped tiles per present with
   their bytes (`VerifySparse`, the CPU may write without flushing). At the next use
-  `Recorder::SyncSparse` binds 64 KiB pages (`SparsePagePool`, a budget of 40% of the device-local heaps,
+  `Recorder::SyncSparse` binds 64 KiB pages (`SparsePagePool`, a budget of 40% of the device-local heaps, or on a limited device of the driver's budget if that is smaller,
   between 1 and 12 GiB) with `vkQueueBindSparse` for the newly mapped tiles, takes the pages of unmapped
-  tiles back, and uploads only the mapped tiles that are dirty (staging per 64 MiB chunk). A tile
+  tiles back, and uploads only the mapped tiles that are dirty (staged in 16 MiB chunks). A tile
   nobody mapped, or one that found no page, reads as zero (`residencyNonResidentStrict`). Host
   sparse blocks that do not tile the guest's (ASTC with a 5-texel footprint decoded to RGBA8), a
   host mip tail that starts inside the guest's tiled levels, a shared mip tail, or a failing
@@ -602,6 +763,11 @@ range of its own (`0x7D00...`, 2 MiB aligned) and `nvnMemoryPoolMapVirtual` reac
   of the storages by kind and the largest ones every 900 presents. The `[nvn] replay stage`
   status line has `commit_MB` (process private bytes) next to the device heap usage.
 
+**Parked pages.** With sparse sharing on (Mario Kart World), a shared page that the GPU wrote is
+parked when its last image goes, keyed by source address and tile shape, and handed to the next
+image that maps the same source. It is dropped when the guest memory changes, another view writes
+the source, the pool memory goes away, or the page budget needs the room. See ADR 0021.
+
 ### Storage cache budget
 
 **MKW sparse binding batches (2026-11-14).** `SparseBacking::Prepare` compacts image binds
@@ -611,11 +777,18 @@ Only adjacent blocks of the same aspect, layer, mip, row, height, memory object 
 merge; bound blocks also need consecutive physical offsets. Unbinds merge without a
 physical-offset condition. Each record remains one host-block row, including clipped edge
 blocks. Sorting and compacting do not change page ownership, residency, uploads, mip tails,
-the memory budget or the existing wait before changing atlas residency. With the current
+the memory budget or the order of residency changes. With the current
 BC3 page allocation a full 512x512 guest tile uses two row binds instead of four individual
 256x256 block binds, with the same 256 KiB backing. The neighboring-tile GPU test and the
 per-block mapping comparison cover holes, remaps and physical-offset preservation. These
 checks pass in the incremental build; no gameplay speedup is claimed.
+
+**Sparse binds do not wait on the CPU.** `Recorder::SyncSparse` always gives `Prepare` the storage
+to retain, also when the submission being recorded already uses the image. Commands that are
+recorded but not submitted run after the bind either way, submitted ones are covered by the wait on
+`last_replay_submit_semaphore`, and later submissions wait for the sparse timeline. Detached pages
+stay reserved until their bind completes. More than eight pending binds, or a caller that retains
+nothing (save states), still wait on a fence.
 
 **MKW coarse atlas levels.** The host blocks and opaque mip tail outside the guest's
 tiled levels now retain backing for every MKW array layer even when no guest virtual
@@ -645,6 +818,42 @@ descriptor registrations preserve snapshot storage. Retirement compacts survivor
 place before invoking release callbacks, which may append more retirements. Staging-buffer
 reuse remains deferred pending a separate lifetime and retention design.
 
+**Sparse uploads from imported memory (2026-12-23).** `Recorder::UploadSparseImported` runs before
+the staged tile upload. A dirty color tile whose physical pool is write-tracked and whose 64 KiB lie
+in one imported range is read by the GPU in place: untiled into the scratch buffer and copied, or
+transcoded straight from ASTC. Its snapshot records the tracked generation instead of a hash.
+Batches cover at most 512 tiles of one buffer. Every other tile (untracked, across two imported
+runs, misaligned, pending mirror writes, depth, decoded formats) stays in the list for the staged
+path, which waits for staging slots only past its budget per flight (see below). AMD's two-pass ASTC path
+is unchanged. `sparse_imported` in the state line counts the tiles. The regression test uploads and
+remaps tiles from a contiguous and a split pool, and a dense texture from both. Mario Kart World
+does not reach this path: its sparse pools (flags 0x18c) have no imported backing, so its tiles still
+take the staged path.
+
+**Upload bursts do not wait on the GPU (2026-12-25, not measured yet).** A staged sparse sync above
+32 MiB used to alternate two 16 MiB staging buffers and wait for the GPU before it reused one, and
+again at its end. That wait included the sparse bind the segment depends on. A flight now holds up to
+128 MiB of such staging (`SparseStagingBudget`): the sync takes 16 MiB chunks from the flight's staging,
+records all copies and never waits. Only a sync that does not fit in what is left of the budget uses
+the two-buffer path with its waits (`upload_gpu_wait`). All tiles still arrive in the submission that
+first samples them.
+
+**Guest copies of first-use textures run beside the replay.** The GPU untile and ASTC to BC paths of a
+`CPU_NO_ACCESS` pool copy the guest bytes into staging. From 1 MiB on `Recorder::CopyGuestToStaging`
+starts that copy on the decode workers and the replay goes on recording. `SubmitSegments` waits for
+the open copies before it flushes staging and submits (`FinishGuestCopies`, which also takes over the
+remaining slices), so no submission can read unfinished staging. Every page is checked to be mapped
+first, otherwise the copy is synchronous. A copy that still fails marks its storage for another upload.
+The workers read through `ReadGuestInBackground`; `SetGuestMemory` returns only when no read of the
+old memory is running. Staging above 8 MiB is rounded up to 8 MiB steps and reused from
+`LargeStagingCache` (at most 256 MiB, oldest out first, a buffer at most four times the request)
+instead of two slots that kept the largest buffers.
+
+The frame statistics split the cost, also in the always-on `[frame]` lines: `upload_bind` (sparse
+bind preparation), `upload_buffers` (new staging or scratch, for every user of the flight's staging),
+`upload_fill` (copy, hash and decode on the replay thread), `upload_gpu_wait` and `upload_join` (wait for
+background copies, at the submission, so outside `tex_upload`). The others lie mostly within `tex_upload`.
+
 **Tiny BC copies and coarse initialization (2026-11-14 live investigation).** A game copy
 may end at a tiny ASTC mip edge while its BC stand-in destination does not end at a 4x4
 block edge. The direct Vulkan copy cannot represent that region. Instead of rejecting
@@ -661,9 +870,12 @@ tiny copies, surrounding texels, high array layers, untouched coarse levels and 
 mips; these do not establish that every reported gameplay artifact is fixed.
 
 Every `Storage` (one VkImage per pool, offset and shape) stays in `storage_cache` after its textures
-died, so the game's transient render targets reuse their image. `TrimStorageCache` keeps the
+died, so the game's transient render targets reuse their image. A dense index of cache entries
+keeps non-sparse images at the front. Image creation, replacement, demotion and pool teardown
+update that prefix together with the byte count. Trimming walks only this prefix, skipping lazy
+storages and sparse tile backings. `TrimStorageCache` keeps the
 cache under `ContextOptions::storage_cache_budget_bytes` (6 GiB): a pass runs when the cache is over
-the budget and has grown by 1/32 of it since the last pass or 30 presents went by, and drops
+the budget and has grown by 1/32 of it since the last pass or 120 presents went by, and drops
 storages only the cache holds, oldest first, until the cache is at 90% of the budget. First the
 GPU-written ones that a later GPU write replaced (`StorageSuperseded`: the later-written storages
 of the pool, which took the bytes over at their own use, cover every byte of its span; a storage
@@ -673,7 +885,7 @@ the same pool bytes in ever other shapes (a changing resolution, a frame graph) 
 one image per shape until the pool is finalized (`EvictPoolStorages`).
 
 Two more rules (`EDEN_NX2_NVN_TRIM_LEGACY=1` turns them and the passes at presents off). A pass
-also runs every 30 presents, cache over the budget or not: textures die and storages age without
+also runs every 120 presents, cache over the budget or not: textures die and storages age without
 a new image being made. **Age**: an idle render target (colour or depth attachment usage) unused
 for `EDEN_NX2_NVN_TRIM_AGE_PRESENTS` presents (300, 0 off; `Storage::last_used_present`) is
 dropped under the budget too when it costs nothing to rebuild: it holds guest bytes or nothing
@@ -682,10 +894,88 @@ budget**: when the device's usage plus the allocator's empty block space is over
 VK_EXT_memory_budget budget (the heartbeat's `device(usage/budget/slack)_MB`), the pass drops the
 same kinds as over the cache budget (superseded, then guest bytes, oldest first) by the excess and
 1/32 of the device budget, sparing storages used in the last 4 presents (the transient targets a
-game re-creates every frame). GPU-written storages that are not superseded stay in every case:
+game re-creates every frame). A superseded target that a texture still names is released once it
+has been idle for 60 presents, 16 under device pressure and 4 when usage is over the budget
+(`StorageTrimPlan::SupersededTargetIdle`): its texels are dead, and a game that steps its
+resolution leaves a whole set behind at each step. Such a target may still be registered in the
+bindless texture table. It is then released only in a virtual or CPU-inaccessible pool, when
+targets written after its last write or sync cover all of its bytes and none of them shares its
+texel layout (`PinnedTargetSuperseded`), and when every submission received by the pass that first
+found it covered has completed (`PinnedReadsDone`): bindless reads are not tracked, and a slot must
+not change under a draw that still samples it. Its image outlives every submission up to the
+releasing present, its slots get the dummy texture, and priming does not bring it back; its next
+real use does.
+GPU-written storages that are not superseded stay, because
 the replay never writes GPU texels to guest memory, so nothing could rebuild them, and a texture
-re-created over the same bytes in the same shape gets them back. `EDEN_NX2_NVN_STORAGE_BUDGET_MIB`
-replaces the 6144 MiB budget.
+re-created over the same bytes in the same shape gets them back.
+`EDEN_NX2_NVN_STORAGE_BUDGET_MIB` replaces the 6144 MiB budget.
+
+**Between the passes.** The full pass comes every 120 presents, or at once when usage is over the
+budget. While usage is only above the pressure threshold (85% of the budget), a pass that releases
+superseded GPU targets and nothing else runs every 16 presents, or 4 when the last one left some
+untested or waiting for submissions (`StorageTrimPlan::superseded_only`): images holding guest
+bytes, unused targets that are not superseded and targets re-created soon after a release are left
+to the full pass. Before `EnsureImage` creates a colour or depth image that does not fit in the rest
+of the budget, `ReclaimForImage` frees recycled spares and then superseded targets no texture names
+and no unfinished submission uses, up to the missing bytes, at most 4 times per present and not
+again in a present in which nothing could be freed. A pass tests at most 1024 targets and keeps 256
+of those tests for targets a texture still names; when it runs out, the next pass goes on after the
+last target tested, so old targets that stay valid cannot hide newer ones that are superseded.
+
+**Dead targets give their image away.** A frame graph that packs its targets differently per view
+asks for the same image at another pool offset, which is another `Storage`. Under device pressure
+`EnsureImage` first looks for a superseded target with the same create info that no texture names,
+no bindless slot holds, no unfinished submission uses and that has been idle for 16 presents, and
+moves its `VkImage` to the new storage (`TakeSupersededImage`): no allocation, no destroy and no
+second copy in memory. The candidates are listed again every 4 presents. Superseded targets the
+trim releases become spares too, except while usage is over the budget; under pressure one may take
+a quarter of the spare budget (at most 16 of 64 MiB), other images 1/32. New contents start
+undefined either way.
+
+**Spilled render targets.** A render target that VMA placed in host memory while the budget was
+full is copied to a new device-local image at its next use as an attachment, once usage is below
+the pressure threshold by 1/32 of the budget (`SpillReturnCredit`, at most 64 MiB per memory
+reading, every 2 presents). If the new image lands in host memory too, no other is tried for 600
+presents. On a limited card the threshold is the one below the reserve.
+
+**Small video memory** (`nvn_memory_policy.h`, tests `memory_policy.cpp`). `UpdateMemoryPolicy` runs when the title is set and at
+each memory reading of the trim (every 2 presents). The policy looks at the main heap, the
+driver's budget and the usage, never at the title or the vendor. A device is limited when its main
+heap is at most 8 GiB. The budget alone never limits a discrete card with a larger heap, since other
+programs can lower it for a moment and a pool stays where it was created. There the image cache
+budget comes from the budget at the title's start and can only grow; the trim still reacts to real
+pressure. An integrated GPU is limited by a budget of at most 8 GiB until it is over 9 GiB.
+On a limited device:
+
+| Decision | Value |
+|---|---|
+| Reserve | 1/12 of the budget, at most 512 MiB, is taken off before the 85% pressure threshold |
+| Image cache | what the threshold leaves after everything else in use, between 2816 MiB and 4096 MiB, never over 45% of a budget up to 6 GiB or 60% of a larger one. It shrinks in steps of at least 128 MiB at once and grows by at least 256 MiB after 600 presents that all wanted it |
+| Pool mirror budget | 1/6 of the budget, at least 512 MiB (`EDEN_NX2_NVN_POOL_MIRROR_MAX_MIB` still caps it) |
+| Mirror pools (split-imported or not importable) of 64 MiB or more | system memory when the pool and 1/8 of the budget do not fit under the threshold. Imported pools are in system memory anyway |
+| Mipmapped BC images | system memory first when a device-local heap is over 3/4 of its budget |
+| Overlap copies, scratch buffers | batches of at most 32 MiB; large scratch buffers in 8 MiB steps, kept up to 64 MiB |
+| Optional pipeline warmup | paused while the device is over the threshold |
+
+Integrated GPUs skip the two system memory rules. On a limited device an image of the replay that
+finds no memory is tried again after 1, 2, 4 and up to 64 presents (`RetryDelay`), is logged once
+and, on a discrete card, never becomes an unbacked sparse image. Other devices keep the sparse
+fallback and do not try a failed image again.
+
+`storage_use(...)` in the `[nvn] replay` status line shows, as of the last 120 presents, the MiB of
+GPU-written images, of those in the bindless table and of those no texture names, and the images
+that are in host memory now (the `spilled` counters of the memory line are cumulative). Then the
+totals of targets released from the bindless table, of passes that ran out of tests, of MiB freed
+before creating a render target and of targets returned to device memory, and the highest device
+usage read since the previous status line.
+
+`targets_new(shape/place/again/taken_over)` counts new render-target images: a size and format not
+seen before, a known one at another pool offset, one at an offset where it was before (the cache had
+dropped it), and how many took a dead target's image. `render_size(now/changes)` is the input of the
+last replaced upscale and how often it changed. `gpu_time(frames/over16/span_ms/idle_ms/reported_ms)`
+is what timestamp reports told the title: presented frames with reports, those reported longer than
+16.67 ms, and the sums of the time from a frame's first to its last report, of the idle and upload
+gaps left out of it, and of the time reported after the GPU clock divisor.
 
 `mem(... storage_cache(MB/superseded/aged/pressure_evicted)=` in the `[nvn] replay` status line
 and the `[nvn] storage census` lines show it: the second has the idle GPU-written images and how
@@ -699,21 +989,20 @@ hold by who keeps those textures (below).
 
 ### Memory line, texture holders, synthetic lists, strict device-local memory
 
-**`[nvn] memory:`** (every heartbeat, 10 s; `EDEN_NX2_NVN_MEMORY_LOG=0` turns it off). Recorder
-part: the lists at synthetic command memory (count, MiB, the byte cap and how many it and the
-65,536 count cap dropped), the finalized textures that only lists keep (synthetic or guest command
-memory) or that wait for their submissions, the re-initialised textures still alive and
-`reinitialized_objects`. Replay part (`Sink::DescribeMemory`): process private bytes, private
+**`[nvn] memory:`** runs every ten seconds. Set `EDEN_NX2_NVN_MEMORY_LOG=0` to disable it.
+The recorder reports the count and size of synthetic lists, their byte cap, evictions by size
+and count, and `reinitialized_objects`. The replay (`Sink::DescribeMemory`) adds process private bytes, private
 working set and shared commit; every Vulkan heap (device or host) with the driver's budget and the
 process's usage (VK_EXT_memory_budget) and the replay allocator's blocks and allocations in it (the
 host heaps' usage is the Vulkan memory that sits in system RAM); the spills: allocations that asked
 for device-local memory (images, DeviceLocal and Stream buffers) and got a memory type without
 DEVICE_LOCAL, count and MiB per kind (storage images, pool buffers, shadows, mirrors, arenas,
 staging, other; cumulative, `MemoryAllocator::TrackSpills`); the strict mode's counters; the
-texture storages (and their scaled twins) by their strongest holder; the storage cache; the
-imported chunks (kept until the context goes); pipelines and lowered programs (never evicted).
+storage cache, imported chunks, pipelines and lowered programs.
 
-**Texture holders.** The heartbeat asks the recorder (`Recorder::PublishTextureHolders`) for every
+**Texture holders.** Set `EDEN_NX2_NVN_MEMORY_LOG=1` or enable the storage census to include the
+detailed breakdown of texture ownership. This walks the recorder's lists and the replay's textures
+and can stall a frame. The heartbeat asks the recorder (`Recorder::PublishTextureHolders`) for every
 texture the game no longer names and why it lives: *re-initialised* (the game initialized its
 object again without a finalize: nothing will finalize the old one, so it is never destroyed;
 this round only counts them), *synthetic lists* / *guest lists* (finalized, a recorded list
@@ -759,7 +1048,13 @@ buffers keep their host fallback.
 - `ClearBuffer`: `vkCmdFillBuffer` (4-byte aligned).
 - Buffer<->texture copies translate `row_stride`/`image_stride` to `bufferRowLength`/
   `bufferImageHeight` (per-row regions when they do not divide).
-- `CopyTextureToTexture`: `vkCmdCopyImage`, `vkCmdResolveImage` for multisample -> single.
+- `CopyTextureToTexture`: `vkCmdCopyImage`; `vkCmdResolveImage` for multisample -> single;
+  `vkCmdBlitImage` for same-format scaled or mirrored regions when the textures' view formats
+  match their storage image formats. When a texture's view format differs from its storage format
+  or the two view formats differ, a compute shader (`nvn_scaled_copy.comp`) samples the source
+  view into a storage view of the destination, converting normalised colour formats and applying
+  `LINEAR_FILTER_BIT` or nearest filtering; image format lists are relaxed first when a view needs
+  it. Scaled copies of 3D, multisampled or BC stand-in images are unsupported.
 - A barrier (`ALL_COMMANDS`, memory write -> read|write) is emitted before an op that follows a
   write. Conservative on purpose; Phase 3 narrows it.
 - After writes to imported pools a `HOST` barrier ends the segment.
@@ -784,24 +1079,36 @@ aspect when the layout is not the frame's) and the rest of the frame is the back
 ways to draw it:
 - **Blit** (Window Adapting Filter Nearest or Bilinear, no anti-aliasing, no post-processing):
   `vkCmdBlitImage` of level 0 / layer 0 (`UNDEFINED -> TRANSFER_DST -> GENERAL`), nearest or linear.
-- **Presentation passes** (every other filter, FXAA / SMAA, the ReShade chain; `PresentNeedsPasses`):
-  the emulated GPU's own passes, not a copy of them. `PresentChain` (`nvn_present_chain.{h,cpp}`) owns a
-  `BlitScreen` built over a `PassRecorder` (`present/pass_recorder.h`) in Replay mode, and
-  `BlitScreen::DrawImageToFrame` runs `Layer` (anti-aliasing, post-processing, FSR / SGSR / FSR3
-  scaling) and `WindowAdaptPass` on a host image instead of a guest framebuffer. The texture is
-  copied raw (UNORM view of sRGB bytes) into the scratch image, which the passes sample in GENERAL.
-  The frames' framebuffers use `CreateWrappedRenderPass(format, UNDEFINED)`, the window adapting
-  pass's render pass, so they are compatible. Host images are not scaled by the resolution setting.
+- **Window filter** (every other filter; `Recorder::RecordWindowFilter`): the emulated GPU's own
+  `WindowAdaptPass`, FSR, FSR3 and SGSR passes, recorded into the replay's command buffer. The texture is
+  sampled in place, through a view of its own format. The frames' framebuffers use
+  `CreateWrappedRenderPass(format, UNDEFINED)`, the window adapting pass's render pass, so they are compatible.
+  A ScaleForce picture that the window shrinks by a fraction uses `MakeBicubicReduction`
+  (`vulkan_present_bicubic_reduce.frag`), chosen by `WindowKernelFor`: a Catmull-Rom kernel widened by the
+  reduction ratio and clamped to the crop. Area averaging at such a ratio, for example 1440p in a window
+  a little smaller than a 1440p display, gives neighbouring pixels uneven weights and blurs the picture.
+- **Anti-aliasing and post-processing** (`Recorder::RecordPresentChain`, `nvn_present_chain.{h,cpp}`,
+  `PresentChain`): FXAA or SMAA, then the ReShade chain, on the picture before the window filter. With all of
+  them off the chain does not exist and the two ways above are unchanged. The chain copies the crop raw
+  (UNORM view of sRGB bytes) into an image of the crop's size, turns a `flip_y` picture upright with a blit
+  (formats that cannot be blitted stay flipped until the window filter), and records the passes'
+  `Record` functions, which take a `vk::CommandBuffer` where the emulated GPU's `Draw` takes the scheduler.
+  An sRGB source shown in an sRGB frame goes back through a UNORM image into an sRGB one, so the window
+  filter decodes it as it decodes the texture itself. The window filter then always draws with a pass:
+  Nearest and Bilinear use the window adapting pass and a ScaleForce of the picture's own size uses
+  Bilinear.
 
-`PassRecorder` is the passes' "where do my commands go": the legacy scheduler (deferred, `Finish()`
-submits and waits) or the replay's open command buffer (`Bind`/`Unbind` around every present; `Record`
-runs at once; `CurrentTick()` is the flight's sequence number; `KeepAlive` puts objects into the
-flight's keepalive). Resource rotation (`Layer`'s per-image resource ticks) waits through
-`Context::Impl::WaitFlight`, which waits for that one flight's timeline value. A present is replayed
-whole (it is a stream item that never suspends), so every present flight a pass recorded into was
-submitted before the next present was recorded and the wait never waits for the replay thread; a
-flight of a submission that is held back or suspended is not submitted and is skipped (logged).
-`Finish()` (pass rebuilds only, never per frame) waits for every submitted flight but the open one.
+The passes own one set of images, because the replay records presents one after another on one queue and
+each pass starts with a barrier. Descriptor sets, uniform and upload buffers are made per present and kept
+by the flight's `keepalive`, as are the passes themselves, so a change of size or setting replaces them
+without a wait. The ReShade chain compiles on a thread (`NvnPostInit`), one build at a time; until the first
+one is ready the picture is presented without it. A new shader list is built at once and the old effects run
+until it is ready. A new picture size is built once it has held for 30 presents; until then the effects run at
+their old size on a resampled picture, so a game that changes its resolution all the time does not compile
+all the time.
+Destroying `PresentChain` waits for a build in progress, which `Context` teardown needs before it destroys
+the allocator; turning the settings off during a build keeps the chain until the build is done.
+`present/pass_recorder.h` is only used by `tests/nvn/vulkan.cpp`.
 
 **Resolution setting** (`nvn_rescale.{h,cpp}`, tests `src/tests/nvn/rescale.cpp`). The render targets the
 game draws into are drawn at the scaled size on the host; nothing the game can observe changes (texture
@@ -838,6 +1145,17 @@ factor is a constant of the run; at 1X nothing below exists (no twin, the push c
   which scales every eligible depth image: a depth-only pass (a pre-pass, a shadow map) scales its depth only
   when it is as large as a colour target of an earlier scaled pass (the scene depth); a 4096x4096 shadow map
   at 2X would otherwise be 8192x8192. The first frame of a scene size draws its pre-pass at the guest size.
+  A target of at most half the width and height of a scaled pass with colour and depth, in the same
+  proportions, stays guest-sized too when its pass has no depth (`SceneSizes::IsHalfIntermediate`): screen-space
+  shaders at that size step by constants made for it, such as 1/640, and by one pixel of the guest-sized depth.
+  At another size they show rows or give too dark ambient occlusion. A size that is itself a scene size or is
+  presented is exempt. Below 1X a target of at most a quarter stays guest-sized with depth as well
+  (`IsSmallIntermediate`); above 1X small 3D views still gain detail.
+- **Depth between the sizes.** A blit cannot average depth, and the nearest texel moves by an uneven step from
+  row to row, which ambient occlusion shows as stripes. `DepthResampleGpu` draws the destination depth instead:
+  the nearest texel plus its offset times the smaller of the two neighbouring slopes, zero when they differ in
+  sign. This is exact on planes and never mixes two surfaces at an edge. Stencil is blitted first. Compute
+  dispatches read the guest-sized depth. The readback (`DownscaleNow`) and layered depth images keep the blit.
 - **Written storage images stay guest-sized** (the emulated 'blacklist': a compute invocation writes one
   texel, the dispatch is not multiplied), and so does everything a compute shader writes. Compute *reads*
   (texture fetches, `imageLoad` of a storage image the shader does not write) bind the twin like a scaled
@@ -854,14 +1172,34 @@ factor is a constant of the run; at 1X nothing below exists (no twin, the push c
   so 1X keys are unchanged); the replay used to push zero words. It now pushes, per draw, the bit of every texture / storage
   image descriptor (in stage order, `Bindings::texture_scaling_index`) that is bound to a twin
   (`DrawPlan::rescale_words`) and the down factor 1/scale in a scaled pass: `gl_FragCoord`, `texelFetch` /
-  `imageLoad` coordinates and `textureSize` come out in guest pixels, point sizes scale up. The in-pass
+  `imageLoad` coordinates and `textureSize` come out in guest pixels, point sizes scale up. A `texelFetch` offset is
+  added to the coordinate before the coordinate is scaled. The in-pass
   push constant elision (`PassBoundState::TakePushConstants`) compares the words and the down factor too.
   Normalized-coordinate sampling needs nothing. Not scaled (as in the emulated GPU): line widths.
 - **The game's DLSS** (`Op::EvaluateDlss`). When the colour input, the depth and (for low-resolution motion
   vectors) the motion vectors are current twins and the scaled input rectangle is not larger than the output
-  rectangle, DLSS (or the FSR1 / bilinear stand-in) is evaluated on the twins: rectangles, jitter and motion
+  rectangle, DLSS (or the FSR 3.1 / FSR1 / bilinear stand-in) is evaluated on the twins: rectangles, jitter and motion
   vector scale in scaled pixels, the output stays the guest-sized texture. Otherwise every image is read
   guest-sized (`EnsureContents` downscales). The status bar's `Render:` size is the size actually evaluated.
+  When the selected backend is DLSS or DLAA (which `Auto` and `Game` select for the game's own DLSS) and DLSS
+  cannot run, the evaluation tries FSR 3.1 (`EvaluateFsr3`, `nvn_fsr3_gpu.cpp`) with the game's jitter, depth
+  and motion vectors; a spatial filter alone leaves the jitter visible as shaking and grain. Selecting the FSR
+  or bilinear upscaler never tries it. FSR 3.1 also refuses a job without depth or motion vectors, with
+  jittered motion vectors, with a colour, depth or motion rectangle that does not start at 0,0, with motion
+  vectors of neither the input nor the output size (`Fsr3Gpu::ClassifyMotion`; output-size vectors, which
+  Lies of P passes, use the passes compiled without `FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS`),
+  with a colour range that does not match the depth direction (HDR with
+  inverted depth or LDR with standard depth), and with images too small for its six mip levels
+  (`Fsr3Gpu::SupportsSize`). A refused job is enlarged with FSR1 or copied 1:1. After a failed evaluation the
+  context drops every FSR 3.1 history and stays on that fallback. A frame of a game network that anything else
+  evaluates resets the network's history (`RunUpscale`), because the next motion vectors do not reach back past
+  that frame. A history that no evaluation used for 600
+  presents is dropped too, because finalizing a game network does not reach the replay. The colour history is
+  scaled by the change in the game's pre-exposure. `EDEN_NX2_DLSS_REPLACEMENT=fsr` skips DLSS,
+  `fsr1` skips FSR 3.1 as well. A game network whose input has the size of a DLSS output of the same frame is
+  assumed to enlarge an upscaled image and is replaced by a bilinear copy (`prefer_bilinear`, `IsUpscaledSize`).
+  This is a heuristic: an unrelated input of the same size matches as well. The image itself cannot decide,
+  because the game draws post-processing and UI into another image in between.
 - **Failure modes.** A twin image that cannot be created makes the pass guest-sized (`RevertTargetScale`,
   logged); a failed downscale logs once and the reader sees the stale guest-sized image. Counters in the
   `rescale_*` TSV rows: scaled passes, guest-sized passes of an active setting, downscale / upscale blits,
@@ -886,33 +1224,21 @@ is presented stays pending until the next present; a present that fails before r
 gives the claim back. The layer stack of the request is not consulted: the replay only has the
 guest's own picture. Pure parts (`nvn_screenshot.{h,cpp}`) are tested in `tests/nvn/screenshot.cpp`.
 
-**Frame generation** (`nvn_frame_gen.{h,cpp}`, `PresentFrameGen`): created by the renderer's
-`Context` constructor and owned by the replay thread. `RecordPresent` calls `PresentFrameGen::Process`
-after the last stage that writes the frame (blit or passes, DLAA, DLSS 5, final FSR); the screenshot and
-capture read-backs do not read the frame (they read the present's source: the passes sample it in GENERAL,
-the blit reads it in TRANSFER_SRC). It runs the same `FrameGen::Process` DLSS branch as `RendererVulkan::Composite`
-(Streamline constants, tags, options, Reflex, the `[dlss] rendered_fps=` line, pause/resume lines), so
-that logic exists once. Only the motion-vector source differs: `FrameGen`'s `DlssInputProvider` hook
-records `MotionVectorGenerator::Process(cmdbuf, ...)` of the presented frame into the present's own
-command buffer (a barrier first makes the final writer's output visible to the flow pass). A resize
-(`NeedsResize`) does not wait for the GPU as the legacy path does: the old generator is moved into the
-flight's `keepalive` and a new one is created. `frame.dlss_frame_index` is set (UINT32_MAX when the
-frame does not generate) before `PresentFrame` hands the frame over, so the Streamline-hooked
-`vkQueuePresent` of `PresentManager::CopyToSwapchain` generates the extra frames. `ExecutePresent`
-brackets `Recorder::Finish` (the queue submission) with the PCL render-submit markers; the simulation
-markers and `slReflexSleep` are inside `FrameGen::Process`. `async_presentation` keeps DLSS-G off (one
-log line, as in the legacy path); `[dlss] DLSS-G on the HLE present path` is logged when the first
-frame generates. FSR3 and Lossless Scaling run the same `FrameGen` chains as the emulated GPU,
-recording through the shared `PassRecorder`: `Process` records the chain and returns how many frames
-to generate (the pacer plans with `PresentTarget::MaxExtraFrames()`), `GenerateFrames` acquires that
-many more frames, `GenerateInto` writes each, the one submission signals all their `render_ready`
-semaphores, and `ExecutePresent` presents the generated frames before the real one (counted in
-`Core::g_generated_frames`). `Fsr3FrameGen` keeps one descriptor set per image view, because several
-generated frames are recorded before any of them runs. Frame generation is only missing from builds
-without HAS_LSFG (`FrameGenTypeSupported`, one warning per type). Pure parts (`ClassifyPresentFrameGen`,
-`NotAppliedWarning`, `PresentFrameNeedsStorage`) are tested in `tests/video_core/dlss_frame_gen.cpp`;
-`PresentNeedsPasses`, `SettingsNotApplied` and the replay `PassRecorder` in
-`tests/nvn/present_passes.cpp`; `PresentRectOf` in `tests/nvn/screenshot.cpp`.
+**Frame generation** (`nvn_frame_gen.{h,cpp}`, `PresentFrameGen`): owned by the renderer's `Context`.
+Both types interpolate between finished frames and need no motion vectors or depth, so they work from
+the presented picture alone, with the classes of the emulated path: `Fsr3FrameGen` (optical flow) and
+`LsfgChain` (needs the user's `Lossless.dll`). After the last stage that writes the frame, `RecordPresent`
+calls `Process`, which asks `FrameGenPacer` for the number of extra frames and records the per-frame
+work; `GenerateFrames` then takes that many frames with `PresentTarget::TryAcquireFrame` and
+`GenerateInto` writes each one. `TryAcquireFrame` never waits: when the swapchain has no free frame, fewer
+are generated. `ExecutePresent` hands the generated frames to the present manager before the real one.
+A chain is built on its own thread for one type, size, format and flow scale; until it is ready, and after
+a failed build, frames are presented as they are. Each present that uses a chain puts it in
+`flight.keepalive`. Without storage support for the frame format nothing is generated and one warning is
+logged. The optical flow dump (`frame_gen_dump_flow`) waits for the GPU and is not available here. Builds
+without `HAS_LSFG` have no frame generation (`FrameGenTypeSupported`). Tested in
+`tests/nvn/frame_gen.cpp`; `PresentChain` in `tests/nvn/present_chain.cpp`; `PresentRectOf` in
+`tests/nvn/screenshot.cpp`.
 
 **`async_presentation`** already applies: `PresentManager` reads `Settings::async_presentation` when it
 is built and `PresentSubmitted` branches on it (the legacy `Present` path too). On, the replay thread
@@ -931,7 +1257,12 @@ waits, it does not limit the frame rate, so no code change was made and the defa
 - *Frame Rate Cap* (`frame_pacing_mode`) and the speed limit: `PacePresent` (`functions_window.cpp`)
   on the guest's present, the rules in `core/hle/nvn/present_pacing.h` (`PlanPresentPacing`, the
   same as `Nx2Gsv::PaceToVblank`: the swap interval's period at the speed limit, never shorter than
-  the cap's; Auto leaves it to `SpeedLimiter`). Replay frames skip the swapchain's renderer tick
+  the cap's; Auto leaves it to `SpeedLimiter`). A cap above 60 raises the emulated display rate
+  (`EmulatedDisplayHz`), both for that period and for the slot period in `QueuePresentTexture`, when the
+  game presents at interval 1. The rate itself is the game's: `nn::vi::SetLayerExtendedSwapInterval`
+  (observed in `functions_nv.cpp`) overrides the window's interval, and 120 Hz holds once the game has
+  allowed it with vi2 command 301 (`core/hle/service/nx2_display_rate.h`). Mario Kart World stays at 60: its main loop counts 1 or 2 whole steps of
+  1/60 s per frame (`+0x214` of the framework object), so a faster display would only speed it up. Replay frames skip the swapchain's renderer tick
   (`renderer_paced = false`), which is where the emulated GPU applies the cap. *Speed Limit %*
   (also its Turbo and Slow modes, `Settings::SpeedLimit()`): the single-core `SpeedLimiter` as
   before, and in every mode the display's slot period is scaled by 100 / limit
@@ -951,6 +1282,16 @@ waits, it does not limit the frame rate, so no code change was made and the defa
   `0` or `off` removes this extra limit; then only the window's textures bound the queue (OoT: 3,
   so up to 2 frames unfinished), and results the game reads back without a fence (OoT's
   auto-exposure sums) can be that many frames old.
+- *Window textures* (`functions_window.cpp`, `ChooseWindowSlot` in `present_pacing.h`):
+  `nvnWindowAcquireTexture` with a sync returns the oldest presented texture at once, also when the
+  display still holds it, like the SDK's `nn::wsi::nv` (it pops an ordered ring and hands out the
+  buffer's release fence). The wait until its last present completed and its display period ended is
+  in `nvnSyncWait` on that sync (`WaitWindowSync`). A game that never waits on the sync waits in
+  `nvnQueuePresentTexture`, so no game runs ahead of the display. Without a sync, in
+  `nvnQueueAcquireTexture`, or while the only free texture is on display, the acquire itself waits.
+  Tears of the Kingdom and Super Mario Bros. Wonder time the CPU part of a frame around the acquire
+  but not around the sync wait: with the wait inside the acquire every frame measured longer than
+  one display period and they chose present interval 2 (30 FPS).
 - *Force maximum clocks* (`renderer_force_max_clock`): `RendererVulkan` creates `TurboMode`; the
   scheduler's submit hook never fires for the replay's work, so the context's
   `ContextOptions::on_queue_submit` calls `TurboMode::QueueSubmitted` after every replay queue
@@ -1041,6 +1382,13 @@ condition without the CPU seeing the completion.
     one; a reset right after a reset is no event. With 256 events OoT's main view (a query, report
     and reset around ~700 draws) ended its pass ~8 times for a full batch (`render_pass_break:
     ResetCounter`, ~15 per gameplay frame).
+  - Each report is a 16-byte GPU write, noted for uniform reads, the pending host write-back and the
+    uniform snapshots (`Recorder::NotePoolWrite`). The addresses of one pass are scattered, so no
+    range can be merged. `DrawContext::written_words` (`WrittenWords`) skips a write whose words are
+    already in the interval map; `ForgetGpuWrites` clears it with the map. `pending_small`
+    (`SmallPendingWrites`) keeps small pending writes as word masks of 512-byte blocks instead of
+    list entries, erased with their submission. `NoteHistory` skips pages already noted and is
+    dropped when `ForgetEpoch` moves.
   - **Queries across passes** (`nvn_in_pass_queries` off, or no `hostQueryReset`): a query runs
     outside render passes (it spans whole passes) and starts lazily before the first draw after a
     counter op
@@ -1086,8 +1434,23 @@ GPU writes: 614.4 MHz ticks (divided by `fast_gpu_time`) for a Switch 1 title, w
 Switch 2 title, whose library returns the field unchanged (chip multiplier and divisor 1).
 `real` reports hold the GPU time of the report's `vkCmdWriteTimestamp`, mapped onto the guest clock
 (`CoreTiming::GetGlobalTimeNs`, also the answer of `nvnDeviceGetCurrentTimestampInNanoseconds`), so
-the difference of two reports is the GPU time between them and a report is comparable with the
-title's own tick counter. `legacy` writes `GPU::GetTicks()` when the flight completes, the GPU
+at Normal the difference of two reports is the GPU time between them and a report is comparable
+with the title's own tick counter. For Switch 2, Boost and Overclock divide elapsed time since
+the first report of a frame by 4 and 16 respectively. The completion thread resets that origin
+when it retires a guest present, including headless presents. Splitting a frame across submissions
+or query blocks leaves the origin intact. Host GPU idle time between two segments of a frame is not
+counted: a console queues the whole frame before its GPU needs it, whereas here the GPU can drain
+while the replay translates a shader or waits for a pipeline. Counting that gap told Ocarina of Time
+that a 3 ms frame had taken 100 ms, and its dynamic resolution fell to 854x480 for the following
+seconds. Once a title has written a timestamp report, each segment is bracketed by two timestamps
+(`GpuSpanFlight`) and `FrameReportClock` leaves out the gaps between them since the origin. Command
+buffers overlap and complete out of the order they ran in, so `GpuBusyTimeline` keeps the union of
+their busy intervals; a single "busy until" mark lets one long submission hide every gap in another.
+Storage uploads of 256 KiB or more are left out the same way (`Recorder::PauseGpuSpan`): a console
+samples the title's ASTC and block-linear textures as they are, so untiling, decoding and encoding
+them is not work the title's own budget should pay for.
+`EDEN_NX2_NVN_TS_IDLE=count` restores the old behaviour. The clock keeps boosted reports in order across offset
+corrections. `legacy` writes `GPU::GetTicks()` when the flight completes, the GPU
 emulation path's clock: every report of a submission is identical, so two reports of one frame
 differ by 0. The mode affects only TIMESTAMP/TIMESTAMP_TOP, not occlusion counters or render
 conditions.
@@ -1098,8 +1461,8 @@ its dynamic resolution reads the difference of two reports of the frame CB (agl:
 meter 0x793c0 | 0x79f0c: microseconds and percent of a 16.667 ms frame, smoothed over 3 and 5 frames)
 in the DRS controller (0x72654 | 0x87c8c), which integrates the headroom into a render scale
 (0x8e084). With `legacy` the load reads 0, so the scale stays at its maximum whatever the host GPU
-does (the town's native 2880x1620 target); with `real` the scale follows the host GPU time as on
-the console.
+does (the town's native 2880x1620 target). With `real` and the DK preset's Normal GPU clock,
+the scale follows the host GPU time as on the console.
 
 ## Counters and logs
 
@@ -1155,6 +1518,13 @@ causes are its own (`Tag::hash_a` = the `VideoCommon::Nvn::Op` number). Op inter
 other kinds: they are not summed into `in intervals` and are listed apart as `ops top N` (one row
 per op number). It drains at every record outside passes (inside an open pass the stamps are
 issue-ordered, see above): read relative numbers.
+
+The upscaler has its own copy tags (`TimeUpscale` in `nvn_upscale.cpp`): `upscale-motion` (camera
+motion pass and its barriers), `upscale-input` (transitions of the inputs), `upscale-run` (DLSS,
+FSR 3.1 or FSR 1; for DLSS and FSR 3.1 only the evaluation) and `upscale-output` (barriers and the
+blit or sRGB pass into the game's image). The film upscaler uses the same path. The stamps drain,
+so the parts add up to the cost of the work, not to the idle time its barriers cause; use mode
+`frame` with and without a barrier for that.
 
 - **Recording (replay thread).** Every submission (and present) gets a `Flight`: a `VkQueryPool` of
   16384 timestamps (262144 in mode `ops`, one per replayed record of a ~10k-record OoT gameplay
@@ -1278,6 +1648,13 @@ found DK's depth passes paying ~6 of 7.4 ms for vertex fetch from imported pools
 - **Off**: `Context::Impl::costsplit` is null; the draw path tests the cached pointer once per draw
   and dispatch, and `cs_mode` (always Count) at the hook sites.
 
+## Storage binding alignment (`AlignStorageBinding`, tests `compute_vulkan.cpp`)
+
+Games bind storage buffers at any multiple of 4 bytes, Vulkan only at multiples of
+`minStorageBufferOffsetAlignment`. Translated shaders add the low address bits from the driver bank
+to every offset, so the descriptor starts at the address rounded down and grows by the same bytes.
+The driver bank keeps the game's exact address and size.
+
 ## Storage shadows (`nvn_draw_shadow.cpp`, tests `compute_vulkan.cpp` "NVN storage shadow")
 
 Why: an imported pool is the guest's own memory mapped into the GPU, so shader stores and atomics into
@@ -1303,10 +1680,12 @@ Life cycle (per `DrawContext`, i.e. per NVN queue; `Shadow{pool, begin, end, buf
    (`Recorder::ResolvePoolRange`: copies, clears, reports, conditions) and `DrawContext::ResolveBuffer`
    (inline updates, indirect arguments) do the same (`FlushShadowsOverlapping`; the open pass ends
    first, `BreakCause::ShadowAlias`).
-3. **End** (`FlushShadow`): shadow -> host copy, `NotePoolWrite` (host barrier at segment end). On a
-   guest CPU write while a shadow is live, `NotifyCpuWriteNow` ends the open pass and refreshes only
-   the overlapping bytes in the shadow before its eventual copy-back. Mirror entries refresh both
-   their mirror result and merge snapshot, preserving the CPU write while unrelated GPU changes
+3. **End** (`FlushShadow`): `WriteBackMerge` of the words that differ from the snapshot taken at creation
+   (`RecordShadowSnapshots`), so bytes the guest CPU or another view wrote meanwhile survive. A device
+   without the merge pipeline gets a plain shadow -> host copy. Then `NotePoolWrite`
+   (host barrier at segment end). On a guest CPU write while a shadow is live, `NotifyCpuWriteNow` ends the open pass and refreshes only
+   the overlapping bytes in the shadow before its eventual copy-back. Shadows with a snapshot refresh both
+   their result and the snapshot, preserving the CPU write while unrelated GPU changes
    remain eligible for write-back. Shadows still end no later than `Recorder::EndSegment`.
 
 **Barriers** (`ShadowCopyBatch`): the copies of one loop over shadows (the creations of one plan, the
@@ -1407,9 +1786,10 @@ not run.
    (`vram_bindings_host`) and `NotePoolWrite` makes its pages stale.
 2. A read-only storage range is served from the mirror after the same copy-in; inside a pass only when
    the mirror is current there (`MirrorCurrent`: valid and not CPU-written) or a live entry holds it.
-3. Indirect arguments and counts (`ResolveIndirectSource`): read from the mirror inside a live entry,
-   or where it is current and no entry of this command buffer overlaps; else as before (shadows flushed,
-   guest bytes).
+3. Indirect arguments and counts (`ResolveIndirectSource`): read from the mirror inside a live mirror
+   entry, or where it is current and no entry of this command buffer overlaps; else as before (shadows
+   flushed, guest bytes). A copy shadow in a pool over the storage size limit that also has a read-only
+   mirror takes the last route, because the mirror does not hold its writes.
 4. Vertex/index staging of a pool with a mirror reads the mirror (copy-in + `TRANSFER -> VERTEX_INPUT`
    barrier) instead of a per-pass staging copy.
 A copy-in never overwrites the bytes of a live entry (its GPU writes): those bytes are cut out of the
@@ -1536,6 +1916,9 @@ conflicting use, at `MAX_LIVE_SHADOWS` (a partial entry goes back first) and at 
   `NotePoolWrite` invalidates the page at record time, but a copy-in recorded before that completion
   re-validates it with the old bytes, and the completion write is never seen. Only matters for a report
   inside a range bound as storage / read as indirect arguments (none seen so far).
+- A read-only mirror disarms dirty pages until their next copy. Prefetch consumes only
+  the requests it fulfills. A later binding renews the request, including a vertex binding
+  inside an open pass. Storage mirrors keep their access tracking and prefetch requests.
 - Raw global stores invalidate every *read-only* mirror (below); storage mirrors are in the raw table and take
   the stores themselves. A title with such a draw every frame re-copies the pages its later draws use
   (watch `ro_mirrors(... raw invalidations ...)` per present).
@@ -1575,11 +1958,13 @@ reads is a `PoolMirror` with `storage == false`:
   bytes, so a draw with raw global stores (`plan.raw_global_writes`) makes every page of every read-only mirror
   stale (`MirrorInvalidateReadOnly`, a bitmap fill; the pages come back when used) and is never served from one.
 - A written storage range on the pool promotes it to a storage mirror (`VramMirror(..., storage)`): its valid
-  pages stay valid, it joins the raw table (`pool_generation`) and gets the write-back monitor and merge guard.
+  pages stay valid, it joins the raw table (`RawMemoryChanged`) and gets the write-back monitor and merge guard.
 - Currency check without the tracker: `GuestMemory::WriteEpoch(id)` is a lock-free counter that grows with each
   page of the registration that turns dirty. `MirrorCollectCpuWrites` collects the whole pool's dirty pages when it
   moved and remembers the value read before (`epoch_clean`); while it is unchanged `MirrorCurrent` and
-  `MirrorTakeStale` skip the tracker (before: one mutex + owner search per uniform per draw).
+  `MirrorTakeStale` skip the tracker (before: one mutex + owner search per uniform per draw). When it moved
+  because of another page, `MirrorCurrent` asks the tracker once per page and remembers the clean pages for that
+  counter value (`MirrorCleanPages`).
 - Everything else is the pool mirror's rules: copy-ins never overwrite a live entry's GPU writes (cut out by
   `RecordMirrorCopies`), replay writes through the pool's buffer invalidate (`NotePoolWrite`), guest CPU writes
   are seen by the page tracker, an aborted submission invalidates all.
@@ -1722,6 +2107,8 @@ wrong objects. After MacNativeGames' TotK layer (MIT; `CREDITS.md`):
   `ReadUniformWord` (handle words, storage pointers) and `FreezeOracle` read the same bytes.
 - **Drop rule** (`UniformSnapshotTracker`, replay thread): every pool write the replay records
   (`Recorder::NotePoolWrite`, `HostNoteShadowedWrite`) is logged with its seq until no snapshot can need it.
+  Every submission carries the `completed_seq` read under the submit lock, and one without a snapshot reports
+  it too (`NoteCompleted`), so the log stays bounded while a scene has no uniforms to copy.
   A range is dropped (its bindings read memory again) when a write of a submission later than the capture's
   `completed_seq` overlaps it: earlier in the same submission, an earlier submission still unfinished in the
   submit call, or another queue's work replayed meanwhile (checked when the replay of the submission starts,
@@ -1741,7 +2128,11 @@ wrong objects. After MacNativeGames' TotK layer (MIT; `CREDITS.md`):
   because not CPU-written lately or GPU-written, ranges, KiB, ms on the submit threads, GPU-written runs
   known; `[nvn] uniform snapshot replay: ...` drops by GPU writes / CPU-signalled waits / raw stores,
   layers, writes tracked); TSV rows "uniform snapshot: ...". Cost of the CPU-written test: one write
-  fault per bound uniform page per frame the CPU writes it (as a pool mirror's tracked pages). Test:
+  fault per bound uniform page per frame the CPU writes it (as a pool mirror's tracked pages).
+- **Unwatched pages**: a page rewritten within `UNIFORM_SNAPSHOT_QUICK_REWRITE` (4) presents of being
+  armed, four times in a row, stops being write-protected for 48 to 55 presents and counts as CPU-written
+  meanwhile, so it is always copied. When that time is over it is armed again and has to earn it
+  again. GPU write history still excludes its pages. Only trackers with `SupportsDisarmWritten` do this. Test:
   `tests/nvn/uniform_snapshot.cpp` (capture and merge, CPU-written and GPU-history filters).
 
 ## Report output directory and debug switch cost
@@ -1776,8 +2167,10 @@ Per-call, per-draw, per-submit and per-present cost with every debug switch unse
   the texture (`DestroyNow`) after its last use.
 - **3D render targets.** A 3D storage is created with `2D_ARRAY_COMPATIBLE`; an attachment is a `2D`
   (one slice) or `2D_ARRAY` (a slice range) view of it, `baseArrayLayer` = slice (`RenderTargetRef`
-  layer / view min_layer + nlayers; no view = every slice from the base layer), framebuffer layers =
-  slice count, the tracked layout stays whole-image. Masked clears draw one pass per slice.
+  layer / view min_layer + nlayers; no view, or a view of 0 layers = every slice from the base layer),
+  framebuffer layers = slice count, the tracked layout stays whole-image. Masked clears draw one pass per
+  slice. Unreal names 0 layers to clear its fog volume before it adds lights: clearing only the first slice
+  left the old contents of the memory in the others, which Lies of P showed as coloured glows.
   Sampling follows the type the shader was translated for (`QueryTexture` reports the texture's real
   target): a 3D texture is a `3D` view.
 - **Block-view render targets** (GPU block encoders: OoT renders BC4 through an `R16G16B16A16_UINT`
@@ -1847,7 +2240,14 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
     uint / scaled / disabled) of location k that the vertex shader is translated for (`MakeKeyState`
     fills it from the NVNformat with `ResolveVertexFormat`); formats, offsets, stream indices,
     strides and divisors are zeroed (`Disk::CanonicalizeState(state, mode)`), so draws that differ
-    only in layout share one `VkPipeline`. The pipeline is created with
+    only in layout share one `VkPipeline`. An input the game does not supply (`disabled`) reads
+    (0, 0, 0, 1.0f). A shader translated without the input holds that value as a constant. A shader
+    translated with a float, sint or uint input at that location is reused as it is
+    (`ShaderRecord::input_types`, `FeedMissingInputs`): `BuildVertexInput` adds the location on
+    binding 16 (stride 0), where the draw binds a buffer with exactly those four words. So the
+    warmup never has to guess which inputs a draw leaves out. The old way stays for static vertex
+    input, for 16 or fewer host bindings, for emulated scaled inputs and for programs with legacy
+    attributes. The pipeline is created with
     `VK_DYNAMIC_STATE_VERTEX_INPUT_EXT` and zero bindings. The shader translation reads the same
     type words (`VertexAttributeType`), so `RuntimeInfo::generic_input_types` and the SPIR-V
     content id (`HashRuntime`) depend on the type class only in both modes.
@@ -1868,8 +2268,8 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
   `COLOR_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`; the color reference array is
   indexed by slot (unused = `VK_ATTACHMENT_UNUSED`).
 - Dynamic state: viewport, scissor, line width, depth bias, blend constants, stencil compare/write
-  mask and reference. Front face is the NVN value, inverted for an upper-left window origin (the
-  replay uses a negative-height viewport for a lower-left origin).
+  mask and reference. Front face is the NVN value, inverted for a lower-left window origin: its
+  viewport has a positive height, which mirrors the clip-space winding (`nvn_viewport.h`).
 - Failures: a stage that cannot be lowered/translated/emitted fails the request (null), is
   remembered by hash and logged once (`[nvn] shader rejected: ...`); every unsupported state is a
   `CollectRows` row and logged once.
@@ -1881,7 +2281,7 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
   state words are copied out of guest state objects, and the bits outside their fields (polygon
   bits 8..31, depth-stencil bits 39..63, blend target index and bits 43+, multisample bytes the
   pipeline ignores, unused attribute words and streams, a blend word of a target that does not
-  blend, `restart_index`, `alpha_ref_bits` under ALWAYS, ...) hold stale guest memory: raw, one DK
+  blend, `restart_index`, `alpha_ref_bits`, ...) hold stale guest memory: raw, one DK
   run produced 22656 distinct "pipelines" for 533 real ones and none of them matched in the next
   launch; with the layout in the key (Static) DK still compiled 557 pipelines cold and 30 (5.4%)
   warm. In Dynamic mode the layout is gone from the key. Texture-type queries are recorded in handle order
@@ -1956,7 +2356,7 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
   <kind> <key hash>` for every run-time compile (a `slow pipeline compile` warning over 50 ms),
   `[nvn] pipeline compile time: ...` totals and `[nvn] pipeline cache async workers: ...` (thread
   count, peak jobs queued or running, first job queued to last done) with the counts. The async
-  worker count is `clamp(hardware threads / 4, 2, 6)`; `EDEN_NX2_NVN_ASYNC_WORKERS=<n>` forces it.
+  worker count is `clamp(hardware threads / 3, 2, 4)`.
 - **Asynchronous compiles** (`PipelineCacheOptions::async_compile`, set from
   `Settings::values.use_asynchronous_shaders` when the cache opens; off = every lookup is
   synchronous exactly as described above). `GetGraphics` / `GetCompute` take an optional
@@ -1966,7 +2366,33 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
     only when the draw may skip; any other draw looks up synchronously and waits for a compile in
     flight (`WaitPending`). A draw whose programs store to memory (`StoresGlobalMemory`: the SPH
     DoesGlobalStore bit, word 0 bit 16, of any present stage, known before translation) always
-    waits: skipping it loses state, not a frame of geometry. Otherwise a draw with a depth target
+    waits: skipping it loses state, not a frame of geometry. So does an opaque draw that tests depth
+    without writing it (`ShadesEarlierDepth`): it colours a shape an earlier depth pass already laid
+    down, and skipping it shows whatever the target held before (OoT's characters turned solid
+    white at a scene cut). It may skip when `AbsentShapes` (nvn_absent_shapes.h) finds the depth
+    draw of the same shape: the pair is matched by the draw arguments, the index buffer (or first
+    vertex stream) and the depth target's size. Depth draws are logged per frame and indexed only
+    when a missing pipeline asks. While a colour
+    pipeline is awaited, or when a submission has new programs, `FindAbsentShapes` reads the
+    submission before it is replayed and hides the shape of every such draw whose pipeline is not
+    ready, so `LeavesOutDepthPass` leaves out the depth draw of the same frame. A pipeline that
+    exists but reads a texture handle the scan cannot see counts as ready (`WouldWait`): only the
+    real draw can tell, and a wrong guess would leave the depth out in every frame. A rejected
+    pipeline never comes, so it does not count as awaited. A guess that no skipped colour draw
+    confirms is trusted for three frames per pipeline (`TrustsPrediction`). A missed colour draw
+    also hides its shape in the next frame, for depth and colour in different submissions. If the
+    depth was already drawn, the shape is uncoloured in that frame. After two such frames in a row
+    the depth draws with the same program and buffer are left out, after three all depth draws of
+    that program into a target of that size, except shapes whose colour draw the scan found ready.
+    The scan takes 3 ms per frame at most. A target with a skipped draw that is not redrawn but
+    still used more than four frames later is logged, and its size needs a history from then on.
+    `HoldSceneStart` (nvn_pipeline_backlog.h `SceneStart`) treats a scene start differently: when
+    fewer than 10 of the last 30 frames had half as many draws as this submission, it requests every
+    missing pipeline of the submission at once and, from 16 on, waits for them together before the
+    replay (the draws are counted during the replay when the submission's size already rules a scene
+    start out): 8 s at most when `Common::Loading::Active()` held within the last second, else 100 ms.
+    In play, `UrgentQueue` orders awaited pipelines by target size and element
+    count, and every compile worker takes the most urgent one first. Otherwise a draw with a depth target
     may skip, and a depth-less draw only when it has more than 6 elements; a depth-less draw of
     <= 6 vertices/indices (a fullscreen pass) and a depth-less indirect or mesh draw (counted 0)
     wait, as they often build a texture the game never draws again (OoT's first gameplay frame
@@ -1990,6 +2416,11 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
     are the pipeline's variant key, so the draw that asked and every later draw revalidate against the
     live oracle as before (`QueriesMatch`): a pipeline built for other answers is simply another
     variant. An oracle that cannot be frozen (default `Freeze` = nullptr) compiles synchronously.
+    `DrawContext::PrefetchUpcomingGraphics` asks the same way for draws further on in the submission.
+    It applies their `BindUniformBuffers` and `UpdateUniformBuffer` records for the time of the scan, so
+    shaders that keep texture handles in uniform memory are built ahead too. The depth shape and batch
+    scans use `TextureSource::BindingsOnly`, which gives no answer for such a shader (test "a pipeline
+    whose texture handle is in uniform memory is built ahead").
   - **Results:** a compile that produced no pipeline (rejected stage, assembly failure, exception in
     the worker; none escapes the worker) puts the key in `failed_*`: later lookups answer null
     *without* `not_ready` (counted as `pipeline: draw skipped, the pipeline was rejected earlier`;
@@ -2041,11 +2472,14 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
   fragment inputs only). A graphics miss is then built on the replay thread and never answered "not
   ready" (the asynchronous setting keeps applying to compute):
   - **Translation reuse:** `MakeRuntimeInfo` reads the draw's state only through
-    `TranslationState` (input topology class, point size, alpha test and reference, depth mode,
+    `TranslationState` (input topology class, point size, alpha test function, depth mode,
     dual-source blend, color output type per target, vertex type class per location). Pipelines with
     the same stage hashes and `TranslationState` share one `ShaderSet` (translated stages, their
     `VkShaderModule`s, the layout the shader parts are compiled with) as long as the oracle still
-    gives its texture answers; others translate (and are a new set).
+    gives its texture answers; others translate (and are a new set). The alpha-test reference is not
+    part of the state: the fragment shader reads it from the driver bank (`DriverAlphaReferenceOffset`,
+    0x614), because games fade objects by changing it every draw (Fire Emblem Fortune's Weave: 227 of
+    779 stored pipelines differed only in it). Test "NVN draw: alpha test follows the reference value without a new pipeline".
   - **Parts** (`GraphicsPipelineLibraryCache`, shared with the legacy renderer; the owner pointer
     of a set stands for its layout): vertex input and fragment output parts are keyed by their state,
     pre-rasterization and fragment shader parts by set + render pass + their state. The vertex
@@ -2077,13 +2511,59 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
     (`PrepareProgram`, `programs_prepared`): its first draw starts at translation. The translation
     itself needs the draw (textures behind the handles, targets, vertex formats), so it cannot move
     to creation.
+  - **Finding a translated shader set** (`FindShaderSet`): sets are kept per program hashes and
+    compared by what their translation read. `VisibleState` drops the vertex types and colour types
+    of locations and slots the shaders do not use (all types stay when legacy attributes are
+    converted), and the exact topology when no geometry stage reads it. `NvnEnvironment` notes per
+    texture handle which answers were asked for (`TextureRead`); an answer nobody asked for is not
+    stored as a query. So a set warmed under a guessed pass serves the real draw unless a field that
+    was read differs. The log line `[nvn] shader sets for draws` counts hits and the reason of each
+    miss.
+    A stage keeps up to 4 translations, so it is also reused with another partner stage.
+  - **Interface warmup** (`ProgramWarmup`): covers vertex, tessellation, geometry, task and mesh
+    programs. A recipe is only reused for a program with the same set of stages. A program whose
+    interface was drawn before gets that pass first (the newest and the oldest in turn). For the others the
+    pass is guessed: the most used pass with the same colour output mask, else any pass with the
+    missing colour targets added, and per vertex location the attribute type seen most often. The
+    translated program then corrects the guess (`InputUse`): an input that only integer operations
+    use is prepared as uint, one that only float operations use as float. The draw's real state still
+    decides which shaders it gets, so a wrong guess costs background time only. The
+    pass only matters through its colour output types: on NVIDIA the parts of one shader pair for
+    another render pass cost under 5 us once the first are built. When other output or attribute
+    types turn up, up to 3 different recipes are prepared per program. Mesh programs go first:
+    their parts take the driver longest (up to 2.7 s). The lock of a running translation includes the
+    guessed state, so no draw waits for a wrong guess. Draws and program creation only leave a note
+    (`ProgramWarmup::Inbox`); the workers read the notes and choose the next program under their own
+    lock. `[nvn] program warmup notes` gives the time of both sides. The translated sets go to the same table as those of live compiles. The line
+    `[nvn] first use of programs after creation` tells how long before the first draw the programs
+    were created and whether the prepared recipe was the one used; `[nvn] program warmup` tells how
+    long draws waited for work the warmup had started. It handles up to 16384 programs and queues each
+    of them once, with the last copy the game created; a former queue limit of 4096 entries dropped the
+    programs that OoT creates first. An earlier limit of 2048 programs was reached 130 s into an OoT session, and programs
+    loaded later compiled their parts at the first draw.
+    Creating a program wakes a worker, so loading screens without presents are used too. A new
+    compute program goes straight to an idle thread of `prompt_workers`, otherwise to this queue.
+    `CompileClaims` keeps one driver compile per compute shader in flight: a dispatch waits for it
+    and raises its thread priority, then creates its own pipeline from the driver cache.
+    A quarter of the hardware threads (1 to 4) work on it, half of them (1 to 8) in
+    light frames, three quarters (1 to 12) while the loading signal is on. A worker above the limit stops after its current program.
+  - **Loading signal** (`common/loading_signal.*`): each present reports the draw and dispatch
+    totals. The signal turns on after 0.5 s in which each frame has at most 64 draws and no
+    dispatch, and off after 15 other frames in a row. It only changes how many background workers run.
+  - **Recorded pipelines:** the portable recording is rebuilt by the loader in the order
+    `RecipeSchedule` gives: first the entries whose programs the game has all created (the last
+    batch of created programs first, each batch in the order of first use; up to 4 at a time), then the others (up to 2). The interface warmup
+    (`QueueProgramWarmup`) runs as soon as the first group is empty; it does not wait for the
+    entries of programs that are not loaded.
   - Disk cache unchanged: shader and pipeline records as on the default path, the boot preload
     compiles them whole, the optimized compiles fill `nvn_pipelines.vkcache`. After the preload,
-    `QueueWarmShaderParts` compiles the library parts of the newest cached shader sets (one
-    record per set, at most `MAX_WARMED_SHADER_SETS`, 4 background jobs on the preload workers;
-    the loading screen does not wait): the sets are made from the cached stages (`FindShaderSetOf`
-    dedupes against run-time sets by shader record ids), so the first run-time pipeline of a known
-    set finds it (`gpl_translations_reused`) and links without compiling shaders. A failed key is
+    `QueueWarmShaderParts`, after a live fast link has opened the warmup gate, compiles the
+    library parts of the newest cached shader sets (one record per set, at most
+    `MAX_WARMED_SHADER_SETS`, 4 background jobs on the preload workers; the loading screen does
+    not wait): the sets are made from the cached stages (`FindShaderSetOf` dedupes against
+    run-time sets by shader record ids), so the first run-time pipeline of a known set finds it
+    (`gpl_translations_reused`) and links without compiling shaders. A warm driver cache that
+    serves live pipelines whole opens no gate, so it does no part warmup. A failed key is
     remembered (`failed_graphics`) and not built again per draw. Counts:
     `[nvn] pipeline libraries: N fast links (M from parts compiled already), ... optimized compiles
     swapped in (... over 50 ms, ... background)`; per pipeline `[nvn] pipeline compile: ... graphics
@@ -2095,11 +2575,16 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
   meaning) follows `Op::SetProvokingVertex`; pipelines chain
   `VkPipelineRasterizationProvokingVertexStateCreateInfoEXT{LAST}` when the device has
   `provokingVertexLast`, else a pipeline issue is logged and flat outputs come from the first vertex.
-- Known gaps: tessellation primitive/spacing/winding are not part of the NVN pipeline state this
-  module receives (recompiler / Vulkan defaults); advanced blend modes are
-  ignored (basic funcs used); vertex-divisor feature bit is not queried (the extension is
-  mandatory on the device). Real-shader translation is covered by the shader coverage tool and the
-  game, not by `pipeline_cache.cpp`.
+- Patch draws use the paired control and evaluation programs on devices with tessellation.
+  `SetPatchSize` selects the input control point count (default 3). The pipeline key retains it
+  unless the device sets it dynamically. The control program sets the output count independently.
+  The evaluation control section encodes domain at `0x58`, spacing at `0x5c` and winding at
+  `0x64`. These fields participate in the stage hash and set the SPIR-V execution modes.
+  The last position-producing stage handles depth conversion. Other topologies ignore bound
+  tessellation stages and the current patch size.
+- Known gaps include patches without an explicit control program, advanced blend modes (basic
+  functions used) and the vertex-divisor feature bit (the extension is mandatory on the device).
+  The shader coverage tool and game runs exercise real programs.
 - **Shader log** (`Settings::values.gpu_log_shaders` / `EDEN_NX2_SHADER_LOG=1`, core in
   `video_core/shader_log.*`, HLE hooks in `nvn_pipeline_log.cpp` and `nvn_draw_log.cpp`; off = one
   relaxed load in `PipelineCache::GetGraphics/GetCompute`). When a lookup returns, the first time
@@ -2129,6 +2614,16 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
   legacy cbuf 0 (`EDEN_NX2_NVN_HLE` off): word 0 = 0x20/0x30/0x70/0xc0/0xf0 for programs whose
   tables end there, word 1 = the dispatch's x group count (18 and 10 seen; DK's legacy dispatches
   all have y = z = 1). Two DK shaders (`agl_common` 16x16x1) read c0+4; the HLE left the header 0.
+- The control section counts the tables in bytes `0xb1` uniform, `0xb2` storage, `0xb3` combined texture,
+  `0xb4` separate texture, `0xb5` separate sampler and `0xb6` image. The bank lays them out in that order,
+  16 bytes per buffer entry and 8 per handle. The declared size (`0xba`) matches this for all 61 distinct
+  layouts found in Elden Ring's memory. Without the `0xb4` and `0xb5` tables, 40 of those layouts put the
+  images at the wrong offset, so post-processing dispatches had no inputs or outputs and the 3D scene was
+  drawn in saturated green and magenta.
+- A separate texture word without a sampler word is a texel fetch or a size query. It is bound with the
+  fallback sampler, in compute and graphics programs.
+- A view whose target is a cubemap has six faces whatever layer count it names (`ViewLayerCount`). Elden
+  Ring passes a count of 1 for its environment cubes.
 - DK's tensor upscaler (agl `NDSR`, 24 compute shaders with HMMA, 8 push words, `EDEN_NX2_TENSOR` unset)
   gets its push words from `nvnCommandBufferPushComputeConstants`: `{0, 0, src_w-1, src_h-1, 0, 0,
   dst_w-1, dst_h-1}` (source and destination rectangles, e.g. 1439x809 -> 2879x1619). All 8 words are
@@ -2155,15 +2650,26 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
 - **Scene colour.** OoT's network does not sample the scene: its single texture is a packed R32_UINT (the
   colour sqrt-encoded as RGB9E5) written by the dispatch before it, itself fed by two earlier ones (an
   analysis at 1/4 size, a class map from a 192x128 LUT). While a replacement is possible the replay
-  remembers the textures the last 16 compute dispatches sample and write (`Impl::compute_chain`);
+  remembers the textures the last 16 compute dispatches sample and write (`Impl::compute_chain`).
+  Only the slots the translated program uses count (`ComputeChainEntryOf`): the other slots of the
+  handle tables keep handles of earlier programs, and a texture id they name can be registered again
+  for the scene colour, which then looked written by compute and sent the frame to the game's network.
+  Images reached through a handle in a uniform or storage buffer count like slots. A dispatch that is
+  skipped (not translated, no descriptors) records nothing;
   view bindings use their base texture's serial, because OoT's packing dispatch writes an R32 view
   of the base texture the network samples. `FindNetworkColour` takes the network input itself when no
   dispatch wrote it (DK) and otherwise the first sampled texture of its newest writer that is a float colour
   and that no compute dispatch of the chain wrote (the scene's R11G11B10F; the class map is excluded). No colour: the game's program runs.
 - **Depth, motion, twins.** The scene depth is the depth of the last render pass drawn into that colour
   (`Impl::pass_depth_of_color`, same size, standard Z); OoT has no velocity target and no jitter, so the
-  motion vectors are the host's optical flow (`UpscaleJob::host_inputs`) with the real depth instead of the
-  far plane (`EvaluateDlss`), pre-exposure 1 (LDR). With the Resolution setting the current twins of the
+  motion vectors come from the camera, or from the host's optical flow (`UpscaleJob::host_inputs`) when no
+  camera was found, with the real depth instead of the far plane (`EvaluateDlss`), pre-exposure 1 (LDR).
+  `CameraMotion` (`nvn_camera_motion.*`) reads the view-projection matrix of the draws that depth test
+  against the scene depth, jitters their viewport once that depth has been cleared, and
+  `CameraMotionPass` turns the depth and the current and previous matrices into motion vectors. It covers
+  camera movement only: an object that moves by itself gets the vector of a still one. The history restarts
+  after 250 ms without an upscale and when the view turns by more than about 45 degrees in one frame. The
+  Game and Bilinear upscaler settings and programs that decode sRGB do not use it. With the Resolution setting the current twins of the
   colour and the depth are used (`UpscaleTwinOf`; the game's DLSS keeps its stricter size rule), the
   rectangle scaled to their pixels; the output stays guest-sized. The scaled input must be no larger than the output on
   either axis, or at least as large on both by at most `DlaaCropSlack` (2 px: OoT's 854x480 at 3X is
@@ -2173,7 +2679,18 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
   (input WxH -> OxP twin|native)` line per input size and stage; `native: <reason>` names why the twin was
   not used (does not fit the output / never drawn scaled / stale / lacks guest bytes / image not created)
   and `twin, far-plane depth (<reason>)` when only the depth twin is missing. The prepass dispatches still
-  run (cheap, unused).
+  run (cheap, unused). Resource checks require only the texture storages: `Storage::image` is
+  created lazily by `HostEnsureContents`, so rejecting a null image before that call skips the
+  replacement on the texture's first use (Splatoon Raiders' title output under GPU clock scaling).
+- **sRGB-decoding programs.** A game's upscale program can decode its result from sRGB to linear
+  before storing it, as Splatoon Raiders' NDSR program does: SM86 `HSETP2` (opcode 0x434) against the
+  0.04045 threshold immediate 0x292d292d and `HMUL2` (opcode 0x832) by the 2.4 exponent immediate
+  0x40cc40cc (`CodeDecodesSrgb`, cached per program hash). Writing the input's encoded values
+  unchanged made later passes encode them a second time, leaving outdoor scenes washed out with a
+  pale sky and white haze. When the code carries the pattern, the FSR1 result or bilinear sample is
+  written through a full-screen fragment pass (`UpscaleDecodeSrgb`, the legacy piecewise-decode
+  shader) that decodes the colour channels and leaves alpha unchanged; programs without it (DK,
+  Kirby Air Riders) keep the plain copy. The replacement log line ends in `, sRGB decode`.
 
 ## The game's own DLSS (`Op::EvaluateDlss`, `nvn_upscale.cpp`, `core/hle/nvn/functions_dlss.cpp`)
 
@@ -2259,10 +2776,12 @@ texture/buffer a draw bound, by reason.
   EQUAL the terrain of the first area and the platform render the same as with LESS_OR_EQUAL; a
   LEQUAL+depth-write probe (`EDEN_NX2_NVN_DEPTH_PROBE=1`) only moves depth for fur shells and a few
   alpha-tested props (1.7% of the pixels, not ulp-level).
-- **Window origin.** NVN clip space is OpenGL's and row 0 of a render target is its top, so viewports
-  are always negative-height and the NVN winding is the Vulkan one (`nvn_viewport.h`); the origin only
-  places the rectangle. With the old rule (positive height for UPPER_LEFT) DK's G-buffer was stored
-  upside down and render-to-texture text (world banner) was sampled flipped.
+- **Window origin.** Both modes center the viewport at `y + height / 2` and use the scissor's Y
+  coordinate directly. LOWER_LEFT uses a positive viewport height and UPPER_LEFT uses a negative
+  one (`nvn_viewport.h`). NVN decides the winding in clip space; with the positive height of
+  LOWER_LEFT the Vulkan front face is inverted. Without it, every back-face culled draw of a
+  LOWER_LEFT game (the NVN default, e.g. Kirby and the Forgotten Land Switch 2 Edition) kept
+  only its back faces: its full-screen lighting and post-processing quads were all culled.
 - **Handles of the wrong dimensionality.** DK binds 1x1 / 4x4 2D placeholder textures to slots a
   shader samples as 3D / cube / cube array; they stay a counted dummy fallback (3 draws per frame in
   the cave, DK's head light). Handle words read from a uniform buffer are rebased with the bound
@@ -2273,6 +2792,12 @@ texture/buffer a draw bound, by reason.
   STORAGE usage for formats without storage support. Not ours: StencilExportEXT capability
   without the extension, shader_quad_control without maximal reconvergence (device setup), and a
   geometry shader whose inputs exceed maxGeometryInputComponents.
+- Geometry outputs: without `VK_NV_geometry_shader_passthrough` a passthrough shader is lowered to a plain
+  geometry stage that copied all 32 generics, 133 components with position and viewport index where most
+  devices allow 128. `DropUnreadGeometryOutputs` keeps the generics the fragment stage reads (their mask is
+  part of the stage key) and a stage still over the limits is rejected. `EDEN_NX2_NV_GEOMETRY_PASSTHROUGH=0`
+  runs the lowered form on NVIDIA. The vertex stage already converts depth for a passthrough shader, so the
+  lowered geometry stage must not convert it again.
 
 ## Black terrain root cause (cave, DK gsys terrain) and more diagnostics
 
@@ -2301,7 +2826,11 @@ texture/buffer a draw bound, by reason.
   `ImportedChunk::address_buffer`, priority 0), one per pool with its own buffer (CPU_NO_ACCESS,
   priority 1, they cut the chunk ranges around them) and per virtual run, then uploads it to a
   device-local buffer (`RawTableBuffer`, a new one per rebuild; a draw keeps the one it used alive
-  through `InFlight::keepalive`, once per submission). Mario Kart World uses a mapped device-local
+  through `InFlight::keepalive`, once per submission). The table has its own generation
+  (`raw_generation`, raised by `RawMemoryChanged`): a pool inside an imported chunk, or one that waits for
+  its first use, changes no entry when it is created, backed or destroyed and keeps the table. A new
+  chunk, a pool with a buffer of its own, a virtual pool, `MapVirtual`, a mirror that joins and the end
+  of a pool in the table (`Pool::in_raw_table`) rebuild it. Mario Kart World uses a mapped device-local
   allocation when available, writes and flushes it before submission, and falls back to a staged
   copy. This also applies to the raw store alias table. DK has ~300 small GPU-only pools inside
   chunk windows: 615 entries, no drops (`raw_global_ranges_dropped` is 0; it counts the entries of
@@ -2311,6 +2840,19 @@ texture/buffer a draw bound, by reason.
   `vulkan_device.cpp`; Vulkan 1.2+ never set the extension flag). Pipelines with raw accesses are
   treated as writers: the pass ends before an indirect draw reads arguments (ALL_COMMANDS barrier).
   Result: the chunk records are reset to {0,1,0,0,0} every frame (`EDEN_NX2_NVN_WATCH=ind`).
+  A mirrored pool (no host import) and a GPU-only pool whose buffer is not created yet join the table on
+  demand. The shader reports an address it cannot translate (`RawCoverageRingFor`) and the pool joins for later
+  draws, but the access that missed is lost. So the pool has to be there before the first access: the storage
+  buffer pass records where each raw address comes from, a constant word or one load through a constant word
+  (`Info::raw_pointers`), the descriptor layout carries it (`RawPointerSource`), and `BuildDescriptors` reads
+  those addresses and adds their pools (`PrepareRawPointer`) before it builds the table. A holder that is read
+  at several offsets gives one entry per offset; the walk takes each loop once. The report stays as the
+  fallback for an address with another origin. Before, Lies of P lost the first uploads to Unreal's GPU scene,
+  the buffer with every object's transform. Unreal uploads an object only when it changes, so a different part
+  of the level was invisible in each session and never came back.
+  A shader with more than one raw access remembers the entry its thread found last and searches the table
+  only when an address is outside it (`Info::raw_global_last_hit`). In Ocarina of Time about nine of ten
+  raw accesses follow another one through the same pointer.
   Unit tests: `tests/nvn/raw_global.cpp`; `EDEN_NVN_RAW_GLOBAL=1` runs the coverage tool with the path.
 - Diagnostics added: `EDEN_NX2_NVN_ONLY_VS=h,..`, `_DEPTH_PROBE=3` (ALWAYS+write), `_OPLOG=1` (buffer/pass ops
   and dispatch bindings of the selected frame), `_WATCH=gs|ind|<hex addr>[:<hex bytes>]` (a buffer range
@@ -2333,8 +2875,8 @@ queue keeps running) and a CPU signal that releases a waiting stream (`RunEventP
 - `[UNVERIFIED]` the 16-bit packed format bit orders (RGBA4, RGB565, BGR565).
 - `[UNVERIFIED]` layer handling of the clear/copy regions against the recorder's encoding
   (`layer_count`, `region.z/depth`).
-- Sparse tiled mip padding in the unswizzle (`TextureLevelGobs` is computed but unswizzling assumes
-  an unpadded row).
+- The GPU untile and the GPU ASTC decoder do not take sparse levels with padded rows
+  (`TextureLevelStrideAlignment`); the CPU path does those.
 - ASTC/BC transcode on devices without native support.
 - The per-op barriers are the simple version.
 
@@ -2370,6 +2912,10 @@ names the plan's layout (`DrawPlan::LayoutOf`; a sampled descriptor of an image 
 storage said SHADER_READ_ONLY while the image was in GENERAL). Rows: `image layout transitions`,
 `sampled bindings left in GENERAL`.
 
+Descriptor update templates read type-grouped buffer, image, and texel-view arrays. Replay
+packs these by contiguous region after resolving the final image layouts. Draws using only one
+descriptor type group can pass that array directly.
+
 ## Newgame "cracked tunnel" (M2 blocker) was a key-script timing artifact
 
 The grey, cracked, high-contrast frames at presents ~4,201-6,841 of the newgame run are DK's
@@ -2403,28 +2949,62 @@ each cache exact:
   last one and the binary present signal is only on the last segment. `SubmitSegments` flushes only
   the arena/staging chunks it has not flushed yet. A recorder that fails after an early piece
   waits for the pieces before it lets the flight go (`Recorder::Abort`). Counted in the log line
-  `[nvn] early submits: N ...` at shutdown.
+  `[nvn] early submits: N ...` at shutdown. With default coalescing, the third and later
+  early submissions wait at least 3,500 microseconds per piece. Open passes and live shadows
+  retain their longer threshold. Mario Kart World also waits up to 8 ms per piece while the
+  GPU is still processing an earlier submission. When the timeline shows that the GPU finished
+  everything replay handed over, replay submits after `EDEN_NX2_NVN_EARLY_IDLE_US`
+  (500 µs, 0 turns it off), or 1.5 times that inside a pass or with live shadows, and sends a
+  ready batch after the first-piece delay. In the timeline log, `piece` marks the hand-off and
+  `submit` a finished `vkQueueSubmit`, which can come after `rec_end`.
+- **Core placement.** On Windows hybrid CPUs with at least six performance cores, the last
+  performance core is reserved for the replay thread (`Common::ReserveReplayCore`). Threads
+  that asked for performance cores move to the others, and `NvnEncode` runs on the efficiency
+  cores. `EDEN_NX2_REPLAY_CORE=0` turns it off.
+- **Pipeline backlog.** When more compiles wait than there are `NvnPipelineAsync` workers, up to
+  four background `NvnPipelineHelper` threads (half the hardware threads less the workers) take
+  jobs from the same queue (`PipelineCache::Impl::HelpAsyncBacklog`). They have no queue order of
+  their own and run nothing while the workers keep up.
+- **Shadows of split pools.** A pool imported in pieces has a mirror buffer, but its direct storage
+  writes go to the imported piece (`Pool::SplitRun`). Such a write can use a shadow too: the shadow
+  records the piece as its `home`, and is flushed there before the mirror uploads an overlapping
+  range. `EDEN_NX2_TRY_REFUSED_SHADOW=0` turns this off.
+- **Graphics pipelines.** Each draw context keeps 512 sets of four entries. The hash selects
+  a set, then replay compares the programs, targets and fixed state and validates the shader
+  queries. A shader generation change clears graphics and compute entries together.
 - **Buffer range lookups** (`Impl::ResolveBuffer`): 16 recent results, valid while
   `pool_generation` is unchanged, each limited to the part of its pool in which no other pool
-  starts (the address map's answer is the same for every address in it). `EnsureBacking` returns
+  starts (the address map's answer is the same for every address in it). A new pool raises the
+  generation only if the pool before it reaches into its range, a destroyed one only if a lookup
+  returned it (`Pool::resolved`) or it is virtual or in the raw table. `EnsureBacking` returns
   before reading the clock once a pool is backed.
 - **Texture of descriptor id** (`DrawContext::TextureOfId`): direct-mapped slots keyed by (id,
   serial) holding the `textures` node; `Impl::texture_epoch` is bumped when a texture is erased.
   The draw plan holds raw `Texture*` for its image bindings (the textures outlive the draw).
-- **Views** (`DrawResources::GetView`): the texture remembers its `texture_views` node
-  (`views_epoch`, bumped by `TakeViews`).
+- **Views** (`DrawResources::GetView`) are shared by textures over the same image when the
+  format, swizzle, type and subresource range match. Each texture keeps its own reference through
+  GPU retirement. Replacing the image detaches its views once and invalidates cached descriptor
+  handles on all aliases through the storage's view epoch.
 - **`NoteUse`**: 256 recent (serial, seq) pairs in front of the `last_use` map.
 - **`StorageNeedsCommands`**: the storage remembers its `storage_index` node
   (`storage_index_epoch`, bumped when a pool's index is evicted).
-- **Pipeline lookup** (`ResolvePipeline`): 8 recent (program serials, raw fixed state, pass formats)
-  -> pipeline entries; a draw whose state words were set again to the values of an earlier draw
-  skips `MakeKeyState`, the key hash and the cache map (texture-type queries are still checked).
+- **Pipeline lookup** (`ResolvePipeline`) keeps four recent entries per set, 2048 in total.
+  The key combines program serials, pass formats and the fixed state after device-dependent
+  normalization. Dynamic vertex bindings still come from the draw. Hits skip program lookup
+  and construction of the full cache key, and still validate the pipeline's texture queries.
 - **Constant banks** (`BuildDescriptors`): the graphics driver (c0) and handle (c2) banks are built
   once per submission and per change of what they hold (storage buffer table of the stage, push
   constants, handle tables, raw global table), tracked by `bank_clock` generations that
   `BindBuffers` / `BindHandles` / `PushConstantsOp` bump; the arena copy is reused by the draws in
   between (it was a 4 KiB + 2.4 KiB memset and refill per stage and draw). Compute banks are still
   built per dispatch.
+- **Parallel list expansion** (`recorder.cpp`, `Common::HelperTeam`): the submitting thread and the
+  `NvnExpand` helpers expand the command lists of one submission together, and the results are joined
+  in list order, so the replay sees the same stream as with one thread. The caller always takes part
+  and returns only when every helper has finished. `EDEN_NX2_NVN_EXPAND_HELPERS` (0 to 8) sets the
+  helper count; the default is a quarter of the hardware threads, at most three. Test: `[nvn-expand]`.
+- **Recorder locks** are `Common::SlimSharedMutex`: an SRW lock on Windows, `std::shared_mutex`
+  elsewhere.
 - **Guest side** (`recorder.cpp`): `Submission::{texture,sampler}_pool_snapshot` are `IdSnapshot`s
   sharing the recorder's immutable table (it was copied at every submit), deferred bind arrays are
   read through the host pointer, and the expansion vector is reserved. Texture-pool registrations
@@ -2447,6 +3027,17 @@ without it; generated indices bind their own index buffer and forget the tracked
 user settings): on the Batch C tree the whole run was 4.4 fps with and without the tracking (the
 regression of that tree dominated), so the speed effect is not demonstrated; the draw cost per call
 (1.3-1.6 us in the shadow passes) is still open, see the gpuprof numbers above.
+
+**Draws that change no descriptor input.** The tracking above skips the recording, but the
+descriptors were still built and compared. After a draw whose descriptors are known to be bound,
+`KeepDescriptors` stores a `DescriptorStamp`: the pipeline, the submission, and the generation of every
+input (graphics uniform, storage and handle bindings, push constants, textures, samplers, pools,
+mappings, uniform snapshot, shadows, inline updates). When the next draw has the same stamp,
+`RepeatsDescriptors` checks the pools and mirrors it reads once more and the draw goes on with the
+image and buffer uses of the plan before it; only its vertex and index ranges are resolved. Anything that
+changes what a descriptor would contain must change a field of the stamp. Draws that write buffers or
+images, use raw global memory or the bindless table, or need feedback copies never take this path.
+Counter: `draws that kept the descriptors of the draw before them`. Benchmark: `[.draw-bench]`.
 
 ## Vertex staging (`nvn_vertex_stage.h`, `nvn_vertex_stage_gpu.h`, `DrawContext::StageVertexRanges`, tests `pass_state.cpp`)
 
@@ -2556,6 +3147,67 @@ own pacing, rep spread 4.4), p99 34.3 / 33.8 ms. The index ranges are small (~2 
 ride in the same gather, so the copy class barely grows. Pictures at the same frames differ between the
 arms no more than between two reps of one arm (`F:/eg/results/index-stage/imgab`: mean |luma| diff
 3.7-7.9 across arms, 5.4-8.9 within an arm; DK's pose and the animated fog).
+
+### Direct vertex ranges
+
+A vertex or index range whose pool has a current device-local mirror is bound from the
+mirror itself. `StageVertexRanges` checks the range (pending pool, CPU writes since the last copy, overlapping storage
+shadow) and leaves it out of the staging plan, so it costs no lookup in `staged_vertex` and no copy. A range that fails
+a check takes the staged path. `ServedVertexRanges` remembers the ranges one scan has already checked, by address and
+size; the memory is empty again at the next scan.
+
+### Segments scanned ahead (`nvn_pass_segments.h`, tests `pass_state.cpp`)
+
+`Context::Submit` hands the lists of a submission with at least 4096 words to the
+`NvnPassScan` thread, which splits each list into segments and notes per segment its draws and its distinct vertex and
+index ranges. A segment ends before a target change, barrier, render condition, list call or an op that ends the pass,
+after the first draw that follows one, and after 128 draws. Segments are published one at a time.
+`ScanPassVertexRanges` takes a segment when it reaches its first record and reads the records itself everywhere else,
+so the result is the same whether the thread is ahead, behind or off. The thread reads only the recorded words. The
+submission stops it and waits before the words are recycled (`PassSegmentsHold`).
+
+Each segment also carries its ranges sorted by address and merged into runs (`MergeVertexRuns`): ranges on the same or on
+neighbouring 4 KiB pages form one run, so a run covers no page that none of its ranges touches. The replay thread asks
+for the video memory copy once per run; only the ranges of a run that is not current are looked at one by one.
+
+## Buffers in the pool of the last draw (`RebaseInPool`, tests `pass_state.cpp`)
+
+Each vertex, index, uniform and storage slot keeps the last range it resolved. When the
+next range of the slot lies in the same imported pool, and the pool and mapping generations are unchanged, the buffer
+and offset follow from the pool address without `HostResolvePoolRange`. Mirrored, virtual, pending and split-imported
+pools take the full lookup, and so does an address at or past the start of the next pool, which may lie inside this one
+(`NextPoolAddress`).
+
+## Binding shortcuts (tests `uniform_snapshot.cpp`)
+
+A uniform range that moved inside its imported pool is bound straight from the slot, like
+an unmoved one, and handle words in it are read through the pool pointer. A slot remembers that its range is not in the
+uniform snapshot: ranges are only ever dropped from a snapshot, so a miss holds until `UniformSnapshotView::Epoch`
+changes. When the update template covers every descriptor and no texel buffer view is bound, `BuildDescriptors` leaves
+the write list empty; the set layout then identifies the writes in `desc_set_cache`.
+
+Handle reads (test in `compute_vulkan.cpp`): `ReadImageSet` finds the memory of a uniform block once and
+reads all texture and sampler words of the draw from it. A block with an inline update waiting, or one that is not wholly
+in the snapshot while a snapshot is active, is read word by word as before.
+
+Short pipeline key (test in `pass_state.cpp`): with dynamic vertex input the
+canonical state holds zeros for attributes, strides and divisors. `ShortPipelineKey` leaves them out, so the memo of
+`ResolvePipeline` hashes and compares only the fields that can differ.
+
+## Remembered texture sets (`nvn_image_set_memo.h`, tests `image_set_memo.cpp`)
+
+`BuildDescriptors` reads the texture and sampler words of a draw once. A set of up to 16
+sampled textures it has resolved before gives the same images, bindings and descriptor values without a new lookup.
+The key is every word plus the shape the shader declares. A set is used again only when:
+
+- the submission, `texture_change_epoch` and `samplers_epoch` are the same, or every texture and sampler id still
+  names the same object (a changed `samplers_epoch` always drops the set);
+- each image has the same layout, format and `view_epoch` (raised when an image is recreated) and has not failed;
+- no image is a bound render target.
+
+Sets with storage images, feedback copies, stand-ins for missing textures, rescaled targets or a view that is not made
+yet are resolved in full every time. Counters: `texture sets: draws served from a remembered set / that looked their
+textures up`.
 
 ## Feedback copies per target epoch (`PruneFreshFeedback`)
 

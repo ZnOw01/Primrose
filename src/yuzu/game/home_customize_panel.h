@@ -23,7 +23,6 @@ class QListWidgetItem;
 class QSlider;
 class QToolButton;
 
-/// 16:9 preview of the current background; click to browse, or drop a file onto it.
 class BackgroundDropZone : public QFrame {
     Q_OBJECT
 
@@ -53,7 +52,6 @@ private:
     bool drag_active = false;
 };
 
-/// A small push button whose body shows one background color; the panel opens the color dialog.
 class ColorSwatchButton : public QPushButton {
 public:
     explicit ColorSwatchButton(QWidget* parent = nullptr);
@@ -73,29 +71,25 @@ private:
     bool hovered = false;
 };
 
-/// Sidebar opened from the home screen's brush button or context menu. Every change applies
-/// immediately.
 class HomeCustomizePanel : public HomeSidePanel {
     Q_OBJECT
 
 public:
     explicit HomeCustomizePanel(HomeBackground* background, QWidget* parent = nullptr);
 
-    /// Reflects the current settings (mode, icon size, background, recents).
     void SyncFromSettings();
 
 signals:
-    /// Empty path means no background.
     void BackgroundChosen(const QString& path);
     void RecentBackgroundRemoved(const QString& path);
-    /// `index` is 0 for the solid color and the gradient's start, 1 for the gradient's end.
     void BackgroundKindRequested(HomeBackground::Kind kind);
     void BackgroundColorRequested(int index, const QColor& color);
+    void BackgroundColorResetRequested(int index);
+    void ResetOptionsRequested();
     void GameListModeRequested(Settings::GameListMode mode);
     void GameIconSizeRequested(u32 size);
     void GameIconBordersRequested(bool show);
     void CartridgeKindRequested(u8 kind);
-    void CarouselCardSizeRequested(u8 index);
     void CarouselSideCountRequested(u8 count);
     void CarouselBannerBackgroundRequested(bool show);
 
@@ -123,10 +117,13 @@ private:
     QWidget* solid_row = nullptr;
     QLabel* solid_label = nullptr;
     ColorSwatchButton* solid_swatch = nullptr;
+    QToolButton* solid_reset = nullptr;
     QWidget* gradient_row = nullptr;
     QLabel* gradient_label = nullptr;
     ColorSwatchButton* gradient_swatch_start = nullptr;
     ColorSwatchButton* gradient_swatch_end = nullptr;
+    QToolButton* gradient_reset_start = nullptr;
+    QToolButton* gradient_reset_end = nullptr;
     BackgroundDropZone* drop_zone = nullptr;
     QLabel* recent_label = nullptr;
     QListWidget* recent_list = nullptr;
@@ -138,10 +135,6 @@ private:
     QLabel* cartridge_label = nullptr;
     QButtonGroup* cartridge_group = nullptr;
     std::array<QToolButton*, 2> cartridge_buttons{};
-    QWidget* card_size_row = nullptr;
-    QLabel* card_size_label = nullptr;
-    QButtonGroup* card_size_group = nullptr;
-    std::array<QToolButton*, 5> card_size_buttons{};
     QWidget* side_count_row = nullptr;
     QLabel* side_count_label = nullptr;
     QButtonGroup* side_count_group = nullptr;
@@ -150,6 +143,7 @@ private:
     QLabel* icon_size_title = nullptr;
     QLabel* icon_size_value = nullptr;
     QSlider* icon_size_slider = nullptr;
+    QPushButton* reset_button = nullptr;
 
     QHash<QString, QPixmap> thumbnail_cache;
     bool syncing = false;

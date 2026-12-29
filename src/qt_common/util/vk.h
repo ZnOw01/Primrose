@@ -19,7 +19,6 @@
 static const std::vector<VkPresentModeKHR> default_present_modes{VK_PRESENT_MODE_IMMEDIATE_KHR,
                                                                  VK_PRESENT_MODE_FIFO_KHR};
 
-// Converts a setting to a present mode (or vice versa)
 static inline constexpr VkPresentModeKHR VSyncSettingToMode(Settings::VSyncMode mode) {
     switch (mode) {
     case Settings::VSyncMode::Immediate:
@@ -57,12 +56,10 @@ enum class VSyncMode : u32;
 }
 
 namespace VkDeviceInfo {
-// Short class to record Vulkan driver information for configuration purposes
-/// What the configuration UI needs to know about a device's vendor and driver.
 struct Capabilities {
-    u32 vendor_id{};                    ///< VkPhysicalDeviceProperties::vendorID
-    u32 driver_id{};                    ///< VkDriverId, 0 when unknown
-    std::vector<std::string> extensions; ///< Device extension names
+    u32 vendor_id{};
+    u32 driver_id{};
+    std::vector<std::string> extensions;
 
     [[nodiscard]] bool HasExtension(std::string_view extension) const {
         for (const auto& name : extensions) {
@@ -77,15 +74,18 @@ struct Capabilities {
 class Record {
 public:
     explicit Record(std::string_view name, const std::vector<VkPresentModeKHR>& vsync_modes,
-                    bool has_broken_compute, Capabilities capabilities = {});
+                    bool has_broken_compute, Capabilities capabilities = {},
+                    u64 device_local_memory = 0, bool integrated = false, bool software = false);
     ~Record();
 
     const std::string name;
     const std::vector<VkPresentModeKHR> vsync_support;
     const bool has_broken_compute;
     const Capabilities capabilities;
+    const u64 device_local_memory;
+    const bool integrated;
+    const bool software;
 };
 
-// TODO(crueter): Port some configure_graphics.cpp stuff
 void PopulateRecords(std::vector<Record>& records, QWindow* window);
-} // namespace VkDeviceInfo
+}

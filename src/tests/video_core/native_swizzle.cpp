@@ -27,7 +27,6 @@ u32 Align(u32 value, u32 alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
-// Scalar byte-address oracle: no incremental deposits or decoder helpers.
 u32 TiledOffset(u32 x_byte, u32 y, u32 z, u32 stride, const Shape& shape, bool native) {
     const u32 block_height = 1U << shape.block_height;
     const u32 block_depth = 1U << shape.block_depth;
@@ -46,7 +45,7 @@ u32 TiledOffset(u32 x_byte, u32 y, u32 z, u32 stride, const Shape& shape, bool n
     return address;
 }
 
-} // namespace
+}
 
 TEST_CASE("Full texture swizzles match a scalar byte-address oracle",
           "[video_core][native_swizzle]") {
@@ -56,6 +55,7 @@ TEST_CASE("Full texture swizzles match a scalar byte-address oracle",
         Shape{31, 8, 3, 0, 1, 4}, Shape{32, 15, 3, 1, 1, 0},
         Shape{63, 19, 3, 2, 1, 6}, Shape{64, 33, 1, 2, 0, 6},
         Shape{65, 31, 5, 1, 2, 0}, Shape{129, 9, 2, 3, 1, 4},
+        Shape{256, 33, 2, 4, 1, 0}, Shape{128, 7, 1, 2, 0, 5},
     };
     std::mt19937 random{0x5a1221e};
     for (const auto shape : shapes) {

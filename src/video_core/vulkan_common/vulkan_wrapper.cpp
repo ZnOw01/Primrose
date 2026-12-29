@@ -8,12 +8,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <future>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/crash_diagnostics.h"
 #include "common/logging.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
@@ -23,32 +26,37 @@ namespace Vulkan::vk {
 
 namespace {
 
-/// Runs a Vulkan "count, then fetch" enumeration. The count can change between the two calls
-/// (a surface or swapchain being resized, for one): the driver then returns VK_INCOMPLETE, which
-/// is a success code, and the query has to be repeated.
 template <typename T, typename Query>
-std::vector<T> Enumerate(Query&& query) {
+VkResult Enumerate(std::vector<T>& values, Query&& query) {
     static constexpr int MAX_ATTEMPTS = 8;
     std::vector<T> out;
     VkResult result = VK_INCOMPLETE;
     for (int attempt = 0; attempt < MAX_ATTEMPTS && result == VK_INCOMPLETE; ++attempt) {
         u32 num{};
         result = query(&num, nullptr);
-        if (result == VK_SUCCESS || result == VK_INCOMPLETE) {
+        if (result != VK_SUCCESS) {
+            continue;
+        }
+        out.resize(num);
+        if (num == 0) {
+            break;
+        }
+        result = query(&num, out.data());
+        if (result == VK_SUCCESS && num <= out.size()) {
             out.resize(num);
-            result = query(&num, out.data());
-            out.resize(num);
+        } else if (result == VK_SUCCESS) {
+            result = VK_INCOMPLETE;
         }
     }
-    Check(result);
-    return out;
+    if (result == VK_SUCCESS) {
+        values = std::move(out);
+    }
+    return result;
 }
 
 template <typename Func>
 void SortPhysicalDevices(std::vector<VkPhysicalDevice>& devices, const InstanceDispatch& dld,
                          Func&& func) {
-    // Calling GetProperties calls Vulkan more than needed. But they are supposed to be cheap
-    // functions.
     std::stable_sort(devices.begin(), devices.end(),
                      [&dld, &func](VkPhysicalDevice lhs, VkPhysicalDevice rhs) {
                          return func(vk::PhysicalDevice(lhs, dld).GetProperties(),
@@ -72,19 +80,14 @@ bool IsMicrosoftDozen(const char* device_name) {
 }
 
 void SortPhysicalDevices(std::vector<VkPhysicalDevice>& devices, const InstanceDispatch& dld) {
-    // Sort by name, this will set a base and make GPUs with higher numbers appear first
-    // (e.g. GTX 1650 will intentionally be listed before a GTX 1080).
     SortPhysicalDevices(devices, dld, [](const auto& lhs, const auto& rhs) {
         return std::string_view{lhs.deviceName} > std::string_view{rhs.deviceName};
     });
-    // Prefer discrete over non-discrete
     SortPhysicalDevices(devices, dld, [](const auto& lhs, const auto& rhs) {
         return lhs.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
                rhs.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     });
-    // Prefer Nvidia over AMD, AMD over Intel, Intel over the rest.
     SortPhysicalDevicesPerVendor(devices, dld, {0x10DE, 0x1002, 0x8086});
-    // Demote Microsoft's Dozen devices to the bottom.
     SortPhysicalDevices(
         devices, dld,
         [](const VkPhysicalDeviceProperties& lhs, const VkPhysicalDeviceProperties& rhs) {
@@ -113,89 +116,9 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkBeginCommandBuffer);
     X(vkBindBufferMemory);
     X(vkBindImageMemory);
-    X(vkCmdBeginConditionalRenderingEXT);
-    X(vkCmdBeginQuery);
-    X(vkCmdBeginRenderPass);
-    X(vkCmdBeginTransformFeedbackEXT);
-    X(vkCmdBeginDebugUtilsLabelEXT);
-    X(vkCmdBindDescriptorSets);
-    X(vkCmdBindIndexBuffer);
-    X(vkCmdBindPipeline);
-    X(vkCmdBindTransformFeedbackBuffersEXT);
-    X(vkCmdBindVertexBuffers);
-    X(vkCmdBlitImage);
-    X(vkCmdClearAttachments);
-    X(vkCmdClearColorImage);
-    X(vkCmdCopyBuffer);
-    X(vkCmdCopyBufferToImage);
-    X(vkCmdCopyImage);
-    X(vkCmdCopyImageToBuffer);
-    X(vkCmdCopyQueryPoolResults);
-    X(vkCmdDispatch);
-    X(vkCmdDispatchIndirect);
-    X(vkCmdDraw);
-    X(vkCmdDrawIndexed);
-    X(vkCmdDrawIndirect);
-    X(vkCmdDrawIndexedIndirect);
-    X(vkCmdDrawIndirectCount);
-    X(vkCmdDrawIndexedIndirectCount);
-    X(vkCmdDrawIndirectByteCountEXT);
-    X(vkCmdDrawMeshTasksEXT);
-    X(vkCmdDrawMeshTasksIndirectEXT);
-    X(vkCmdDrawMeshTasksIndirectCountEXT);
-    X(vkCmdEndConditionalRenderingEXT);
-    X(vkCmdEndQuery);
-    X(vkCmdEndRenderPass);
-    X(vkCmdEndTransformFeedbackEXT);
-    X(vkCmdEndDebugUtilsLabelEXT);
-    X(vkCmdFillBuffer);
-    X(vkCmdPipelineBarrier);
-    X(vkCmdPipelineBarrier2);
-    X(vkCmdPushConstants);
-    X(vkCmdPushDescriptorSetKHR);
-    X(vkCmdPushDescriptorSetWithTemplateKHR);
-    X(vkCmdSetBlendConstants);
-    X(vkCmdSetDepthBias);
-    X(vkCmdSetDepthBias2EXT);
-    X(vkCmdSetDepthBounds);
-    X(vkCmdSetEvent);
-    X(vkCmdSetScissor);
-    X(vkCmdSetStencilCompareMask);
-    X(vkCmdSetStencilReference);
-    X(vkCmdSetStencilWriteMask);
-    X(vkCmdSetViewport);
-    X(vkCmdWaitEvents);
-    X(vkCmdWriteTimestamp);
-    X(vkCmdBindVertexBuffers2EXT);
-    X(vkCmdSetCullModeEXT);
-    X(vkCmdSetDepthBoundsTestEnableEXT);
-    X(vkCmdSetDepthCompareOpEXT);
-    X(vkCmdSetDepthTestEnableEXT);
-    X(vkCmdSetDepthWriteEnableEXT);
-    X(vkCmdSetPrimitiveRestartEnableEXT);
-    X(vkCmdSetRasterizerDiscardEnableEXT);
-    X(vkCmdSetAlphaToCoverageEnableEXT);
-    X(vkCmdSetAlphaToOneEnableEXT);
-    X(vkCmdSetConservativeRasterizationModeEXT);
-    X(vkCmdSetLineRasterizationModeEXT);
-    X(vkCmdSetLineStippleEnableEXT);
-    X(vkCmdSetDepthBiasEnableEXT);
-    X(vkCmdSetLogicOpEnableEXT);
-    X(vkCmdSetDepthClampEnableEXT);
-    X(vkCmdSetFrontFaceEXT);
-    X(vkCmdSetLogicOpEXT);
-    X(vkCmdSetPatchControlPointsEXT);
-    X(vkCmdSetLineWidth);
-    X(vkCmdSetPrimitiveTopologyEXT);
-    X(vkCmdSetStencilOpEXT);
-    X(vkCmdSetStencilTestEnableEXT);
-    X(vkCmdSetVertexInputEXT);
-    X(vkCmdSetColorWriteMaskEXT);
-    X(vkCmdSetColorWriteEnableEXT);
-    X(vkCmdSetColorBlendEnableEXT);
-    X(vkCmdSetColorBlendEquationEXT);
-    X(vkCmdResetQueryPool);
-    X(vkCmdResolveImage);
+#define VK_COMMAND(name) X(name);
+#include "video_core/vulkan_common/vulkan_commands.inc"
+#undef VK_COMMAND
     X(vkCreateBuffer);
     X(vkCreateBufferView);
     X(vkCreateCommandPool);
@@ -222,6 +145,7 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkDestroyBufferView);
     X(vkDestroyCommandPool);
     X(vkDestroyDescriptorPool);
+    X(vkResetDescriptorPool);
     X(vkDestroyDescriptorSetLayout);
     X(vkDestroyDescriptorUpdateTemplate);
     X(vkDestroyEvent);
@@ -272,31 +196,26 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkGetBufferDeviceAddress);
     X(vkGetMemoryHostPointerPropertiesEXT);
     X(vkGetDescriptorSetLayoutSizeEXT);
+    X(vkGetDeviceFaultInfoEXT);
     X(vkGetDescriptorSetLayoutBindingOffsetEXT);
     X(vkGetDescriptorEXT);
-    X(vkCmdBindDescriptorBuffersEXT);
-    X(vkCmdSetDescriptorBufferOffsetsEXT);
     X(vkWaitForFences);
     X(vkWaitSemaphores);
 
-    // Support for timeline semaphores is mandatory in Vulkan 1.2
     if (!dld.vkGetSemaphoreCounterValue) {
         Proc(dld.vkGetSemaphoreCounterValue, dld, "vkGetSemaphoreCounterValueKHR", device);
         Proc(dld.vkWaitSemaphores, dld, "vkWaitSemaphoresKHR", device);
     }
 
-    // Support for host query reset is mandatory in Vulkan 1.2
     if (!dld.vkResetQueryPool) {
         Proc(dld.vkResetQueryPool, dld, "vkResetQueryPoolEXT", device);
     }
 
-    // Support for draw indirect with count is optional in Vulkan 1.2
     if (!dld.vkCmdDrawIndirectCount) {
         Proc(dld.vkCmdDrawIndirectCount, dld, "vkCmdDrawIndirectCountKHR", device);
         Proc(dld.vkCmdDrawIndexedIndirectCount, dld, "vkCmdDrawIndexedIndirectCountKHR", device);
     }
 
-    // Synchronization2 is core in Vulkan 1.3, otherwise requires VK_KHR_synchronization2
     if (!dld.vkCmdPipelineBarrier2) {
         Proc(dld.vkCmdPipelineBarrier2, dld, "vkCmdPipelineBarrier2KHR", device);
     }
@@ -325,7 +244,7 @@ void SetObjectName(const DeviceDispatch* dld, VkDevice device, T handle, VkObjec
     }
 }
 
-} // Anonymous namespace
+}
 
 bool Load(InstanceDispatch& dld) noexcept {
 #define X(name) Proc(dld.name, dld, #name)
@@ -336,8 +255,6 @@ bool Load(InstanceDispatch& dld) noexcept {
 
 bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
 #define X(name) Proc(dld.name, dld, #name, instance)
-    // These functions may fail to load depending on the enabled extensions.
-    // Don't return a failure on these.
     X(vkCreateDebugUtilsMessengerEXT);
     X(vkCreateDebugReportCallbackEXT);
     X(vkDestroyDebugUtilsMessengerEXT);
@@ -365,6 +282,10 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
 
 const char* Exception::what() const noexcept {
     return string_VkResult(result);
+}
+
+[[noreturn]] void ThrowException(VkResult result) {
+    throw Exception(result);
 }
 
 void Destroy(VkInstance instance, const InstanceDispatch& dld) noexcept {
@@ -485,15 +406,13 @@ VkResult Free(VkDevice device, VkCommandPool handle, Span<VkCommandBuffer> buffe
     return VK_SUCCESS;
 }
 
-Instance Instance::Create(u32 version, Span<const char*> layers, Span<const char*> extensions,
-                          InstanceDispatch& dispatch) {
+VkResult Instance::Create(Span<const char*> layers, Span<const char*> extensions,
+                           InstanceDispatch& dispatch, Instance& output) try {
 #ifdef __APPLE__
     constexpr VkFlags ci_flags{VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR};
 #else
     constexpr VkFlags ci_flags{};
 #endif
-    // DO NOT TOUCH, breaks RNDA3!!
-	// Don't know why, but gloom + yellow line glitch appears
     const VkApplicationInfo application_info{
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pNext = nullptr,
@@ -513,23 +432,45 @@ Instance Instance::Create(u32 version, Span<const char*> layers, Span<const char
         .enabledExtensionCount = extensions.size(),
         .ppEnabledExtensionNames = extensions.data(),
     };
-    VkInstance instance;
-    Check(dispatch.vkCreateInstance(&ci, nullptr, &instance));
-    if (!Proc(dispatch.vkDestroyInstance, dispatch, "vkDestroyInstance", instance)) {
-        // We successfully created an instance but the destroy function couldn't be loaded.
-        // This is a good moment to panic.
-        throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
-    }
-    return Instance(instance, dispatch);
+    return std::async([&] {
+        VkInstance instance{};
+        const VkResult result = dispatch.vkCreateInstance(&ci, nullptr, &instance);
+        if (result != VK_SUCCESS) {
+            return result;
+        }
+        if (!Proc(dispatch.vkDestroyInstance, dispatch, "vkDestroyInstance", instance)) {
+            LOG_ERROR(Render_Vulkan, "Vulkan loader did not provide vkDestroyInstance");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        output = Instance(instance, dispatch);
+        return VK_SUCCESS;
+    }).get();
+} catch (const std::system_error& error) {
+    LOG_ERROR(Render_Vulkan, "Vulkan instance creation worker failed: {}", error.what());
+    return VK_ERROR_INITIALIZATION_FAILED;
 }
 
 std::vector<VkPhysicalDevice> Instance::EnumeratePhysicalDevices() const {
-    u32 num;
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, nullptr));
-    std::vector<VkPhysicalDevice> physical_devices(num);
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data()));
-    SortPhysicalDevices(physical_devices, *dld);
-    return physical_devices;
+    std::vector<VkPhysicalDevice> devices;
+    Check(EnumeratePhysicalDevices(devices));
+    return devices;
+}
+
+VkResult Instance::EnumeratePhysicalDevices(std::vector<VkPhysicalDevice>& devices) const {
+    u32 retry_slack{};
+    const VkResult result = Enumerate(devices, [&](u32* count, VkPhysicalDevice* values) {
+        const VkResult status = dld->vkEnumeratePhysicalDevices(handle, count, values);
+        if (values && status == VK_INCOMPLETE) {
+            ++retry_slack;
+        } else if (!values && status == VK_SUCCESS && *count != 0) {
+            *count += (std::min)(retry_slack, (std::numeric_limits<u32>::max)() - *count);
+        }
+        return status;
+    });
+    if (result == VK_SUCCESS) {
+        SortPhysicalDevices(devices, *dld);
+    }
+    return result;
 }
 
 DebugUtilsMessenger Instance::CreateDebugUtilsMessenger(
@@ -554,6 +495,15 @@ void Image::Release() const noexcept {
     if (handle) {
         vmaDestroyImage(allocator, handle, allocation);
     }
+}
+
+bool Image::IsDeviceLocal() const noexcept {
+    if (!handle || !allocation) {
+        return false;
+    }
+    VkMemoryPropertyFlags flags{};
+    vmaGetAllocationMemoryProperties(allocator, allocation, &flags);
+    return (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
 }
 
 Image::MemoryBlock Image::GetMemoryBlock() const noexcept {
@@ -651,6 +601,10 @@ DescriptorSets DescriptorPool::Allocate(const VkDescriptorSetAllocateInfo& ai) c
     }
 }
 
+void DescriptorPool::Reset(VkDescriptorPoolResetFlags flags) const {
+    Check(dld->vkResetDescriptorPool(owner, handle, flags));
+}
+
 void DescriptorPool::SetObjectNameEXT(const char* name) const {
     SetObjectName(dld, owner, handle, VK_OBJECT_TYPE_DESCRIPTOR_POOL, name);
 }
@@ -680,8 +634,8 @@ void CommandPool::SetObjectNameEXT(const char* name) const {
     SetObjectName(dld, owner, handle, VK_OBJECT_TYPE_COMMAND_POOL, name);
 }
 
-std::vector<VkImage> SwapchainKHR::GetImages() const {
-    return Enumerate<VkImage>([this](u32* num, VkImage* images) {
+VkResult SwapchainKHR::GetImages(std::vector<VkImage>& values) const {
+    return Enumerate(values, [this](u32* num, VkImage* images) {
         return dld->vkGetSwapchainImagesKHR(owner, handle, num, images);
     });
 }
@@ -751,15 +705,33 @@ Semaphore Device::CreateSemaphore() const {
 }
 
 Semaphore Device::CreateSemaphore(const VkSemaphoreCreateInfo& ci) const {
-    VkSemaphore object;
-    Check(dld->vkCreateSemaphore(handle, &ci, nullptr, &object));
-    return Semaphore(object, handle, *dld);
+    Semaphore semaphore;
+    Check(CreateSemaphore(ci, semaphore));
+    return semaphore;
+}
+
+VkResult Device::CreateSemaphore(const VkSemaphoreCreateInfo& ci, Semaphore& semaphore) const {
+    VkSemaphore object{};
+    const VkResult result = dld->vkCreateSemaphore(handle, &ci, nullptr, &object);
+    if (result == VK_SUCCESS) {
+        semaphore = Semaphore(object, handle, *dld);
+    }
+    return result;
 }
 
 Fence Device::CreateFence(const VkFenceCreateInfo& ci) const {
-    VkFence object;
-    Check(dld->vkCreateFence(handle, &ci, nullptr, &object));
-    return Fence(object, handle, *dld);
+    Fence fence;
+    Check(CreateFence(ci, fence));
+    return fence;
+}
+
+VkResult Device::CreateFence(const VkFenceCreateInfo& ci, Fence& fence) const {
+    VkFence object{};
+    const VkResult result = dld->vkCreateFence(handle, &ci, nullptr, &object);
+    if (result == VK_SUCCESS) {
+        fence = Fence(object, handle, *dld);
+    }
+    return result;
 }
 
 DescriptorPool Device::CreateDescriptorPool(const VkDescriptorPoolCreateInfo& ci) const {
@@ -769,15 +741,28 @@ DescriptorPool Device::CreateDescriptorPool(const VkDescriptorPoolCreateInfo& ci
 }
 
 RenderPass Device::CreateRenderPass(const VkRenderPassCreateInfo& ci) const {
-    VkRenderPass object;
-    Check(dld->vkCreateRenderPass(handle, &ci, nullptr, &object));
-    return RenderPass(object, handle, *dld);
+    RenderPass render_pass;
+    Check(CreateRenderPass(ci, render_pass));
+    return render_pass;
 }
 
-RenderPass Device::CreateRenderPass2(const VkRenderPassCreateInfo2& ci) const {
-    VkRenderPass object;
-    Check(dld->vkCreateRenderPass2(handle, &ci, nullptr, &object));
-    return RenderPass(object, handle, *dld);
+VkResult Device::CreateRenderPass(const VkRenderPassCreateInfo& ci, RenderPass& render_pass) const {
+    VkRenderPass object{};
+    const VkResult result = dld->vkCreateRenderPass(handle, &ci, nullptr, &object);
+    if (result == VK_SUCCESS) {
+        render_pass = RenderPass(object, handle, *dld);
+    }
+    return result;
+}
+
+VkResult Device::CreateRenderPass2(const VkRenderPassCreateInfo2& ci,
+                                   RenderPass& render_pass) const {
+    VkRenderPass object{};
+    const VkResult result = dld->vkCreateRenderPass2(handle, &ci, nullptr, &object);
+    if (result == VK_SUCCESS) {
+        render_pass = RenderPass(object, handle, *dld);
+    }
+    return result;
 }
 
 DescriptorSetLayout Device::CreateDescriptorSetLayout(
@@ -802,11 +787,12 @@ PipelineLayout Device::CreatePipelineLayout(const VkPipelineLayoutCreateInfo& ci
 Pipeline Device::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& ci, VkPipelineCache cache) const {
     VkPipeline object = VK_NULL_HANDLE;
     auto const result = dld->vkCreateGraphicsPipelines(handle, cache, 1, &ci, nullptr, &object);
-    // Adreno 5xx drivers do not properly return when a graphics pipeline fails to be created
-    // Some (unkown) Mali drivers also do not properly return
-    // This result code is out of spec, but should be handled as "kinda working"
     if (result == VK_INCOMPLETE)
         return Pipeline(object, handle, *dld);
+    if (result != VK_SUCCESS) {
+        Common::CrashDiagnostics::RecordApiFailure("vkCreateGraphicsPipelines",
+                                                   string_VkResult(result), 0);
+    }
     Check(result);
     return Pipeline(object, handle, *dld);
 }
@@ -814,7 +800,12 @@ Pipeline Device::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& ci, 
 Pipeline Device::CreateComputePipeline(const VkComputePipelineCreateInfo& ci,
                                        VkPipelineCache cache) const {
     VkPipeline object;
-    Check(dld->vkCreateComputePipelines(handle, cache, 1, &ci, nullptr, &object));
+    const VkResult result = dld->vkCreateComputePipelines(handle, cache, 1, &ci, nullptr, &object);
+    if (result != VK_SUCCESS) {
+        Common::CrashDiagnostics::RecordApiFailure("vkCreateComputePipelines",
+                                                   string_VkResult(result), 0);
+    }
+    Check(result);
     return Pipeline(object, handle, *dld);
 }
 
@@ -849,10 +840,20 @@ QueryPool Device::CreateQueryPool(const VkQueryPoolCreateInfo& ci) const {
     return QueryPool(object, handle, *dld);
 }
 
+VkResult Device::CreateShaderModule(const VkShaderModuleCreateInfo& ci,
+                                    ShaderModule& module) const {
+    VkShaderModule object{};
+    const VkResult result = dld->vkCreateShaderModule(handle, &ci, nullptr, &object);
+    if (result == VK_SUCCESS) {
+        module = ShaderModule(object, handle, *dld);
+    }
+    return result;
+}
+
 ShaderModule Device::CreateShaderModule(const VkShaderModuleCreateInfo& ci) const {
-    VkShaderModule object;
-    Check(dld->vkCreateShaderModule(handle, &ci, nullptr, &object));
-    return ShaderModule(object, handle, *dld);
+    ShaderModule module;
+    Check(CreateShaderModule(ci, module));
+    return module;
 }
 
 Event Device::CreateEvent() const {
@@ -867,15 +868,24 @@ Event Device::CreateEvent() const {
     return Event(object, handle, *dld);
 }
 
-SwapchainKHR Device::CreateSwapchainKHR(const VkSwapchainCreateInfoKHR& ci) const {
-    VkSwapchainKHR object;
-    Check(dld->vkCreateSwapchainKHR(handle, &ci, nullptr, &object));
-    return SwapchainKHR(object, handle, *dld);
+VkResult Device::CreateSwapchainKHR(const VkSwapchainCreateInfoKHR& ci,
+                                     SwapchainKHR& swapchain) const {
+    VkSwapchainKHR object{};
+    const VkResult result = dld->vkCreateSwapchainKHR(handle, &ci, nullptr, &object);
+    if (result == VK_SUCCESS) {
+        swapchain = SwapchainKHR(object, handle, *dld);
+    }
+    return result;
 }
 
 DeviceMemory Device::TryAllocateMemory(const VkMemoryAllocateInfo& ai) const noexcept {
     VkDeviceMemory memory;
-    if (dld->vkAllocateMemory(handle, &ai, nullptr, &memory) != VK_SUCCESS) {
+    const VkResult result = dld->vkAllocateMemory(handle, &ai, nullptr, &memory);
+    Common::CrashDiagnostics::RecordGpuAllocation(
+        "vkAllocateMemory", string_VkResult(result), ai.allocationSize);
+    if (result != VK_SUCCESS) {
+        Common::CrashDiagnostics::RecordApiFailure("vkAllocateMemory",
+                                                   string_VkResult(result), ai.allocationSize);
         return {};
     }
     return DeviceMemory(memory, handle, *dld);
@@ -883,7 +893,14 @@ DeviceMemory Device::TryAllocateMemory(const VkMemoryAllocateInfo& ai) const noe
 
 DeviceMemory Device::AllocateMemory(const VkMemoryAllocateInfo& ai) const {
     VkDeviceMemory memory;
-    Check(dld->vkAllocateMemory(handle, &ai, nullptr, &memory));
+    const VkResult result = dld->vkAllocateMemory(handle, &ai, nullptr, &memory);
+    Common::CrashDiagnostics::RecordGpuAllocation(
+        "vkAllocateMemory", string_VkResult(result), ai.allocationSize);
+    if (result != VK_SUCCESS) {
+        Common::CrashDiagnostics::RecordApiFailure("vkAllocateMemory",
+                                                   string_VkResult(result), ai.allocationSize);
+    }
+    Check(result);
     return DeviceMemory(memory, handle, *dld);
 }
 
@@ -1006,11 +1023,16 @@ VkFormatProperties3 PhysicalDevice::GetFormatProperties3(VkFormat format) const 
 }
 
 std::vector<VkExtensionProperties> PhysicalDevice::EnumerateDeviceExtensionProperties() const {
-    u32 num;
-    dld->vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &num, nullptr);
-    std::vector<VkExtensionProperties> properties(num);
-    dld->vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &num, properties.data());
+    std::vector<VkExtensionProperties> properties;
+    Check(EnumerateDeviceExtensionProperties(properties));
     return properties;
+}
+
+VkResult PhysicalDevice::EnumerateDeviceExtensionProperties(
+    std::vector<VkExtensionProperties>& properties) const {
+    return Enumerate(properties, [&](u32* count, VkExtensionProperties* values) {
+        return dld->vkEnumerateDeviceExtensionProperties(physical_device, nullptr, count, values);
+    });
 }
 
 std::vector<VkQueueFamilyProperties> PhysicalDevice::GetQueueFamilyProperties() const {
@@ -1063,23 +1085,35 @@ bool PhysicalDevice::GetSurfaceSupportKHR(u32 queue_family_index, VkSurfaceKHR s
     return supported == VK_TRUE;
 }
 
-VkSurfaceCapabilitiesKHR PhysicalDevice::GetSurfaceCapabilitiesKHR(VkSurfaceKHR surface) const {
-    VkSurfaceCapabilitiesKHR capabilities;
-    Check(dld->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &capabilities));
-    return capabilities;
+VkResult PhysicalDevice::GetSurfaceCapabilitiesKHR(
+    VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR& capabilities) const {
+    VkSurfaceCapabilitiesKHR queried{};
+    const VkResult result =
+        dld->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &queried);
+    if (result == VK_SUCCESS) {
+        capabilities = queried;
+    }
+    return result;
 }
 
-std::vector<VkSurfaceFormatKHR> PhysicalDevice::GetSurfaceFormatsKHR(VkSurfaceKHR surface) const {
-    return Enumerate<VkSurfaceFormatKHR>([&](u32* num, VkSurfaceFormatKHR* formats) {
+VkResult PhysicalDevice::GetSurfaceFormatsKHR(VkSurfaceKHR surface,
+                                               std::vector<VkSurfaceFormatKHR>& values) const {
+    return Enumerate(values, [&](u32* num, VkSurfaceFormatKHR* formats) {
         return dld->vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, num, formats);
     });
 }
 
 std::vector<VkPresentModeKHR> PhysicalDevice::GetSurfacePresentModesKHR(
     VkSurfaceKHR surface) const {
-    return Enumerate<VkPresentModeKHR>([&](u32* num, VkPresentModeKHR* modes) {
-        return dld->vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, num,
-                                                              modes);
+    std::vector<VkPresentModeKHR> modes;
+    Check(GetSurfacePresentModesKHR(surface, modes));
+    return modes;
+}
+
+VkResult PhysicalDevice::GetSurfacePresentModesKHR(VkSurfaceKHR surface,
+                                                   std::vector<VkPresentModeKHR>& values) const {
+    return Enumerate(values, [&](u32* num, VkPresentModeKHR* modes) {
+        return dld->vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, num, modes);
     });
 }
 
@@ -1095,7 +1129,6 @@ VkPhysicalDeviceMemoryProperties2 PhysicalDevice::GetMemoryProperties(
 u32 AvailableVersion(const InstanceDispatch& dld) noexcept {
     PFN_vkEnumerateInstanceVersion vkEnumerateInstanceVersion;
     if (!Proc(vkEnumerateInstanceVersion, dld, "vkEnumerateInstanceVersion")) {
-        // If the procedure is not found, Vulkan 1.0 is assumed
         return VK_API_VERSION_1_0;
     }
     u32 version;
@@ -1107,31 +1140,18 @@ u32 AvailableVersion(const InstanceDispatch& dld) noexcept {
     return version;
 }
 
-std::optional<std::vector<VkExtensionProperties>> EnumerateInstanceExtensionProperties(
-    const InstanceDispatch& dld) {
-    u32 num;
-    if (dld.vkEnumerateInstanceExtensionProperties(nullptr, &num, nullptr) != VK_SUCCESS) {
-        return std::nullopt;
-    }
-    std::vector<VkExtensionProperties> properties(num);
-    if (dld.vkEnumerateInstanceExtensionProperties(nullptr, &num, properties.data()) !=
-        VK_SUCCESS) {
-        return std::nullopt;
-    }
-    return properties;
+VkResult EnumerateInstanceExtensionProperties(const InstanceDispatch& dld,
+                                              std::vector<VkExtensionProperties>& properties) {
+    return Enumerate(properties, [&](u32* count, VkExtensionProperties* values) {
+        return dld.vkEnumerateInstanceExtensionProperties(nullptr, count, values);
+    });
 }
 
-std::optional<std::vector<VkLayerProperties>> EnumerateInstanceLayerProperties(
-    const InstanceDispatch& dld) {
-    u32 num;
-    if (dld.vkEnumerateInstanceLayerProperties(&num, nullptr) != VK_SUCCESS) {
-        return std::nullopt;
-    }
-    std::vector<VkLayerProperties> properties(num);
-    if (dld.vkEnumerateInstanceLayerProperties(&num, properties.data()) != VK_SUCCESS) {
-        return std::nullopt;
-    }
-    return properties;
+VkResult EnumerateInstanceLayerProperties(const InstanceDispatch& dld,
+                                          std::vector<VkLayerProperties>& properties) {
+    return Enumerate(properties, [&](u32* count, VkLayerProperties* values) {
+        return dld.vkEnumerateInstanceLayerProperties(count, values);
+    });
 }
 
 std::string GetDriverName(VkPhysicalDeviceDriverProperties driver) {
@@ -1194,4 +1214,4 @@ std::string GetDriverName(VkPhysicalDeviceDriverProperties driver) {
     }
 }
 
-} // namespace Vulkan::vk
+}

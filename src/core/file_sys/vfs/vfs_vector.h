@@ -15,7 +15,6 @@
 
 namespace FileSys {
 
-// An implementation of VfsFile that is backed by a statically-sized array
 template <std::size_t size>
 class ArrayVfsFile : public VfsFile {
 public:
@@ -62,6 +61,10 @@ public:
         return true;
     }
 
+    bool SupportsConcurrentReads() const override {
+        return true;
+    }
+
 private:
     std::array<u8, size> data;
     std::string name;
@@ -74,7 +77,6 @@ std::shared_ptr<ArrayVfsFile<Size>> MakeArrayFile(const std::array<u8, Size>& da
     return std::make_shared<ArrayVfsFile<Size>>(data, std::forward<Args>(args)...);
 }
 
-// An implementation of VfsFile that is backed by a vector optionally supplied upon construction
 class VectorVfsFile : public VfsFile {
 public:
     explicit VectorVfsFile(std::vector<u8> initial_data = {}, std::string name_ = "",
@@ -91,6 +93,10 @@ public:
     std::size_t Write(const u8* data, std::size_t length, std::size_t offset) override;
     bool Rename(std::string_view name) override;
 
+    bool SupportsConcurrentReads() const override {
+        return true;
+    }
+
     virtual void Assign(std::vector<u8> new_data);
 
 private:
@@ -99,8 +105,6 @@ private:
     std::string name;
 };
 
-// An implementation of VfsDirectory that maintains two vectors for subdirectories and files.
-// Vector data is supplied upon construction.
 class VectorVfsDirectory : public VfsDirectory {
 public:
     explicit VectorVfsDirectory(std::vector<VirtualFile> files = {},
@@ -131,4 +135,4 @@ private:
     std::string name;
 };
 
-} // namespace FileSys
+}

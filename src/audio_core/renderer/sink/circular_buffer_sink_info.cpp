@@ -19,21 +19,17 @@ CircularBufferSinkInfo::CircularBufferSinkInfo() {
 }
 
 void CircularBufferSinkInfo::CleanUp() {
-    // Only device sinks own an upsampler. This sink's state is a CircularBufferState, whose
-    // first words are buffer positions: reading them as DeviceState::upsampler_info freed a
-    // garbage pointer when a game changed or removed its circular buffer sink.
     parameter.fill(0);
     type = Type::Invalid;
 }
 
 void CircularBufferSinkInfo::Update(BehaviorInfo::ErrorInfo& error_info, OutStatus& out_status,
                                     const InParameter& in_params, const PoolMapper& pool_mapper) {
-    const auto buffer_params{
-        reinterpret_cast<const CircularBufferInParameter*>(&in_params.circular_buffer)};
+    const auto& buffer_params{in_params.circular_buffer};
     auto current_params{reinterpret_cast<CircularBufferInParameter*>(parameter.data())};
     auto current_state{reinterpret_cast<CircularBufferState*>(state.data())};
 
-    if (in_use == buffer_params->in_use && !buffer_unmapped) {
+    if (in_use == in_params.in_use && !buffer_unmapped) {
         error_info.error_code = ResultSuccess;
         error_info.address = CpuAddr(0);
         out_status.writeOffset = current_state->last_pos2;
@@ -46,11 +42,9 @@ void CircularBufferSinkInfo::Update(BehaviorInfo::ErrorInfo& error_info, OutStat
     if (in_use) {
         buffer_unmapped =
             !pool_mapper.TryAttachBuffer(error_info, current_state->address_info,
-                                         buffer_params->cpu_address, buffer_params->size);
-        *current_params = *buffer_params;
-    } else {
-        *current_params = *buffer_params;
+                                         buffer_params.cpu_address, buffer_params.size);
     }
+    *current_params = buffer_params;
     out_status.writeOffset = current_state->last_pos2;
 }
 
@@ -71,4 +65,4 @@ void CircularBufferSinkInfo::UpdateForCommandGeneration() {
     }
 }
 
-} // namespace AudioCore::Renderer
+}

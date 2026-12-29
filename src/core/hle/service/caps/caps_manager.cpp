@@ -4,12 +4,15 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <sstream>
+#include <utility>
 
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/stb.h"
+#include "common/string_util.h"
 #include "core/core.h"
 #include "core/hle/service/caps/caps_manager.h"
 #include "core/hle/service/caps/caps_result.h"
@@ -230,7 +233,7 @@ Result AlbumManager::SaveScreenShot(ApplicationAlbumEntry& out_entry,
                                     AlbumReportOption report_option,
                                     const ApplicationData& app_data, std::span<const u8> image_data,
                                     u64 aruid) {
-    R_UNLESS(!image_data.empty(), ResultUnknown); //TODO: ???
+    R_UNLESS(!image_data.empty(), ResultUnknown);
 
     const u64 title_id = system.ResolveCallerProgramId(aruid);
 
@@ -252,7 +255,7 @@ Result AlbumManager::SaveScreenShot(ApplicationAlbumEntry& out_entry,
 }
 
 Result AlbumManager::SaveEditedScreenShot(ApplicationAlbumEntry& out_entry, const ScreenShotAttribute& attribute, const AlbumFileId& file_id, std::span<const u8> image_data) {
-    R_UNLESS(!image_data.empty(), ResultUnknown); //TODO: ???
+    R_UNLESS(!image_data.empty(), ResultUnknown);
 
     auto static_service =
         system.ServiceManager().GetService<Service::Glue::Time::StaticService>("time:u", true);
@@ -286,7 +289,6 @@ void AlbumManager::FindScreenshots() {
     is_mounted = false;
     album_files.clear();
 
-    // TODO: Swap this with a blocking operation.
     const auto screenshots_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::ScreenshotsDir);
     Common::FS::IterateDirEntries(
         screenshots_dir,
@@ -314,7 +316,6 @@ Result AlbumManager::GetAlbumEntry(AlbumEntry& out_entry, const std::filesystem:
     std::string application;
     std::string time;
 
-    // Parse filename to obtain entry properties
     std::getline(line_stream, application, '_');
     std::getline(line_stream, date, '_');
     std::getline(line_stream, time, '_');
@@ -336,34 +337,37 @@ Result AlbumManager::GetAlbumEntry(AlbumEntry& out_entry, const std::filesystem:
     std::getline(time_stream, minute, '-');
     std::getline(time_stream, second, '-');
 
-    try {
-        out_entry = {
-            .entry_size = 1,
-            .file_id{
-                .application_id = static_cast<u64>(std::stoll(application, 0, 16)),
-                .date =
-                    {
-                        .year = static_cast<s16>(std::stoi(year)),
-                        .month = static_cast<s8>(std::stoi(month)),
-                        .day = static_cast<s8>(std::stoi(day)),
-                        .hour = static_cast<s8>(std::stoi(hour)),
-                        .minute = static_cast<s8>(std::stoi(minute)),
-                        .second = static_cast<s8>(std::stoi(second)),
-                        .unique_id = 0,
-                    },
-                .storage = AlbumStorage::Sd,
-                .type = ContentType::Screenshot,
-                .unknown = 1,
-            },
-        };
-    } catch (const std::invalid_argument&) {
-        return ResultUnknown;
-    } catch (const std::out_of_range&) {
-        return ResultUnknown;
-    } catch (const std::exception&) {
+    s64 application_id{};
+    const auto parse_date_part = []<typename T>(const std::string& text, T& out) {
+        long value{};
+        if (Common::ParseNumberPrefix(text.c_str(), value, std::strtol, 10) != std::errc{} ||
+            !std::in_range<T>(value)) {
+            return false;
+        }
+        out = static_cast<T>(value);
+        return true;
+    };
+    AlbumFileDateTime timestamp{};
+    if (Common::ParseNumberPrefix(application.c_str(), application_id, std::strtoll, 16) !=
+            std::errc{} ||
+        !parse_date_part(year, timestamp.year) || !parse_date_part(month, timestamp.month) ||
+        !parse_date_part(day, timestamp.day) || !parse_date_part(hour, timestamp.hour) ||
+        !parse_date_part(minute, timestamp.minute) || !parse_date_part(second, timestamp.second)) {
+        LOG_DEBUG(Service_Capture, "Skipping screenshot with invalid filename: {}",
+                  path.filename().string());
         return ResultUnknown;
     }
 
+    out_entry = {
+        .entry_size = 1,
+        .file_id{
+            .application_id = static_cast<u64>(application_id),
+            .date = timestamp,
+            .storage = AlbumStorage::Sd,
+            .type = ContentType::Screenshot,
+            .unknown = 1,
+        },
+    };
     return ResultSuccess;
 }
 
@@ -476,4 +480,4 @@ AlbumFileDateTime AlbumManager::ConvertToAlbumDateTime(u64 posix_time) const {
     };
 }
 
-} // namespace Service::Capture
+}

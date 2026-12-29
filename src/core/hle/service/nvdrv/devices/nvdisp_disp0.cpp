@@ -8,6 +8,7 @@
 
 #include "common/adpf.h"
 #include "common/assert.h"
+#include "common/frame_stats.h"
 #include "common/logging.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -33,7 +34,7 @@ Tegra::BlendMode ConvertBlending(Service::Nvnflinger::LayerBlending blending) {
     }
 }
 
-} // namespace
+}
 
 nvdisp_disp0::nvdisp_disp0(Core::System& system_, NvCore::Container& core)
     : nvdevice{system_}, container{core}, nvmap{core.GetNvMapFile()} {}
@@ -88,6 +89,7 @@ void nvdisp_disp0::Composite(std::span<const Nvnflinger::HwcLayer> sorted_layers
     }
 
     system.GPU().RequestComposite(std::move(output_layers), std::move(output_fences));
+    Common::FrameStats::NoteGuestPresent(std::chrono::steady_clock::now());
     Common::ADPF::ReportFrameInterval();
     system.SpeedLimiter().DoSpeedLimiting(system.CoreTiming().GetGlobalTimeUs());
     system.GetPerfStats().EndSystemFrame();
@@ -103,4 +105,4 @@ Kernel::KEvent* nvdisp_disp0::QueryEvent(u32 event_id) {
     return nullptr;
 }
 
-} // namespace Service::Nvidia::Devices
+}

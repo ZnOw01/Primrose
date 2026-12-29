@@ -9,12 +9,7 @@
 
 #include <algorithm>
 #include <array>
-#include <limits>
 #include <vector>
-
-#ifdef __ANDROID__
-#include <android/api-level.h>
-#endif
 
 #include "common/logging.h"
 #include "common/settings.h"
@@ -29,6 +24,14 @@
 namespace Vulkan {
 
 namespace {
+
+VkResult SwapchainError(VkResult result, const char* operation) {
+    if (result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_SURFACE_LOST_KHR &&
+        result != VK_INCOMPLETE) {
+        LOG_ERROR(Render_Vulkan, "{} failed: {}", operation, string_VkResult(result));
+    }
+    return result;
+}
 
 VkSurfaceFormatKHR ChooseSwapSurfaceFormat(vk::Span<VkSurfaceFormatKHR> formats) {
     if (formats.size() == 1 && formats[0].format == VK_FORMAT_UNDEFINED) {
@@ -46,10 +49,7 @@ VkSurfaceFormatKHR ChooseSwapSurfaceFormat(vk::Span<VkSurfaceFormatKHR> formats)
 
 static VkPresentModeKHR ChooseSwapPresentMode(bool has_imm, bool has_mailbox,
                                               bool has_fifo_relaxed) {
-    // Mailbox doesn't lock the application like FIFO (vsync)
-    // FIFO present mode locks the framerate to the monitor's refresh rate
     Settings::VSyncMode setting = [has_imm, has_mailbox]() {
-        // Choose Mailbox or Immediate if unlocked and those modes are supported
         const auto mode = Settings::values.vsync_mode.GetValue();
         if (Settings::values.frame_gen.GetValue()) {
             return mode == Settings::VSyncMode::FifoRelaxed ? mode : Settings::VSyncMode::Fifo;
@@ -118,182 +118,77 @@ VkCompositeAlphaFlagBitsKHR ChooseAlphaFlags(const VkSurfaceCapabilitiesKHR& cap
     }
 }
 
-} // Anonymous namespace
-
-Swapchain::Swapchain(
-    VkSurfaceKHR_T* surface_,
-    const Device& device_,
-    Scheduler& scheduler_,
-    u32 width_,
-    u32 height_)
-    : surface(surface_)
-    , device{device_}
-    , scheduler{scheduler_}
-{
-    // VTX-HLE presents frames the renderer's scheduler did not render (PresentTimeline).
-    if (Settings::ResolveNvnHle().hle && device.HasTimelineSemaphore()) {
-        static constexpr VkSemaphoreTypeCreateInfo timeline_ci{
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-            .pNext = nullptr,
-            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-            .initialValue = 0,
-        };
-        present_timeline = device.GetLogical().CreateSemaphore({
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-            .pNext = &timeline_ci,
-            .flags = 0,
-        });
-    }
-    Create(surface, width_, height_);
 }
 
 Swapchain::~Swapchain() = default;
 
-void Swapchain::Create(
+VkResult Swapchain::TryCreate(
     VkSurfaceKHR_T* surface_,
     u32 width_,
     u32 height_)
 {
-    is_outdated = false;
+    is_outdated = true;
     is_suboptimal = false;
     width = width_;
     height = height_;
     surface = surface_;
 
     const auto physical_device = device.GetPhysical();
-    const auto capabilities{physical_device.GetSurfaceCapabilitiesKHR(VkSurfaceKHR(surface))};
+    VkSurfaceCapabilitiesKHR capabilities{};
+    if (const VkResult result = physical_device.GetSurfaceCapabilitiesKHR(surface, capabilities);
+        result != VK_SUCCESS) {
+        return SwapchainError(result, "query swapchain surface capabilities");
+    }
     if (capabilities.maxImageExtent.width == 0 || capabilities.maxImageExtent.height == 0) {
-        return;
+        return VK_ERROR_OUT_OF_DATE_KHR;
     }
 
-    // Submitted work may still wait on the old acquire/present semaphores; destroying them under
-    // it loses the device on MoltenVK (window moved to a display with a different scale).
+    if (const VkResult result = Retire(); result != VK_SUCCESS) {
+        return SwapchainError(result, "wait for device before retiring swapchain");
+    }
+    if (const VkResult result = CreateSwapchain(capabilities); result != VK_SUCCESS) {
+        Destroy();
+        return result;
+    }
+    if (const VkResult result = CreateSemaphores(); result != VK_SUCCESS) {
+        Destroy();
+        return result;
+    }
+
+    resource_ticks.resize(image_count);
+    is_outdated = false;
+    return VK_SUCCESS;
+}
+
+VkResult Swapchain::Retire() {
     if (swapchain) {
         std::scoped_lock lock{scheduler.submit_mutex};
         const VkResult result = device.GetLogical().WaitIdle();
-        if (result == VK_ERROR_DEVICE_LOST) {
-            device.ReportLoss();
+        if (result != VK_SUCCESS) {
+            return result;
         }
-        vk::Check(result);
     }
     Destroy();
-
-    CreateSwapchain(capabilities);
-    CreateSemaphores();
-
-    resource_ticks.clear();
-    resource_ticks.resize(image_count);
+    return VK_SUCCESS;
 }
 
-bool Swapchain::AcquireNextImage(bool may_flush, bool renderer_paced) {
-    // The acquire semaphore must have no wait pending: the submission that last waited on it must
-    // have run. Only submissions of frames that are not renderer paced record one (for the others
-    // the renderer tick below keeps the frames apart).
-    if (const u64 tick = present_semaphore_ticks.Pending(frame_index);
-        tick != 0 && present_timeline.GetCounter() < tick) {
-        while (!present_timeline.Wait(tick)) {
-        }
-    }
-    const VkResult result = device.GetLogical().AcquireNextImageKHR(
-        *swapchain, (std::numeric_limits<u64>::max)(), *present_semaphores[frame_index],
-        VK_NULL_HANDLE, &image_index);
-    switch (result) {
-    case VK_SUCCESS:
-        break;
-    case VK_SUBOPTIMAL_KHR:
-        is_suboptimal = true;
-        break;
-    case VK_ERROR_OUT_OF_DATE_KHR:
-        is_outdated = true;
-        break;
-    case VK_ERROR_SURFACE_LOST_KHR:
-        vk::Check(result);
-        break;
-    default:
-        LOG_ERROR(Render_Vulkan, "vkAcquireNextImageKHR returned {}", string_VkResult(result));
-        break;
-    }
-
-    if (!WaitsForRendererTick(renderer_paced, static_cast<bool>(present_timeline))) {
-        return is_outdated;
-    }
-
-    const auto wait_with_frame_pacing = [this, may_flush] {
-    switch (Settings::values.frame_pacing_mode.GetValue()) {
-    case Settings::FramePacingMode::Target_Auto:
-        scheduler.Wait(resource_ticks[image_index], 0.0, may_flush);
-        break;
-    case Settings::FramePacingMode::Target_30:
-        scheduler.Wait(resource_ticks[image_index], 30.0, may_flush);
-        break;
-    case Settings::FramePacingMode::Target_60:
-        scheduler.Wait(resource_ticks[image_index], 60.0, may_flush);
-        break;
-    case Settings::FramePacingMode::Target_90:
-        scheduler.Wait(resource_ticks[image_index], 90.0, may_flush);
-        break;
-    case Settings::FramePacingMode::Target_120:
-        scheduler.Wait(resource_ticks[image_index], 120.0, may_flush);
-        break;
-    }
-    };
-
-#ifdef __ANDROID__
-    if (android_get_device_api_level() >= 30) {
-        scheduler.Wait(resource_ticks[image_index], 0.0, may_flush);
-    } else {
-        wait_with_frame_pacing();
-    }
-#else
-    wait_with_frame_pacing();
-#endif
-
-    resource_ticks[image_index] = scheduler.CurrentTick();
-
-    // A suboptimal acquire still acquired an image and signals its semaphore: present it, and let
-    // NeedsRecreation() recreate at the next frame. Out of date acquired nothing.
-    return is_outdated;
-}
-
-void Swapchain::Present(VkSemaphore render_semaphore) {
-    const auto present_queue{device.GetPresentQueue()};
-    const VkPresentInfoKHR present_info{
-        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = nullptr,
-        .waitSemaphoreCount = render_semaphore ? 1U : 0U,
-        .pWaitSemaphores = &render_semaphore,
-        .swapchainCount = 1,
-        .pSwapchains = swapchain.address(),
-        .pImageIndices = &image_index,
-        .pResults = nullptr,
-    };
-    std::scoped_lock lock{scheduler.submit_mutex};
-    switch (const VkResult result = present_queue.Present(present_info)) {
-    case VK_SUCCESS:
-        break;
-    case VK_SUBOPTIMAL_KHR:
-        LOG_DEBUG(Render_Vulkan, "Suboptimal swapchain");
-        break;
-    case VK_ERROR_OUT_OF_DATE_KHR:
-        is_outdated = true;
-        break;
-    case VK_ERROR_SURFACE_LOST_KHR:
-        vk::Check(result);
-        break;
-    default:
-        LOG_CRITICAL(Render_Vulkan, "Failed to present with error {}", string_VkResult(result));
-        break;
-    }
-    ++frame_index;
-    if (frame_index >= image_count) {
-        frame_index = 0;
-    }
-}
-
-void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
+VkResult Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
     const auto physical_device{device.GetPhysical()};
-    const auto formats{physical_device.GetSurfaceFormatsKHR(VkSurfaceKHR(surface))};
-    const auto present_modes = physical_device.GetSurfacePresentModesKHR(VkSurfaceKHR(surface));
+    std::vector<VkSurfaceFormatKHR> formats;
+    if (const VkResult result = physical_device.GetSurfaceFormatsKHR(surface, formats);
+        result != VK_SUCCESS) {
+        return SwapchainError(result, "enumerate swapchain surface formats");
+    }
+    std::vector<VkPresentModeKHR> present_modes;
+    if (const VkResult result = physical_device.GetSurfacePresentModesKHR(surface, present_modes);
+        result != VK_SUCCESS) {
+        return SwapchainError(result, "enumerate swapchain present modes");
+    }
+    if (formats.empty() || present_modes.empty()) {
+        LOG_ERROR(Render_Vulkan, "Surface reported {} formats and {} present modes", formats.size(),
+                  present_modes.size());
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     has_mailbox = std::find(present_modes.begin(), present_modes.end(), VK_PRESENT_MODE_MAILBOX_KHR)
                   != present_modes.end();
@@ -307,7 +202,6 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
     present_mode = ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed);
 
     u32 requested_image_count{capabilities.minImageCount + 1};
-    // Ensure Triple buffering if possible.
     if (capabilities.maxImageCount > 0) {
         if (requested_image_count > capabilities.maxImageCount) {
             requested_image_count = capabilities.maxImageCount;
@@ -333,7 +227,6 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
 #ifdef __ANDROID__
-        // On Android, do not allow surface rotation to deviate from the frontend.
         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
 #else
         .preTransform = capabilities.currentTransform,
@@ -351,14 +244,12 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
         swapchain_ci.queueFamilyIndexCount = static_cast<u32>(queue_indices.size());
         swapchain_ci.pQueueFamilyIndices = queue_indices.data();
     }
-    // According to Vulkan spec, when using VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR,
-    // the base format (imageFormat) MUST be included in pViewFormats
     const std::array view_formats{
-        swapchain_ci.imageFormat,  // Base format MUST be first
+        swapchain_ci.imageFormat,
         VK_FORMAT_B8G8R8A8_UNORM,
         VK_FORMAT_B8G8R8A8_SRGB,
 #ifdef __ANDROID__
-        VK_FORMAT_R8G8B8A8_UNORM,  // Android may use RGBA
+        VK_FORMAT_R8G8B8A8_UNORM,
         VK_FORMAT_R8G8B8A8_SRGB,
 #endif
     };
@@ -372,37 +263,69 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
         format_list.pNext = std::exchange(swapchain_ci.pNext, &format_list);
         swapchain_ci.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
     }
-    // Request the size again to reduce the possibility of a TOCTOU race condition.
-    const auto updated_capabilities = physical_device.GetSurfaceCapabilitiesKHR(VkSurfaceKHR(surface));
+    VkSurfaceCapabilitiesKHR updated_capabilities{};
+    if (const VkResult result =
+            physical_device.GetSurfaceCapabilitiesKHR(surface, updated_capabilities);
+        result != VK_SUCCESS) {
+        return SwapchainError(result, "refresh swapchain surface capabilities");
+    }
     swapchain_ci.imageExtent = ChooseSwapExtent(updated_capabilities, width, height);
-    // Don't add code within this and the swapchain creation.
-    swapchain = device.GetLogical().CreateSwapchainKHR(swapchain_ci);
+    if (swapchain_ci.imageExtent.width == 0 || swapchain_ci.imageExtent.height == 0) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    if (const VkResult result = device.GetLogical().CreateSwapchainKHR(swapchain_ci, swapchain);
+        result != VK_SUCCESS) {
+        return SwapchainError(result, "create Vulkan swapchain");
+    }
 
     extent = swapchain_ci.imageExtent;
 
-    images = swapchain.GetImages();
+    if (const VkResult result = swapchain.GetImages(images); result != VK_SUCCESS) {
+        return SwapchainError(result, "enumerate swapchain images");
+    }
+    if (images.empty()) {
+        LOG_ERROR(Render_Vulkan, "Created swapchain reported zero images");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     image_count = static_cast<u32>(images.size());
 #ifdef __ANDROID__
-    // Android is already ordered the same as Switch.
     image_view_format = VK_FORMAT_R8G8B8A8_UNORM;
 #else
     image_view_format = VK_FORMAT_B8G8R8A8_UNORM;
 #endif
+    return VK_SUCCESS;
 }
 
-void Swapchain::CreateSemaphores() {
+VkResult Swapchain::CreateSemaphores() {
+    static constexpr VkSemaphoreCreateInfo create_info{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+    };
     present_semaphores.resize(image_count);
-    std::ranges::generate(present_semaphores,
-                          [this] { return device.GetLogical().CreateSemaphore(); });
     render_semaphores.resize(image_count);
-    std::ranges::generate(render_semaphores,
-                          [this] { return device.GetLogical().CreateSemaphore(); });
-    // New semaphores: nothing waits on them yet.
+    for (std::size_t i = 0; i < image_count; ++i) {
+        if (const VkResult result =
+                device.GetLogical().CreateSemaphore(create_info, present_semaphores[i]);
+            result != VK_SUCCESS) {
+            return SwapchainError(result, "create swapchain acquire semaphore");
+        }
+        if (const VkResult result =
+                device.GetLogical().CreateSemaphore(create_info, render_semaphores[i]);
+            result != VK_SUCCESS) {
+            return SwapchainError(result, "create swapchain render semaphore");
+        }
+    }
     present_semaphore_ticks.Reset(image_count);
+    return VK_SUCCESS;
 }
 
 void Swapchain::Destroy() {
     frame_index = 0;
+    image_index = 0;
+    image_count = 0;
+    images.clear();
+    resource_ticks.clear();
     present_semaphores.clear();
     render_semaphores.clear();
     swapchain.reset();
@@ -413,4 +336,4 @@ bool Swapchain::NeedsPresentModeUpdate() const {
     return present_mode != requested_mode;
 }
 
-} // namespace Vulkan
+}

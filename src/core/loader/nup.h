@@ -16,25 +16,15 @@
 namespace FileSys {
 class NACP;
 class NupContainer;
-} // namespace FileSys
+}
 
 namespace Loader {
 
-/// Loads a NUP (NX Package) container: loose ExeFS/RomFS trees for a base
-/// program plus its updates in one file. The newest update package is layered
-/// over the base; add-on content RomFS trees are registered with the DLC service.
 class AppLoader_NUP final : public AppLoader {
 public:
     explicit AppLoader_NUP(FileSys::VirtualFile file_, std::size_t requested_program_index = 0);
     ~AppLoader_NUP() override;
 
-    /**
-     * Identifies whether or not the given file is a NUP container.
-     *
-     * @param nup_file The file to identify.
-     *
-     * @return FileType::NUP, or FileType::Error if the file is not a NUP.
-     */
     static FileType IdentifyType(const FileSys::VirtualFile& nup_file);
 
     FileType GetFileType() const override {
@@ -47,6 +37,7 @@ public:
 
     ResultStatus ReadRomFS(FileSys::VirtualFile& out_file) override;
     ResultStatus ReadProgramRomFS(u64 program_id, FileSys::VirtualFile& out_file) override;
+    ResultStatus ReadExeFS(Core::System& system, FileSys::VirtualDir& out_exefs) override;
     bool IsRomFSUpdatable() const override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
     ResultStatus ReadProgramIds(std::vector<u64>& out_program_ids) override;
@@ -56,10 +47,11 @@ public:
     ResultStatus ReadAddOnContent(std::vector<std::pair<u64, u32>>& out_content) override;
     ResultStatus ReadControlData(FileSys::NACP& control) override;
     ResultStatus ReadNSOModules(Modules& modules) override;
+    void CancelReads() override;
 
 private:
-    /// Base title whose DLC IDs this container's add-on content uses (edition metadata aware).
     [[nodiscard]] u64 AddonApplicationId() const;
+    [[nodiscard]] u64 AlternateAddonApplicationId() const;
 
     std::unique_ptr<FileSys::NupContainer> nup;
     std::unique_ptr<AppLoader> secondary_loader;
@@ -67,9 +59,10 @@ private:
     std::unique_ptr<FileSys::NACP> nacp_file;
     FileSys::VirtualFile icon_file;
     u64 base_title_id{};
+    u64 upgrade_program_id{};
     std::string display_version;
     std::string title_override;
     bool has_program{};
 };
 
-} // namespace Loader
+}

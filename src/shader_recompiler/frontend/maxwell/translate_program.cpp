@@ -48,8 +48,6 @@ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
 }
 
 void RemoveUnreachableBlocks(IR::Program& program) {
-    // Some blocks might be unreachable if a function call exists unconditionally
-    // If this happens the number of blocks and post order blocks will mismatch
     if (program.blocks.size() == program.post_order_blocks.size()) {
         return;
     }
@@ -99,9 +97,6 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
     }
     const u32 driver_cbuf{0};
     const u32 descriptor_size{0x10};
-    // VTX-HLE's NVN2 compute programs describe their own driver bank table (CollectShaderInfoPass
-    // already validated the window); every other program uses the fixed per-stage table of 16
-    // entries whose base CollectShaderInfoPass set.
     const bool window{program.info.nvn_buffer_window};
     const u32 num_buffers{window ? program.info.nvn_buffer_count : Info::LEGACY_NVN_BUFFERS};
     const u32 base{program.info.nvn_buffer_base};
@@ -132,7 +127,7 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
     }
 }
 
-using IR::IsLegacyAttribute; //rescoped to attribute.h to make it visible in load_store_attribute.cpp IPA
+using IR::IsLegacyAttribute;
 
 std::map<IR::Attribute, IR::Attribute> GenerateLegacyToGenericMappings(
     const VaryingState& state, std::queue<IR::Attribute> unused_generics,
@@ -184,7 +179,6 @@ void EmitGeometryPassthrough(IR::IREmitter& ir, const IR::Program& program,
         viewport = IR::U32{ir.Select(culled, ir.Imm32(0), ir.FindUMsb(lowest_bit))};
     }
     for (u32 i = 0; i < program.output_vertices; i++) {
-        // Assign generics from input
         for (u32 j = 0; j < 32; j++) {
             if (!passthrough_mask.Generic(j)) {
                 continue;
@@ -198,7 +192,6 @@ void EmitGeometryPassthrough(IR::IREmitter& ir, const IR::Program& program,
         }
 
         if (passthrough_position) {
-            // Assign position from input
             const IR::Attribute attr = IR::Attribute::PositionX;
             for (u32 component = 0; component < 4; ++component) {
                 IR::F32 value{ir.GetAttribute(attr + component, ir.Imm32(i))};
@@ -216,12 +209,10 @@ void EmitGeometryPassthrough(IR::IREmitter& ir, const IR::Program& program,
         }
 
         if (passthrough_layer_attr) {
-            // Assign layer
             ir.SetAttribute(IR::Attribute::Layer, ir.GetAttribute(*passthrough_layer_attr),
                             ir.Imm32(0));
         }
 
-        // Emit vertex
         ir.EmitVertex(ir.Imm32(0));
     }
     ir.EndPrimitive(ir.Imm32(0));
@@ -301,8 +292,6 @@ void LowerGeometryPassthrough(const IR::Program& program, const HostTranslateInf
     }
 }
 
-// The lines of a 32-element group in a mesh program's stage buffer: one per attribute an output
-// map enables, in attribute order (system values, then generics).
 void AddMeshLines(const ProgramHeader& sph, boost::container::static_vector<u32, 136>& lines) {
     const auto& c{sph.vtg.omap_systemc};
     if (c.clip_distances != 0 || c.point_sprite_s != 0 || c.point_sprite_t != 0 ||
@@ -347,15 +336,15 @@ void TightenOutputVertices(IR::Program& program) {
         program.output_vertices = (std::min)(program.output_vertices, num_emits);
     }
 }
-} // Anonymous namespace
+}
 
-IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
-                             Environment& env, Flow::CFG& cfg, const HostTranslateInfo& host_info) {
+IR::Program FinalizeProgram(IR::AbstractSyntaxList&& syntax_list, Environment& env,
+                            const HostTranslateInfo& host_info) {
     HostTranslateInfo normalized_host_info{host_info};
     normalized_host_info.ApplyDescriptorLimitPolicy();
 
     IR::Program program;
-    program.syntax_list = BuildASL(inst_pool, block_pool, env, cfg, normalized_host_info);
+    program.syntax_list = std::move(syntax_list);
     program.blocks = GenerateBlocks(program.syntax_list);
     program.post_order_blocks = PostOrder(program.syntax_list.front());
     program.stage = env.ShaderStage();
@@ -378,14 +367,12 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
                 program.info.passthrough.mask[i] = ((mask[i / 32] >> (i % 32)) & 1) == 0;
             }
 
-            // Vertex draw parameters and fragment built-ins cannot be geometry inputs.
             for (const IR::Attribute attr : {IR::Attribute::InstanceId, IR::Attribute::VertexId,
                                              IR::Attribute::BaseInstance, IR::Attribute::BaseVertex,
                                              IR::Attribute::DrawID, IR::Attribute::FrontFace}) {
                 program.info.passthrough.mask[static_cast<size_t>(attr)] = false;
             }
             if (!normalized_host_info.support_geometry_shader_passthrough) {
-                // LowerGeometryPassthrough copies only Position and generic varyings.
                 for (size_t i = 0; i < program.info.passthrough.mask.size(); ++i) {
                     if (i < static_cast<size_t>(IR::Attribute::PositionX) ||
                         i > static_cast<size_t>(IR::Attribute::Generic31W)) {
@@ -404,9 +391,6 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
         break;
     case Stage::Task:
     case Stage::Mesh: {
-        // SET_MESH_SHADER_A: topology 3:0, max vertex 12:4, max primitive 22:13;
-        // SET_MESH_SHADER_B: mesh threads 25:20; SET_MESH_INIT_SHADER: task threads 5:0, local
-        // buffer lines 20:12, lines passed to the mesh stage 30:22 (lines are 128 bytes).
         const auto& registers{env.MeshRegisters()};
         const u32 shader_a{registers[0]}, shader_b{registers[1]}, init{registers[2]};
         const u32 lines{(std::max)((init >> 12) & 0x1ff, (init >> 22) & 0x1ff)};
@@ -432,7 +416,6 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     }
     RemoveUnreachableBlocks(program);
 
-    // Replace instructions before the SSA rewrite
     if (!normalized_host_info.support_float64) {
         Optimization::LowerFp64ToFp32(program);
     }
@@ -448,14 +431,19 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     Optimization::SsaRewritePass(program);
 
     Optimization::ConstantPropagationPass(env, program);
+    Optimization::ValueNumberingPass(program);
 
     Optimization::PositionPass(env, program);
     Optimization::BlitConstantsPass(env, program);
 
     Optimization::ApplyNvnBufferWindow(env, program);
+    if (env.IsNvnHleProgram()) {
+        Optimization::ConditionalSelectPass(program);
+    }
     Optimization::GlobalMemoryToStorageBufferPass(env, program, normalized_host_info);
     Optimization::GeometryCompactionPass(program, normalized_host_info);
     Optimization::TexturePass(env, program, normalized_host_info);
+    Optimization::ValueNumberingPass(program);
 
     if (Settings::values.resolution_info.active && !host_info.skip_rescaling_pass) {
         Optimization::RescalingPass(program);
@@ -469,8 +457,6 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     program.info.is_task = program.stage == Stage::Task;
     program.info.is_mesh = program.stage == Stage::Mesh;
     if (program.stage == Stage::Mesh) {
-        // Its outputs come from the stage buffer lines, not attribute stores; the next stage
-        // reads what they name.
         for (const u32 line : program.mesh.vertex_lines) {
             program.info.stores.Set(static_cast<IR::Attribute>(line), true);
         }
@@ -485,6 +471,14 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     AddNVNStorageBuffers(program, normalized_host_info);
     Optimization::AddRawGlobalTableDescriptor(program.info);
     return program;
+}
+
+IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
+                             Environment& env, Flow::CFG& cfg, const HostTranslateInfo& host_info) {
+    HostTranslateInfo normalized_host_info{host_info};
+    normalized_host_info.ApplyDescriptorLimitPolicy();
+    return FinalizeProgram(BuildASL(inst_pool, block_pool, env, cfg, normalized_host_info), env,
+                           normalized_host_info);
 }
 
 IR::Program MergeDualVertexPrograms(IR::Program& vertex_a, IR::Program& vertex_b,
@@ -511,7 +505,6 @@ IR::Program MergeDualVertexPrograms(IR::Program& vertex_a, IR::Program& vertex_b
     result.info.stores.mask |= vertex_b.info.stores.mask;
 
     Optimization::JoinTextureInfo(result.info, vertex_b.info);
-    // The two halves are one stage: their storage buffers share its limit.
     Optimization::JoinStorageInfo(result.info, vertex_b.info,
                                   Optimization::StorageBufferLimit(host_info));
     Optimization::DeadCodeEliminationPass(result);
@@ -520,6 +513,52 @@ IR::Program MergeDualVertexPrograms(IR::Program& vertex_a, IR::Program& vertex_b
     }
     Optimization::CollectShaderInfoPass(env_vertex_b, result);
     return result;
+}
+
+void DropUnreadGeometryOutputs(IR::Program& geometry, const IR::Program* fragment) {
+    Info& info{geometry.info};
+    if (info.stores_indexed_attributes || info.loads_indexed_attributes || info.stores.Legacy() ||
+        (fragment && (fragment->info.loads_indexed_attributes || fragment->info.loads.Legacy()))) {
+        return;
+    }
+    const auto is_generic = [](IR::Attribute attr) {
+        return attr >= IR::Attribute::Generic0X && attr <= IR::Attribute::Generic31W;
+    };
+    const auto is_read = [fragment](size_t index) {
+        return fragment && fragment->info.loads.Generic(index);
+    };
+    for (IR::Block* const block : geometry.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::SetAttribute &&
+                is_generic(inst.Arg(0).Attribute()) &&
+                !is_read(IR::GenericAttributeIndex(inst.Arg(0).Attribute()))) {
+                inst.Invalidate();
+            }
+        }
+    }
+    Optimization::DeadCodeEliminationPass(geometry);
+    std::bitset<IR::NUM_GENERICS> loaded;
+    for (const IR::Block* const block : geometry.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if ((inst.GetOpcode() == IR::Opcode::GetAttribute ||
+                 inst.GetOpcode() == IR::Opcode::GetAttributeU32) &&
+                is_generic(inst.Arg(0).Attribute())) {
+                loaded.set(IR::GenericAttributeIndex(inst.Arg(0).Attribute()));
+            }
+        }
+    }
+    for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
+        for (size_t element = 0; element < 4; ++element) {
+            const IR::Attribute attr{IR::Attribute::Generic0X + index * 4 + element};
+            if (!is_read(index)) {
+                info.stores.Set(attr, false);
+            }
+            if (!loaded[index]) {
+                info.loads.Set(attr, false);
+                info.passthrough.Set(attr, false);
+            }
+        }
+    }
 }
 
 void ConvertLegacyToGeneric(IR::Program& program, const Shader::RuntimeInfo& runtime_info) {
@@ -623,4 +662,59 @@ IR::Program GenerateGeometryPassthrough(ObjectPool<IR::Inst>& inst_pool,
     return program;
 }
 
-} // namespace Shader::Maxwell
+IR::Program GenerateTessellationPassthrough(ObjectPool<IR::Inst>& inst_pool,
+                                           ObjectPool<IR::Block>& block_pool,
+                                           const IR::Program& vertex, u32 patch_size,
+                                           const std::array<u32, 6>& levels,
+                                           bool copy_clip_distances) {
+    using Type = IR::AbstractSyntaxNode::Type;
+    IR::Program program;
+    program.stage = Stage::TessellationControl;
+    program.invocations = patch_size;
+    program.info.uses_invocation_id = true;
+    program.info.stores_tess_level_outer = true;
+    program.info.stores_tess_level_inner = true;
+    program.info.legacy_stores_mapping = vertex.info.legacy_stores_mapping;
+
+    IR::Block* const entry = block_pool.Create(inst_pool);
+    IR::Block* const patch = block_pool.Create(inst_pool);
+    IR::Block* const exit = block_pool.Create(inst_pool);
+    IR::IREmitter ir{*entry};
+    const auto invocation = ir.InvocationId();
+    for (size_t i = 0; i < vertex.info.stores.mask.size(); ++i) {
+        const auto attr = static_cast<IR::Attribute>(i);
+        const bool per_vertex = IR::IsGeneric(attr) ||
+                                (attr >= IR::Attribute::PositionX && attr <= IR::Attribute::PositionW);
+        const bool clip_distance = attr >= IR::Attribute::ClipDistance0 &&
+                                   attr <= IR::Attribute::ClipDistance7;
+        if ((per_vertex && vertex.info.stores[attr]) ||
+            (clip_distance && copy_clip_distances)) {
+            program.info.loads.Set(attr, true);
+            program.info.stores.Set(attr, true);
+            ir.SetAttribute(attr, ir.GetAttribute(attr, invocation), invocation);
+        }
+    }
+    const auto first_invocation = ir.IEqual(invocation, ir.Imm32(0));
+    entry->AddBranch(patch);
+    entry->AddBranch(exit);
+    patch->AddBranch(exit);
+    IR::IREmitter patch_ir{*patch};
+    for (size_t i = 0; i < levels.size(); ++i) {
+        const auto attr = static_cast<IR::Patch>(static_cast<u64>(IR::Patch::TessellationLodLeft) + i);
+        patch_ir.SetPatch(attr, patch_ir.Imm32(std::bit_cast<float>(levels[i])));
+    }
+    IR::IREmitter{*exit}.Epilogue();
+    program.syntax_list = {
+        {.data = {.block = entry}, .type = Type::Block},
+        {.data = {.if_node = {first_invocation, patch, exit}}, .type = Type::If},
+        {.data = {.block = patch}, .type = Type::Block},
+        {.data = {.end_if = {exit}}, .type = Type::EndIf},
+        {.data = {.block = exit}, .type = Type::Block},
+        {.type = Type::Return},
+    };
+    program.blocks = GenerateBlocks(program.syntax_list);
+    program.post_order_blocks = PostOrder(program.syntax_list.front());
+    return program;
+}
+
+}

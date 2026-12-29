@@ -93,26 +93,25 @@ FirmwareManager::InstallKeys(std::string location, std::string extension) {
 
     for (const auto &key_file : source_key_files) {
         std::filesystem::path destination_key_file = keys_dir / key_file.filename();
+        std::error_code error;
         if (!std::filesystem::copy_file(key_file,
                                         destination_key_file,
-                                        std::filesystem::copy_options::overwrite_existing)) {
-            LOG_ERROR(Frontend,
-                      "Failed to copy file {} to {}",
-                      key_file.string(),
-                      destination_key_file.string());
+                                        std::filesystem::copy_options::overwrite_existing,
+                                        error)) {
+            LOG_ERROR(Frontend, "Failed to copy file {} to {}: {}", key_file.string(),
+                      destination_key_file.string(),
+                      error ? error.message() : "no file copied");
             return ErrorFailedCopy;
         }
     }
 #endif
 
-    // Reinitialize the key manager
     Core::Crypto::KeyManager::Instance().ReloadKeys();
 
     if (ContentManager::AreKeysPresent()) {
         return Success;
     }
 
-    // Let the frontend handle everything else
     return ErrorFailedInit;
 }
 

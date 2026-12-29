@@ -34,13 +34,11 @@ struct Client::Impl {
             jwt = jwt_cache.jwt;
         }
 
-        // Normalize host expression
         if (!this->host.empty() && this->host.back() == '/') {
             static_cast<void>(this->host.pop_back());
         }
     }
 
-    /// A generic function handles POST, GET and DELETE request together
     WebResult GenericRequest(const std::string& method, const std::string& path,
                              const std::string& data, bool allow_anonymous,
                              const std::string& accept) {
@@ -55,7 +53,6 @@ struct Client::Impl {
 
         auto result = GenericRequest(method, path, data, accept, jwt);
         if (result.result_string == "401") {
-            // Try again with new JWT
             UpdateJWT();
             result = GenericRequest(method, path, data, accept, jwt);
         }
@@ -63,16 +60,10 @@ struct Client::Impl {
         return result;
     }
 
-    /**
-     * A generic function with explicit authentication method specified
-     * JWT is used if the jwt parameter is not empty
-     * username + token is used if jwt is empty but username and token are
-     * not empty anonymous if all of jwt, username and token are empty
-     */
     WebResult GenericRequest(const std::string& method, const std::string& path,
                              const std::string& data, const std::string& accept,
                              const std::string& jwt_ = "", const std::string& username_ = "",
-                             const std::string& token_ = "") {
+                             const std::string& token_ = "") try {
         if (cli == nullptr) {
             cli = std::make_unique<httplib::Client>(host.c_str());
             cli->set_connection_timeout(TIMEOUT_SECONDS);
@@ -137,9 +128,11 @@ struct Client::Impl {
             return WebResult{WebResult::Code::WrongContent, "Wrong content", ""};
         }
         return WebResult{WebResult::Code::Success, "", response.body};
+    } catch (const std::exception&) {
+        LOG_ERROR(WebService, "HTTP client failed while preparing or sending a {} request", method);
+        return WebResult{WebResult::Code::LibError, "HTTP client failure", ""};
     }
 
-    // Retrieve a new JWT from given username and token
     void UpdateJWT() {
         if (username.empty() || token.empty()) {
             return;
@@ -202,4 +195,4 @@ WebResult Client::GetExternalJWT(const std::string& audience) {
                                 "text/html");
 }
 
-} // namespace WebService
+}

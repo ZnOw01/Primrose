@@ -7,10 +7,12 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -25,16 +27,10 @@
 #include "video_core/nvn/guest_memory.h"
 #include "video_core/nvn/recorder.h"
 
-/// Test rig for the NVN HLE function bodies: a fake guest memory, a capturing sink, a Recorder and
-/// the registry of every family. `Invoke("nvnFoo", {Rig::I(va), Rig::I(3), Rig::F(0.5f)})` builds
-/// the AAPCS64 register state (integers/pointers in x0.., floats in v0..) and runs the body, as the
-/// bridge would. Stack arguments are not supported (none of the NVN functions needs more than
-/// eight integer registers).
 namespace NvnHleTest {
 
 class FakeMemory : public VideoCommon::Nvn::GuestMemory {
 public:
-    /// Maps `size` zeroed bytes at `base`.
     void Map(u64 base, u64 size) {
         regions.push_back({base, std::vector<u8>(size, 0)});
     }
@@ -69,7 +65,6 @@ public:
         REQUIRE(Read(va, &value, sizeof(T)));
         return value;
     }
-    /// Get without Catch assertions (usable from helper threads).
     template <typename T>
     T Peek(u64 va) {
         T value{};
@@ -97,7 +92,6 @@ private:
     std::vector<Region> regions;
 };
 
-/// One Sink::NotifyEventCpu call.
 struct EventCpuNote {
     u64 address;
     VideoCommon::Nvn::EventCpuChange change;
@@ -126,6 +120,9 @@ public:
     }
     void Present(const VideoCommon::Nvn::PresentRequest& request) override {
         presents.push_back(request);
+        if (on_present) {
+            on_present(request.seq);
+        }
     }
     bool Wait(u64, std::chrono::nanoseconds) override {
         return true;
@@ -139,6 +136,10 @@ public:
     void MapVirtual(u64 pool_serial,
                     std::vector<VideoCommon::Nvn::VirtualMapping>&& mappings) override {
         virtual_maps.emplace_back(pool_serial, std::move(mappings));
+    }
+    bool CaptureVirtualMappings(std::vector<VideoCommon::Nvn::VirtualPoolMapping>& out) override {
+        out = live_mappings;
+        return true;
     }
     void NotifyCpuWrite(u64 address, u64 size) override {
         cpu_writes.emplace_back(address, size);
@@ -157,7 +158,6 @@ public:
                         u32 value) override {
         event_cpu.push_back({address, change, value});
     }
-    /// Sink::GpuWriteMarker / PollGpuWrites: tracking is off while `write_marker` is 0.
     u64 GpuWriteMarker() override {
         return write_marker;
     }
@@ -166,9 +166,9 @@ public:
         return poll ? poll(marker, address, size, max_seq) : VideoCommon::Nvn::GpuWriteState{};
     }
     u64 write_marker = 0;
+    std::function<void(u64)> on_present;
     std::function<VideoCommon::Nvn::GpuWriteState(u64, u64, u64, u64)> poll;
 
-    /// The GPU finished everything up to `seq`: callbacks arrive once per seq, in order.
     void Complete(u64 seq) {
         for (u64 next = completed + 1; next <= seq; ++next) {
             callback(next);
@@ -187,6 +187,7 @@ public:
     std::vector<VideoCommon::Nvn::Submission> submissions;
     std::vector<VideoCommon::Nvn::PresentRequest> presents;
     std::vector<std::pair<u64, std::vector<VideoCommon::Nvn::VirtualMapping>>> virtual_maps;
+    std::vector<VideoCommon::Nvn::VirtualPoolMapping> live_mappings;
     std::vector<std::pair<u64, u64>> cpu_writes;
     std::vector<std::pair<u64, u64>> host_writes;
     std::vector<u64> texture_writes;
@@ -194,7 +195,6 @@ public:
     std::vector<EventCpuNote> event_cpu;
 };
 
-/// One call argument: an integer/pointer or a float/double.
 struct Arg {
     enum class Kind { Int, F32, F64 } kind;
     u64 bits;
@@ -204,15 +204,12 @@ class Rig {
 public:
     static constexpr u64 BASE = 0x1000'0000;
     static constexpr u64 MEMORY_SIZE = 0x400000;
-    /// Pool storage the tests may use (page aligned), 1 MiB.
     static constexpr u64 STORAGE = BASE + 0x200000;
     static constexpr u64 STORAGE_SIZE = 0x100000;
-    /// Scratch for argument data passed by pointer.
     static constexpr u64 SCRATCH = BASE + 0x100000;
 
     Rig() {
         memory.Map(BASE, MEMORY_SIZE);
-        // Waits poll on the host: the rig has no kernel.
         runtime.SetWaitHook([](const std::function<bool()>& ready, std::chrono::nanoseconds timeout) {
             const auto deadline = std::chrono::steady_clock::now() + timeout;
             while (!ready()) {
@@ -227,7 +224,6 @@ public:
         REQUIRE(registry.Rejected() == 0);
     }
 
-    /// Address of the n-th 0x100-byte guest object slot (low memory, zeroed).
     static constexpr u64 Obj(u32 n) {
         return BASE + 0x100ULL * n;
     }
@@ -242,9 +238,7 @@ public:
         return {Arg::Kind::F64, std::bit_cast<u64>(value)};
     }
 
-    /// Runs the registered body of `name`. Returns the thread context after the call.
     Kernel::Svc::ThreadContext Invoke(const std::string& name, std::initializer_list<Arg> args = {}) {
-        // No Catch assertions here: tests call this from helper threads.
         const auto it = registry.Handlers().find(name);
         if (it == registry.Handlers().end()) {
             throw std::runtime_error("no NVN body registered for " + name);
@@ -269,11 +263,9 @@ public:
         runtime.Run(ctx, memory, recorder, it->second);
         return ctx;
     }
-    /// Invoke and return x0.
     u64 Call(const std::string& name, std::initializer_list<Arg> args = {}) {
         return Invoke(name, args).r[0];
     }
-    /// Invoke and return the float in v0.
     float CallF(const std::string& name, std::initializer_list<Arg> args = {}) {
         return std::bit_cast<float>(static_cast<u32>(Invoke(name, args).v[0][0]));
     }
@@ -285,15 +277,57 @@ public:
     Core::NvnHle::Hle::Registry registry{nullptr};
 };
 
-/// The rig's polling wait hook, plus what the tests need to synchronise with a guest call on a
-/// helper thread: how many waits found their condition false, and a way to release them (a
-/// released wait returns false, as a stopped emulator does). Declare it before the Rig.
+struct SleepingWaiters {
+    std::mutex mutex;
+    std::condition_variable changed;
+    u64 wakes = 0;
+    u64 sleeps = 0;
+
+    void Install(Rig& rig) {
+        rig.runtime.SetWakeHook([this] {
+            std::scoped_lock lock{mutex};
+            ++wakes;
+            changed.notify_all();
+        });
+        rig.recorder.SetCompletionObserver([&rig](u64 seq) { rig.runtime.WakeWaiters(seq); });
+        rig.runtime.SetWaitHook(
+            [this](const std::function<bool()>& ready, std::chrono::nanoseconds timeout) {
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      (timeout.count() < 0 ? std::chrono::seconds{5} : timeout);
+                while (true) {
+                    u64 seen = 0;
+                    {
+                        std::scoped_lock lock{mutex};
+                        seen = wakes;
+                    }
+                    if (ready()) {
+                        return true;
+                    }
+                    std::unique_lock lock{mutex};
+                    ++sleeps;
+                    changed.notify_all();
+                    if (!changed.wait_until(lock, deadline, [&] { return wakes != seen; })) {
+                        return false;
+                    }
+                }
+            });
+    }
+
+    u64 Sleeps() {
+        std::scoped_lock lock{mutex};
+        return sleeps;
+    }
+
+    bool AwaitSleepAfter(u64 count) {
+        std::unique_lock lock{mutex};
+        return changed.wait_for(lock, std::chrono::seconds{5}, [&] { return sleeps > count; });
+    }
+};
+
 struct WaitProbe {
     std::atomic<u32> waiting{0};
     std::atomic<bool> cancel{false};
-    /// Whether a wait asked for no timeout.
     std::atomic<bool> saw_infinite{false};
-    /// When not negative, a wait with no timeout gives up after this long (set before Install).
     std::chrono::nanoseconds infinite_limit{-1};
 
     void Install(Rig& rig) {
@@ -320,7 +354,6 @@ struct WaitProbe {
             });
     }
 
-    /// Whether at least `count` waits found their condition false within 5 s.
     bool AwaitWaiting(u32 count = 1) const {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
         while (waiting.load() < count) {
@@ -333,4 +366,4 @@ struct WaitProbe {
     }
 };
 
-} // namespace NvnHleTest
+}

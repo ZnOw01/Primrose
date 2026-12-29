@@ -5,14 +5,14 @@
 
 #include "dynarmic/ir/opcodes.h"
 
+#include <algorithm>
 #include <array>
-#include <vector>
+#include <initializer_list>
 
 #include "dynarmic/ir/type.h"
 
 namespace Dynarmic::IR {
 
-// Opcode information
 
 namespace OpcodeInfo {
 
@@ -34,51 +34,26 @@ constexpr Type Cond = Type::Cond;
 constexpr Type Table = Type::Table;
 constexpr Type AccType = Type::AccType;
 
-struct Meta {
-    std::vector<Type> arg_types;
-    Type type;
-};
+constexpr OpcodeMeta MakeMeta(Type type, std::initializer_list<Type> args) {
+    OpcodeMeta meta{{}, type, u16(args.size())};
+    std::copy(args.begin(), args.end(), meta.arg_types.begin());
+    return meta;
+}
 
-// Evil macro magic for Intel C++ compiler
-// Helper macro to force expanding __VA_ARGS__ to satisfy MSVC compiler.
-#define PP_EXPAND(x) x
-#define PP_NARGS(...) PP_EXPAND(PP_ARG_N(__VA_ARGS__, 5, 4, 3, 2, 1, 0))
-#define PP_ARG_N(_1, _2, _3, _4, _5, N, ...) N
-
-alignas(64) static const Meta opcode_info[] = {
-#define OPCODE(name, type, ...) Meta{{__VA_ARGS__}, type},
-#define A32OPC(name, type, ...) Meta{{__VA_ARGS__}, type},
-#define A64OPC(name, type, ...) Meta{{__VA_ARGS__}, type},
+constexpr std::array<OpcodeMeta, OpcodeCount> table{
+#define OPCODE(name, type, ...) MakeMeta(type, {__VA_ARGS__}),
+#define A32OPC(name, type, ...) MakeMeta(type, {__VA_ARGS__}),
+#define A64OPC(name, type, ...) MakeMeta(type, {__VA_ARGS__}),
 #include "./opcodes.inc"
 #undef OPCODE
 #undef A32OPC
 #undef A64OPC
 };
 
-// Be aware of trailing commas, they can cause PP_NARG to return 2!
-static_assert(PP_EXPAND(PP_NARGS(u8,)) == 2);
-static_assert(PP_EXPAND(PP_NARGS(u8)) == 1);
-static_assert(PP_EXPAND(PP_NARGS(u8, u16)) == 2);
-static_assert(PP_EXPAND(PP_NARGS(u8, u16, u32)) == 3);
-
-}  // namespace OpcodeInfo
-
-/// @brief Get return type of an opcode
-Type GetTypeOf(Opcode op) noexcept {
-    return OpcodeInfo::opcode_info[size_t(op)].type;
 }
 
-/// @brief Get the number of arguments an opcode accepts
-size_t GetNumArgsOf(Opcode op) noexcept {
-    return OpcodeInfo::opcode_info[size_t(op)].arg_types.size();
-}
+alignas(64) constinit const std::array<OpcodeMeta, OpcodeCount> opcode_info = OpcodeInfo::table;
 
-/// @brief Get the required type of an argument of an opcode
-Type GetArgTypeOf(Opcode op, size_t arg_index) noexcept {
-    return OpcodeInfo::opcode_info[size_t(op)].arg_types[arg_index];
-}
-
-/// @brief Get the name of an opcode.
 std::string_view GetNameOf(Opcode op) noexcept {
     static const std::string_view opcode_names[] = {
 #define OPCODE(name, type, ...) #name,
@@ -92,4 +67,4 @@ std::string_view GetNameOf(Opcode op) noexcept {
     return opcode_names[size_t(op)];
 }
 
-}  // namespace Dynarmic::IR
+}

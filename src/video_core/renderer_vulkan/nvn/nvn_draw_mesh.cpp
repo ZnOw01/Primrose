@@ -1,20 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Direct mesh-task draws of the NVN replay (nvnCommandBufferDrawMeshTasks, ...3D): task/mesh
-// pipelines drawn with vkCmdDrawMeshTasksEXT (VK_EXT_mesh_shader). Everything a vertex draw
-// does besides vertex input (pipeline, dynamic state, descriptors, render pass, render
-// conditions) is the same `DrawContext::PrepareDraw`. The indirect entries are in
-// nvn_draw_indirect.cpp.
-//
-// What the NVN2 draw macros do (MME code captured on the native path, Ocarina of Time): every
-// mesh-task draw is a one-dimensional launch of `count` workgroups starting at `first`. A 3D
-// draw writes its {x, y, z} into the driver bank (VC::DriverMeshDimsOffset) and launches x*y*z
-// workgroups; the task program linearizes with those words. So the host launches (n, 1, 1)
-// workgroups too and leaves the dims in the driver bank.
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <string>
 
 #include <fmt/format.h>
@@ -28,37 +18,42 @@ void DrawContext::DrawMeshTasks(const VC::DrawMeshTasksPayload& p) {
         return DrawMeshTasksIndirect(p);
     }
     if (p.dims == 3) {
-        // The macro writes the dims whatever the count (the words stay for later draws).
         const std::array<u32, 3> dims{p.x, p.y, p.z};
         if (dims != mesh_dims) {
             mesh_dims = dims;
-            ++mesh_dims_gen;
+            ++mesh_draw_gen;
         }
     }
-    const u64 groups = u64{p.x} * p.y * p.z;
-    if (groups == 0) {
-        return; // no workgroups: the GPU launches nothing
+    if (mesh_first != p.first) {
+        mesh_first = p.first;
+        ++mesh_draw_gen;
     }
-    if (p.first != 0) {
-        // VK_EXT_mesh_shader numbers the task workgroups of a draw from 0; there is no first one.
-        ++counters.draws;
+    if (p.x == 0 || p.y == 0 || p.z == 0) {
         ++counters.draws_skipped;
-        host->HostUnsupported("DrawMeshTasks",
-                              "a first task workgroup other than 0 (VK_EXT_mesh_shader has none)");
         return;
     }
+    const u64 groups_xy = u64{p.x} * p.y;
+    const u64 groups = groups_xy > (std::numeric_limits<u32>::max)() / p.z
+                           ? u64{1} << 32
+                           : groups_xy * p.z;
     if (!host->HostBeginRenderCondition()) {
         return;
     }
     PreparedDraw prepared;
     HostIndex host_index;
-    dbg_call = {static_cast<u32>(groups), 1, 0, false};
+    dbg_call = {static_cast<u32>(groups), 1, p.first, false};
+    if (impl.debug_capture) [[unlikely]] {
+        capture_call = {.mode = MESH_DRAW_MODE,
+                        .mesh = true,
+                        .first = p.first,
+                        .count = static_cast<u32>((std::min<u64>)(groups, ~u32{0})),
+                        .mesh_groups = {p.x, p.y, p.z},
+                        .mesh_dims = p.dims};
+    }
     if (impl.gpu_profiler) {
         prof_units = groups;
     }
     if (PrepareDraw(MESH_DRAW_MODE, 0, nullptr, prepared, host_index)) {
-        // The workgroups the device can launch in one dimension: of the task stage, or of the
-        // mesh stage when the pipeline has no task program.
         const VkPhysicalDeviceMeshShaderPropertiesEXT& limits = impl.device.MeshShaderProperties();
         const bool task = prepared.pipeline->stages[STAGE_TASK].present;
         const u32 limit = task ? (std::min)(limits.maxTaskWorkGroupCount[0],
@@ -78,4 +73,4 @@ void DrawContext::DrawMeshTasks(const VC::DrawMeshTasksPayload& p) {
     host->HostEndRenderCondition();
 }
 
-} // namespace Vulkan::Nvn
+}

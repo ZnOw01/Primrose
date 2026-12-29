@@ -8,40 +8,45 @@
 #include <chrono>
 #include <cstdlib>
 #include <optional>
+#include <span>
 #include <string_view>
 
 #include "common/common_types.h"
 
 namespace Core::NvnHle {
 
-/// The patched MKW main loop measures the full frame. Let a late race frame use the next
-/// 60 Hz slot without rounding it up to a second vblank. Video keeps the requested interval.
 [[nodiscard]] constexpr s32 AdaptivePresentInterval(s32 requested, bool mkw_adaptive,
                                                     bool video) noexcept {
     return mkw_adaptive && !video && requested == 2 ? 1 : requested;
 }
 
-/// What the pacing of one NVN present depends on.
+inline constexpr u32 ConsoleDisplayHz = 60;
+
+[[nodiscard]] constexpr u32 EmulatedDisplayHz(u32 frame_rate_cap, s32 present_interval,
+                                              bool fixed_step, bool video,
+                                              u32 console_hz = ConsoleDisplayHz) noexcept {
+    if (fixed_step || video || present_interval != 1 || console_hz < ConsoleDisplayHz) {
+        return console_hz;
+    }
+    return std::max(frame_rate_cap, console_hz);
+}
+
+[[nodiscard]] constexpr u64 DisplayPeriodNs(u32 display_hz) noexcept {
+    return (1'000'000'000ULL + display_hz / 2) / display_hz;
+}
+
 struct PresentPaceInputs {
-    /// The swap interval the display uses (60 Hz vsyncs per frame; the window's, or 1 while the
-    /// game's VRR capability is on).
     s32 present_interval{1};
-    /// Settings::FrameRateCap(): 0 for the "Auto" Frame Rate Cap, else the capped rate in Hz.
+    u32 display_hz{ConsoleDisplayHz};
     u32 frame_rate_cap{};
     bool use_speed_limit{true};
     u32 speed_limit_percent{100};
-    /// The "Sync to framerate of video playback" setting is on and the guest is decoding a video
-    /// (System::GetNVDECActive): as in the VI conductor (vi/conductor.cpp GetNextTicks), the
-    /// frame period is the intended presentation rate whatever the speed limit says.
     bool video_framerate{};
 };
 
 enum class PaceMode {
-    /// No frame rate cap: the emulator's speed limiter paces the present.
     SpeedLimiter,
-    /// No pacing here (speed limit off, or a limit of 0): the display slots alone pace the game.
     None,
-    /// Hold the present until `PacePlan::interval` after the previous one.
     Interval,
 };
 
@@ -50,12 +55,6 @@ struct PacePlan {
     std::chrono::nanoseconds interval{};
 };
 
-/// The present pacing of the NVN HLE: the same rules as the nx2:vi2 present
-/// (Nx2Gsv::PaceToVblank) and the Vulkan swapchain's frame pacing. The interval is the swap
-/// interval's period at the speed limit, never shorter than the Frame Rate Cap's period (a cap
-/// only slows the game down). While a video plays with "Sync to framerate of video playback" the
-/// speed limit counts as 100% (and applies even when it is off), so a video keeps its intended
-/// rate under a turbo or slow-motion limit.
 [[nodiscard]] constexpr PacePlan PlanPresentPacing(const PresentPaceInputs& in) noexcept {
     const bool limited = in.use_speed_limit && in.speed_limit_percent != 0;
     if (!in.video_framerate) {
@@ -68,19 +67,13 @@ struct PacePlan {
     }
     const s64 percent = in.video_framerate ? 100 : in.speed_limit_percent;
     const s64 swap = std::clamp<s64>(in.present_interval, 1, 4);
-    s64 ns = 100'000'000'000LL * swap / 60 / percent;
+    s64 ns = 100'000'000'000LL * swap / in.display_hz / percent;
     if (in.frame_rate_cap != 0) {
         ns = std::max<s64>(ns, 100'000'000'000LL / in.frame_rate_cap / percent);
     }
     return {PaceMode::Interval, std::chrono::nanoseconds{ns}};
 }
 
-/// The display's slot period (60 Hz per swap interval, `period_ns` for the present's interval)
-/// at the speed limit: a texture leaves the display, and the game may acquire it again, one
-/// period later. This is where the Speed Limit % setting acts in multi-core mode (the emulated
-/// GPU scales the VI vsync event the same way, Conductor::GetNextTicks, and Nx2Gsv::PaceToVblank
-/// its vblank interval): 50% doubles the period, 200% halves it. No speed limit, or a limit of
-/// 0, leaves the period alone; a video with "Sync to framerate of video playback" runs at 100%.
 [[nodiscard]] constexpr u64 ScaledDisplayPeriodNs(u64 period_ns,
                                                   const PresentPaceInputs& in) noexcept {
     if (in.video_framerate || !in.use_speed_limit || in.speed_limit_percent == 0) {
@@ -89,14 +82,88 @@ struct PacePlan {
     return period_ns * 100 / in.speed_limit_percent;
 }
 
-/// EDEN_NX2_MAX_FRAMES_IN_FLIGHT=<n> bounds how far the game runs ahead of the host GPU.
-/// A present returns once the present `n` frames before it has completed (1 is the previous
-/// present, 2 is the one before that). The default is 1.
-/// `self` (n = 0) returns a present only once this present itself completed: no frame stays in
-/// flight (the CPU/GPU overlap is gone; every GPU result the game reads next frame is complete).
-/// Setting 0 or off removes this extra limit; then only the window's texture count bounds the
-/// queue (a slot is handed out once its last present completed), so a game that reads GPU results
-/// back without a fence (OoT's exposure sums) sees them up to (textures - 1) frames late.
+inline constexpr u64 SlotOnDisplay = ~u64{0};
+
+inline constexpr u32 WindowLeadSteps = 16;
+
+[[nodiscard]] constexpr u64 ExtraLeadAfterSwitch(u64 last_lead_ns, u64 period_ns, u32 old_active,
+                                                 u32 new_active) noexcept {
+    if (new_active == 0 || new_active >= old_active) {
+        return 0;
+    }
+    const u64 own_ns = (new_active - 1) * period_ns;
+    return std::min(last_lead_ns - std::min(last_lead_ns, own_ns),
+                    (old_active - new_active) * period_ns);
+}
+
+[[nodiscard]] constexpr u64 WindowLeadAfterPresent(u64 extra_lead_ns, u64 period_ns) noexcept {
+    return extra_lead_ns - std::min(extra_lead_ns, std::max<u64>(period_ns / WindowLeadSteps, 1));
+}
+
+[[nodiscard]] constexpr u64 ReleaseWithExtraLead(u64 release_ns, u64 last_display_ns,
+                                                 u64 period_ns, u32 active_count,
+                                                 u64 extra_lead_ns) noexcept {
+    if (extra_lead_ns == 0 || active_count == 0) {
+        return release_ns;
+    }
+    const u64 newest_ns = last_display_ns + period_ns;
+    const u64 lead_ns = (active_count - 1) * period_ns + extra_lead_ns;
+    return std::min(release_ns, newest_ns - std::min(newest_ns, lead_ns));
+}
+
+[[nodiscard]] constexpr u64 ReleaseWithinLead(u64 release_ns, u64 last_display_ns, u64 period_ns,
+                                              u32 active_count) noexcept {
+    if (active_count == 0) {
+        return release_ns;
+    }
+    const u64 newest_ns = last_display_ns + period_ns;
+    return std::max(release_ns,
+                    newest_ns - std::min(newest_ns, (active_count - 1) * period_ns));
+}
+
+struct WindowSlotRelease {
+    bool acquired{};
+    u64 seq{};
+    u64 release_ns{};
+};
+
+struct WindowSlotChoice {
+    int slot{-1};
+    u64 wait_ns{~u64{0}};
+};
+
+[[nodiscard]] constexpr bool WindowSlotReleased(const WindowSlotRelease& slot, u64 completed_seq,
+                                                u64 now_ns) noexcept {
+    return slot.seq <= completed_seq && slot.release_ns <= now_ns;
+}
+
+[[nodiscard]] constexpr WindowSlotChoice ChooseWindowSlot(std::span<const WindowSlotRelease> slots,
+                                                          u64 completed_seq, u64 now_ns,
+                                                          bool sync_waits_for_release) noexcept {
+    WindowSlotChoice choice;
+    u64 best_seq = 0;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const WindowSlotRelease& slot = slots[i];
+        if (slot.acquired) {
+            continue;
+        }
+        const bool usable = sync_waits_for_release
+                                ? slot.release_ns != SlotOnDisplay
+                                : WindowSlotReleased(slot, completed_seq, now_ns);
+        if (!usable) {
+            if (slot.seq <= completed_seq && slot.release_ns != SlotOnDisplay) {
+                choice.wait_ns = std::min(choice.wait_ns, slot.release_ns - now_ns);
+            }
+            continue;
+        }
+        if (choice.slot < 0 || slot.seq < best_seq) {
+            choice.slot = static_cast<int>(i);
+            best_seq = slot.seq;
+        }
+    }
+    return choice;
+}
+
 class PresentDepthLimit {
 public:
     static constexpr u32 MaxDepth = 7;
@@ -108,8 +175,6 @@ public:
         return limit;
     }
 
-    /// Records the submission sequence of a present (in present order). Returns the sequence that
-    /// must have completed before this present returns, or 0 when there is none to wait for yet.
     [[nodiscard]] constexpr u64 OnPresent(u64 seq) noexcept {
         ring[count % ring.size()] = seq;
         ++count;
@@ -125,8 +190,6 @@ private:
     std::array<u64, MaxDepth + 1> ring{};
 };
 
-/// Resolves EDEN_NX2_MAX_FRAMES_IN_FLIGHT: unset = 1; `self` = 0 (wait for this present to
-/// complete on the GPU); 0, off, empty or invalid = unlimited.
 [[nodiscard]] inline std::optional<u32> ParseMaxFramesInFlight(const char* value) noexcept {
     if (value == nullptr) {
         return 1;
@@ -148,4 +211,4 @@ private:
     return static_cast<u32>(std::min<unsigned long>(n, PresentDepthLimit::MaxDepth));
 }
 
-} // namespace Core::NvnHle
+}

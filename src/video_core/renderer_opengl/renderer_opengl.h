@@ -20,7 +20,7 @@
 
 namespace Core {
 class System;
-} // namespace Core
+}
 
 namespace Core::Frontend {
 class EmuWindow;
@@ -53,6 +53,10 @@ public:
         return device.GetVendorName();
     }
 
+    [[nodiscard]] std::string GetDeviceName() const override {
+        return device.GetRendererName();
+    }
+
 private:
     void AddTelemetryFields();
 
@@ -80,4 +84,4 @@ private:
     std::unique_ptr<BlitScreen> blit_applet;
 };
 
-} // namespace OpenGL
+}

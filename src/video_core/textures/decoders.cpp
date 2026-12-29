@@ -45,20 +45,31 @@ void incrpdep(u32& value) {
     value = ((value | ~mask) + swizzled_incr) & mask;
 }
 
+constexpr std::array<u32, 32> MakeGobUnitOffsets(bool native_tiling) {
+    std::array<u32, 32> offsets{};
+    for (u32 row = 0; row < GOB_SIZE_Y; ++row) {
+        const u32 y_bits = pdep<SWIZZLE_Y_BITS>(row);
+        for (u32 unit = 0; unit < 4; ++unit) {
+            const u32 x_bits = pdep<SWIZZLE_X_BITS>(unit * 16);
+            offsets[row * 4 + unit] = NativeGobOffset(x_bits | y_bits, native_tiling);
+        }
+    }
+    return offsets;
+}
+
+static constexpr auto LEGACY_GOB_UNIT_OFFSETS = MakeGobUnitOffsets(false);
+static constexpr auto NATIVE_GOB_UNIT_OFFSETS = MakeGobUnitOffsets(true);
+
 template <bool TO_LINEAR, u32 BYTES_PER_PIXEL, bool NATIVE_MASKS = false>
 void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32 height, u32 depth,
-                 u32 block_height, u32 block_depth, u32 stride, bool native_tiling) {
-    // Native GOBs exchange bits 5 and 6; deposit them directly instead of swapping each element.
+                 u32 block_height, u32 block_depth, u32 stride, bool native_tiling,
+                 std::span<u8> owned) {
     static constexpr u32 x_bits = NativeGobOffset(SWIZZLE_X_BITS, NATIVE_MASKS);
     static constexpr u32 y_bits = NativeGobOffset(SWIZZLE_Y_BITS, NATIVE_MASKS);
-    // The origin of the transformation can be configured here, leave it as zero as the current API
-    // doesn't expose it.
     static constexpr u32 origin_x = 0;
     static constexpr u32 origin_y = 0;
     static constexpr u32 origin_z = 0;
 
-    // We can configure here a custom pitch
-    // As it's not exposed 'width * BYTES_PER_PIXEL' will be the expected pitch.
     const u32 pitch = width * BYTES_PER_PIXEL;
 
     const u32 gobs_in_x = Common::DivCeilLog2(stride, GOB_SIZE_X_SHIFT);
@@ -70,13 +81,50 @@ void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32
     const u32 block_depth_mask = (1U << block_depth) - 1;
     const u32 x_shift = GOB_SIZE_SHIFT + block_height + block_depth;
 
-    // Both swizzle masks and the native GOB twist only touch bits 4 and up of the byte offset, so
-    // a 16-byte run that starts on a 16-byte boundary in one layout stays one 16-byte run in the
-    // other. Copy whole chunks instead of one pixel at a time: a 4-bytes-per-pixel tile drops from
-    // four offset computations and four 4-byte copies to one of each per 16 bytes.
     constexpr u32 CHUNK_BYTES = 16;
     constexpr bool CAN_CHUNK = BYTES_PER_PIXEL <= CHUNK_BYTES && CHUNK_BYTES % BYTES_PER_PIXEL == 0;
     constexpr u32 CHUNK_COLUMNS = CAN_CHUNK ? CHUNK_BYTES / BYTES_PER_PIXEL : 1;
+
+    if constexpr (TO_LINEAR && CAN_CHUNK) {
+        if ((pitch & 15U) == 0) {
+            const auto& unit_offsets =
+                (NATIVE_MASKS || native_tiling) ? NATIVE_GOB_UNIT_OFFSETS : LEGACY_GOB_UNIT_OFFSETS;
+            const u32 total_units = pitch >> 4;
+            const u32 gobs_wide = Common::DivCeil(total_units, 4U);
+            const u32 gobs_high = Common::DivCeilLog2(height, GOB_SIZE_Y_SHIFT);
+            const u32 block_gobs = 1U << block_height;
+            for (u32 slice = 0; slice < depth; ++slice) {
+                const u32 offset_z =
+                    (slice >> block_depth) * slice_size +
+                    ((slice & block_depth_mask) << (GOB_SIZE_SHIFT + block_height));
+                const u32 slice_linear = slice * pitch * height;
+                for (u32 block_y = 0; block_y * block_gobs < gobs_high; ++block_y) {
+                    const u32 gob_rows = (std::min)(block_gobs, gobs_high - block_y * block_gobs);
+                    for (u32 gob_x = 0; gob_x < gobs_wide; ++gob_x) {
+                        const u32 units = (std::min)(4U, total_units - gob_x * 4);
+                        u32 gob_offset = offset_z + block_y * block_size + (gob_x << x_shift);
+                        for (u32 gob_y = 0; gob_y < gob_rows; ++gob_y, gob_offset += GOB_SIZE) {
+                            const u32 first_line = (block_y * block_gobs + gob_y) * GOB_SIZE_Y;
+                            const u32 lines = (std::min)(GOB_SIZE_Y, height - first_line);
+                            for (u32 row = 0; row < lines; ++row) {
+                                const u32* const row_offsets = &unit_offsets[row * 4];
+                                const u8* const src =
+                                    &input[slice_linear + (first_line + row) * pitch + gob_x * 64];
+                                for (u32 unit = 0; unit < units; ++unit) {
+                                    const u32 offset = gob_offset + row_offsets[unit];
+                                    std::memcpy(&output[offset], src + unit * 16, 16);
+                                    if (!owned.empty()) {
+                                        std::memset(&owned[offset], 1, 16);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
 
     for (u32 slice = 0; slice < depth; ++slice) {
         const u32 z = slice + origin_z;
@@ -110,8 +158,11 @@ void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32
                     u8* const dst = &output[TO_LINEAR ? swizzled_offset : unswizzled_offset];
                     const u8* const src = &input[TO_LINEAR ? unswizzled_offset : swizzled_offset];
                     std::memcpy(dst, src, CHUNK_BYTES);
-                    // The same advance CHUNK_COLUMNS pixel steps make: the masked add carries
-                    // through the permuted bits like the per-pixel increments do.
+                    if constexpr (TO_LINEAR) {
+                        if (!owned.empty()) {
+                            std::memset(&owned[swizzled_offset], 1, CHUNK_BYTES);
+                        }
+                    }
                     incrpdep<x_bits, CHUNK_BYTES>(swizzled_x);
                 }
             }
@@ -131,6 +182,11 @@ void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32
                 const u8* const src = &input[TO_LINEAR ? unswizzled_offset : swizzled_offset];
 
                 std::memcpy(dst, src, BYTES_PER_PIXEL);
+                if constexpr (TO_LINEAR) {
+                    if (!owned.empty()) {
+                        std::memset(&owned[swizzled_offset], 1, BYTES_PER_PIXEL);
+                    }
+                }
             }
         }
     }
@@ -139,13 +195,8 @@ void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32
 template <bool TO_LINEAR, u32 BYTES_PER_PIXEL>
 void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32 height,
                         u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 num_lines,
-                        u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling) {
-    // The origin of the transformation can be configured here, leave it as zero as the current API
-    // doesn't expose it.
-    static constexpr u32 origin_z = 0;
-
-    // We can configure here a custom pitch
-    // As it's not exposed 'width * BYTES_PER_PIXEL' will be the expected pitch.
+                        u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling,
+                        u32 base_offset, bool reverse_linear_rows, u32 origin_z) {
     const u32 pitch = pitch_linear;
     const u32 stride = Common::AlignUpLog2(width * BYTES_PER_PIXEL, GOB_SIZE_X_SHIFT);
 
@@ -160,37 +211,54 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
 
     u32 unprocessed_lines = num_lines;
     u32 extent_y = (std::min)(num_lines, height - origin_y);
+    constexpr u32 chunk_bytes = 16;
+    constexpr bool can_chunk = BYTES_PER_PIXEL < chunk_bytes && chunk_bytes % BYTES_PER_PIXEL == 0;
+    u32 chunk_begin = 0;
+    u32 chunk_end = 0;
+    if constexpr (can_chunk) {
+        constexpr u32 chunk_columns = chunk_bytes / BYTES_PER_PIXEL;
+        const u32 misalignment = origin_x % chunk_columns;
+        chunk_begin = (std::min)(extent_x, (chunk_columns - misalignment) % chunk_columns);
+        chunk_end = extent_x - (extent_x - chunk_begin) % chunk_columns;
+    }
 
-    for (u32 slice = 0; slice < depth; ++slice) {
-        const u32 z = slice + origin_z;
+    for (u32 z = origin_z; z < depth; ++z) {
         const u32 offset_z = (z >> block_depth) * slice_size +
                              ((z & block_depth_mask) << (GOB_SIZE_SHIFT + block_height));
         const u32 lines_in_y = (std::min)(unprocessed_lines, extent_y);
         for (u32 line = 0; line < lines_in_y; ++line) {
             const u32 y = line + origin_y;
             const u32 swizzled_y = pdep<SWIZZLE_Y_BITS>(y);
+            const u32 linear_row = reverse_linear_rows ? unprocessed_lines - line - 1
+                                                        : (z - origin_z) * height + line;
 
             const u32 block_y = y >> GOB_SIZE_Y_SHIFT;
             const u32 offset_y = (block_y >> block_height) * block_size +
-                                 ((block_y & block_height_mask) << GOB_SIZE_SHIFT);
+                                  ((block_y & block_height_mask) << GOB_SIZE_SHIFT);
 
             u32 swizzled_x = pdep<SWIZZLE_X_BITS>(origin_x * BYTES_PER_PIXEL);
-            for (u32 column = 0; column < extent_x;
-                 ++column, incrpdep<SWIZZLE_X_BITS, BYTES_PER_PIXEL>(swizzled_x)) {
-                const u32 x = (column + origin_x) * BYTES_PER_PIXEL;
-                const u32 offset_x = (x >> GOB_SIZE_X_SHIFT) << x_shift;
+            u32 column = 0;
+            const auto copy_until = [&]<u32 copy_bytes>(u32 end) {
+                for (; column < end; column += copy_bytes / BYTES_PER_PIXEL,
+                                     incrpdep<SWIZZLE_X_BITS, copy_bytes>(swizzled_x)) {
+                    const u32 x = (column + origin_x) * BYTES_PER_PIXEL;
+                    const u32 offset_x = (x >> GOB_SIZE_X_SHIFT) << x_shift;
+                    const u32 swizzled_offset = NativeGobOffset(
+                        offset_z + offset_y + offset_x + (swizzled_x | swizzled_y), native_tiling);
+                    const u32 tiled_offset = swizzled_offset - base_offset;
+                    const size_t linear_offset =
+                        static_cast<size_t>(linear_row) * pitch + column * BYTES_PER_PIXEL;
 
-                const u32 base_swizzled_offset = offset_z + offset_y + offset_x;
-                const u32 swizzled_offset = NativeGobOffset(base_swizzled_offset + (swizzled_x | swizzled_y), native_tiling);
-
-                const u32 unswizzled_offset =
-                    slice * pitch * height + line * pitch + column * BYTES_PER_PIXEL;
-
-                u8* const dst = &output[TO_LINEAR ? swizzled_offset : unswizzled_offset];
-                const u8* const src = &input[TO_LINEAR ? unswizzled_offset : swizzled_offset];
-
-                std::memcpy(dst, src, BYTES_PER_PIXEL);
+                    u8* const dst = &output[TO_LINEAR ? tiled_offset : linear_offset];
+                    const u8* const src = &input[TO_LINEAR ? linear_offset : tiled_offset];
+                    std::memcpy(dst, src, copy_bytes);
+                }
+            };
+            if constexpr (can_chunk) {
+                copy_until.template operator()<BYTES_PER_PIXEL>(chunk_begin);
+                copy_until.template operator()<chunk_bytes>(chunk_end);
             }
+            copy_until.template operator()<BYTES_PER_PIXEL>(extent_x);
         }
         unprocessed_lines -= lines_in_y;
         if (unprocessed_lines == 0) {
@@ -201,17 +269,18 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
 
 template <bool TO_LINEAR>
 void Swizzle(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel, u32 width,
-             u32 height, u32 depth, u32 block_height, u32 block_depth, u32 stride_alignment, bool native_tiling) {
+             u32 height, u32 depth, u32 block_height, u32 block_depth, u32 stride_alignment, bool native_tiling,
+             std::span<u8> owned) {
     static constexpr bool native_masks = true;
     switch (bytes_per_pixel) {
 #define BPP_CASE(x)                                                                                \
     case x:                                                                                        \
         if (native_tiling && native_masks) {                                                        \
             return SwizzleImpl<TO_LINEAR, x, true>(output, input, width, height, depth, block_height, \
-                                                    block_depth, stride_alignment, true);           \
+                                                    block_depth, stride_alignment, true, owned);    \
         }                                                                                          \
         return SwizzleImpl<TO_LINEAR, x>(output, input, width, height, depth, block_height,        \
-                                         block_depth, stride_alignment, native_tiling);
+                                         block_depth, stride_alignment, native_tiling, owned);
         BPP_CASE(1)
         BPP_CASE(2)
         BPP_CASE(3)
@@ -227,7 +296,7 @@ void Swizzle(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixe
     }
 }
 
-} // Anonymous namespace
+}
 
 void UnswizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
                       u32 width, u32 height, u32 depth, u32 block_height, u32 block_depth,
@@ -237,29 +306,31 @@ void UnswizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes
     width = (width * bytes_per_pixel) >> new_bpp;
     bytes_per_pixel = 1U << new_bpp;
     Swizzle<false>(output, input, bytes_per_pixel, width, height, depth, block_height, block_depth,
-                   stride, native_tiling);
+                   stride, native_tiling, {});
 }
 
 void SwizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel, u32 width,
                     u32 height, u32 depth, u32 block_height, u32 block_depth,
-                    u32 stride_alignment, bool native_tiling) {
+                    u32 stride_alignment, bool native_tiling, std::span<u8> owned) {
     const u32 stride = Common::AlignUpLog2(width, stride_alignment) * bytes_per_pixel;
     const u32 new_bpp = (std::min)(4U, static_cast<u32>(std::countr_zero(width * bytes_per_pixel)));
     width = (width * bytes_per_pixel) >> new_bpp;
     bytes_per_pixel = 1U << new_bpp;
     Swizzle<true>(output, input, bytes_per_pixel, width, height, depth, block_height, block_depth,
-                  stride, native_tiling);
+                  stride, native_tiling, owned);
 }
 
 void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel, u32 width,
                     u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 extent_y,
-                    u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling) {
+                    u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling,
+                    u32 base_offset, bool reverse_linear_rows, u32 origin_z) {
     switch (bytes_per_pixel) {
 #define BPP_CASE(x)                                                                                \
     case x:                                                                                        \
         return SwizzleSubrectImpl<true, x>(output, input, width, height, depth, origin_x,          \
                                            origin_y, extent_x, extent_y, block_height,             \
-                                           block_depth, pitch_linear, native_tiling);
+                                           block_depth, pitch_linear, native_tiling, base_offset, \
+                                           reverse_linear_rows, origin_z);
         BPP_CASE(1)
         BPP_CASE(2)
         BPP_CASE(3)
@@ -277,13 +348,15 @@ void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_p
 
 void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
                       u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x,
-                      u32 extent_y, u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling) {
+                      u32 extent_y, u32 block_height, u32 block_depth, u32 pitch_linear,
+                      bool native_tiling, u32 base_offset, bool reverse_linear_rows, u32 origin_z) {
     switch (bytes_per_pixel) {
 #define BPP_CASE(x)                                                                                \
     case x:                                                                                        \
         return SwizzleSubrectImpl<false, x>(output, input, width, height, depth, origin_x,         \
                                             origin_y, extent_x, extent_y, block_height,            \
-                                            block_depth, pitch_linear, native_tiling);
+                                            block_depth, pitch_linear, native_tiling,              \
+                                            base_offset, reverse_linear_rows, origin_z);
         BPP_CASE(1)
         BPP_CASE(2)
         BPP_CASE(3)
@@ -325,4 +398,4 @@ u64 GetGOBOffset(u32 width, u32 height, u32 dst_x, u32 dst_y, u32 block_height,
     return base + (relative_y / GOB_SIZE_Y) * GOB_SIZE;
 }
 
-} // namespace Tegra::Texture
+}

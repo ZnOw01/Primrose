@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <QFont>
@@ -15,40 +17,56 @@
 #include <QWidget>
 
 #include "common/common_types.h"
+#include "yuzu/render/perf_overlay_layout.h"
 #include "yuzu/render/perf_sampler.h"
 
-namespace VideoCore {
-class ShaderNotify;
-}
 namespace Core {
 struct PerfStatsResults;
+class System;
 }
 
-class MainWindow;
+class QImage;
 class QPainter;
 class QWindow;
 class PerformanceOverlaySurface;
 
-/// Frame pacing, host GPU load and host thread load over the running game. Frame times come
-/// from PerfStats; threads and GPU load from a PerfSampler while the overlay is shown.
+enum class PerfOverlayPosition : u8 {
+    TopLeft = 0,
+    TopRight = 1,
+    BottomLeft = 2,
+    BottomRight = 3,
+};
+
+struct PerfOverlayOptions {
+    std::string layout = std::string{PerfOverlayDefaultLayout};
+    PerfOverlayPosition position = PerfOverlayPosition::TopLeft;
+};
+
 class PerformanceOverlay : public QWidget {
     Q_OBJECT
 
 public:
-    /// On Wayland, where a top-level window cannot place itself, the overlay is drawn in a child
-    /// window of the top-level holding `render_window` (a subsurface over the game) instead of
-    /// a tool window that follows the main window.
-    explicit PerformanceOverlay(MainWindow* parent, QWidget* render_window);
+    using OptionsProvider = std::function<PerfOverlayOptions()>;
+
+    explicit PerformanceOverlay(Core::System& system, QWidget* parent = nullptr,
+                                QWidget* render_window = nullptr);
     ~PerformanceOverlay() override;
 
     void setVisible(bool visible) override;
+    void resetPosition();
+    QRect VisibleGeometry() const;
+    void updateStats(const Core::PerfStatsResults& results);
+    QImage RenderImage(const Core::PerfStatsResults& results);
 
-    /// Draws the panel; shared by the widget and the Wayland child window.
+    void SetOptions(PerfOverlayOptions options);
+    void SetOptionsProvider(OptionsProvider provider);
+
     void Paint(QPainter& p, const QSize& size);
     void DragStart(const QPoint& local);
     void DragMove(const QPoint& local, const QPoint& global);
 
 protected:
+    bool event(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
@@ -69,22 +87,24 @@ private:
         int hitches = 0;
     };
 
-    void resetPosition(const QPoint& pos);
-    void updateStats(const Core::PerfStatsResults& results, const VideoCore::ShaderNotify& shaders);
     void Tick();
     void SetActive(bool active);
-    /// Wayland: keeps the child window on the render window's top-level at m_offset.
     void PlaceSurface();
-    /// Whether the game's render surface is on screen (so a new subsurface goes above it).
     bool RenderSurfaceShown() const;
     QString Limiter() const;
-    /// The limiter verdict wrapped to `width`.
     QStringList LimiterLines(int width) const;
-    /// Thread rows to draw, and how many busy ones did not fit.
     std::vector<PerfThreadGroup> ShownThreads(int& hidden) const;
     int ThreadColumns(size_t rows) const;
+    bool HasCpuSpec() const;
+    bool HasGpuSpec() const;
+    bool HasTemps() const;
+    int SectionHeight(PerfOverlayItem item, bool reserve_missing = false) const;
+    int ContentHeight(bool reserve_missing = false) const;
+    void SyncPanelSize();
+    QPoint CornerOffset() const;
+    void UpdatePosition();
 
-    MainWindow* m_mainWindow = nullptr;
+    Core::System& m_system;
     bool m_embedded = false;
     QPointer<QWidget> m_renderWindow;
     QPointer<PerformanceOverlaySurface> m_surface;
@@ -100,8 +120,15 @@ private:
     QFont m_bold;
     QFont m_big;
 
-    // Refreshed every tick
-    std::vector<double> m_graph_ms; ///< the last 300 frame intervals
+    PerfOverlayOptions m_options;
+    OptionsProvider m_options_provider;
+    std::vector<PerfOverlayEntry> m_layout;
+    QString m_gpu_name;
+    int m_panel_height = 0;
+    PerfOverlayPosition m_position = PerfOverlayPosition::TopLeft;
+    bool m_dragged = false;
+
+    std::vector<double> m_graph_ms;
     FrameStats m_frames;
     PerfHostSnapshot m_host;
     std::optional<u64> m_vram_used;

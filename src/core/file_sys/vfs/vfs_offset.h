@@ -9,10 +9,6 @@
 
 namespace FileSys {
 
-// An implementation of VfsFile that wraps around another VfsFile at a certain offset.
-// Similar to seeking to an offset.
-// If the file is writable, operations that would write past the end of the offset file will expand
-// the size of this wrapper.
 class OffsetVfsFile : public VfsFile {
 public:
     OffsetVfsFile(VirtualFile file, std::size_t size, std::size_t offset = 0,
@@ -37,6 +33,10 @@ public:
 
     std::size_t GetOffset() const;
 
+    bool SupportsConcurrentReads() const override {
+        return file->SupportsConcurrentReads();
+    }
+
 private:
     std::size_t TrimToFit(std::size_t r_size, std::size_t r_offset) const;
 
@@ -46,4 +46,4 @@ private:
     std::string name;
 };
 
-} // namespace FileSys
+}

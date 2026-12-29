@@ -73,6 +73,10 @@ public:
         return true;
     }
 
+    bool SupportsConcurrentReads() const override {
+        return true;
+    }
+
 private:
     u8 value;
     std::size_t size;
@@ -80,4 +84,4 @@ private:
     VirtualDir parent;
 };
 
-} // namespace FileSys
+}

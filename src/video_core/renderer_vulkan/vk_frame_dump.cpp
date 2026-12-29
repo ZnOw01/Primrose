@@ -38,9 +38,7 @@ namespace {
 using VideoCore::Surface::PixelFormat;
 
 constexpr size_t SIZE_CAP = size_t{2} << 30;
-/// RecordingSampledTextures: a sampled capture is running.
 std::atomic<bool> recording_sampled{};
-/// RecordingWrittenImages: a capture is running.
 std::atomic<bool> recording_capture{};
 constexpr size_t STAGING_BUDGET = size_t{256} << 20;
 
@@ -59,7 +57,6 @@ int Channels(const u8* pixel, int count, std::array<float, 4>& out, Convert&& co
     return count;
 }
 
-/// Unsigned float with a 5-bit exponent, as in half, B10G11R11 and friends.
 float PackedFloat(u32 bits, int mantissa_bits) {
     const u32 exponent = bits >> mantissa_bits;
     const u32 mantissa = bits & ((1U << mantissa_bits) - 1);
@@ -91,7 +88,6 @@ float Identity(float value) {
     return value;
 }
 
-/// Returns the number of channels, or 0 when the format has no preview.
 int DecodePixel(PixelFormat format, const u8* pixel, std::array<float, 4>& out) {
     out = {0.0f, 0.0f, 0.0f, 1.0f};
     switch (format) {
@@ -156,7 +152,6 @@ bool IsFloat(PixelFormat format) {
     }
 }
 
-/// Float targets hold linear values, so the preview encodes them to sRGB; UNORM bytes are kept.
 u8 PreviewByte(float value, bool encode) {
     if (!(value > 0.0f)) {
         return 0;
@@ -191,6 +186,102 @@ std::string JsonArray(std::span<T> values) {
     return out + "]";
 }
 
+template <typename Decoder>
+FrameDumpPreview PreviewPixels(u32 width, u32 rows, u32 bytes_per_pixel, bool encode,
+                               std::span<const u8> data, Decoder&& decode, u32 max_side = 0) {
+    FrameDumpPreview preview;
+    const size_t pixels = size_t{width} * rows;
+    if (pixels == 0 || bytes_per_pixel == 0 || data.size() < pixels * bytes_per_pixel) {
+        return preview;
+    }
+    std::array<float, 4> pixel;
+    const int channels = decode(data.data(), pixel);
+    if (channels == 0) {
+        return preview;
+    }
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    std::array<double, 4> lo{inf, inf, inf, inf};
+    std::array<double, 4> hi{-inf, -inf, -inf, -inf};
+    std::array<double, 4> sum{};
+    std::array<u64, 4> nans{};
+    std::array<u64, 4> infs{};
+    std::vector<u8> rgb(pixels * 3);
+    for (size_t index = 0; index < pixels; ++index) {
+        decode(data.data() + index * bytes_per_pixel, pixel);
+        bool finite = true;
+        for (int c = 0; c < channels; ++c) {
+            const double value = pixel[c];
+            if (std::isnan(value)) {
+                ++nans[c];
+                finite = false;
+            } else if (std::isinf(value)) {
+                ++infs[c];
+                finite = false;
+            } else {
+                lo[c] = std::min(lo[c], value);
+                hi[c] = std::max(hi[c], value);
+                sum[c] += value;
+            }
+        }
+        u8* const out = &rgb[index * 3];
+        if (!finite) {
+            out[0] = 255;
+            out[1] = 0;
+            out[2] = 255;
+            continue;
+        }
+        for (int c = 0; c < 3; ++c) {
+            out[c] = PreviewByte(pixel[channels == 1 ? 0 : c], encode);
+        }
+    }
+    std::array<double, 4> mean{};
+    for (int c = 0; c < channels; ++c) {
+        const u64 finite_count = pixels - nans[c] - infs[c];
+        mean[c] = finite_count != 0 ? sum[c] / static_cast<double>(finite_count) : inf;
+    }
+    const auto first = [channels](const auto& values) {
+        return std::span(values.data(), static_cast<size_t>(channels));
+    };
+    preview.stats = fmt::format(R"(,"min":{},"max":{},"mean":{},"nan":{},"inf":{})",
+                                JsonArray(first(lo)), JsonArray(first(hi)), JsonArray(first(mean)),
+                                JsonArray(first(nans)), JsonArray(first(infs)));
+    if (max_side != 0 && std::max(width, rows) > max_side) {
+        const u32 largest = std::max(width, rows);
+        const u32 scaled_width =
+            std::max<u32>(1, static_cast<u32>(static_cast<u64>(width) * max_side / largest));
+        const u32 scaled_rows =
+            std::max<u32>(1, static_cast<u32>(static_cast<u64>(rows) * max_side / largest));
+        std::vector<u8> scaled(static_cast<size_t>(scaled_width) * scaled_rows * 3);
+        for (u32 y = 0; y < scaled_rows; ++y) {
+            const u32 source_y = static_cast<u32>(static_cast<u64>(y) * rows / scaled_rows);
+            for (u32 x = 0; x < scaled_width; ++x) {
+                const u32 source_x = static_cast<u32>(static_cast<u64>(x) * width / scaled_width);
+                const u8* const source =
+                    &rgb[(static_cast<size_t>(source_y) * width + source_x) * 3];
+                u8* const dest = &scaled[(static_cast<size_t>(y) * scaled_width + x) * 3];
+                dest[0] = source[0];
+                dest[1] = source[1];
+                dest[2] = source[2];
+            }
+        }
+        rgb = std::move(scaled);
+        width = scaled_width;
+        rows = scaled_rows;
+    }
+    const int ok = stbi_write_png_to_func(
+        [](void* context, void* bytes, int size) {
+            auto* const out = static_cast<std::vector<u8>*>(context);
+            const auto* const begin = static_cast<const u8*>(bytes);
+            out->insert(out->end(), begin, begin + size);
+        },
+        &preview.png, static_cast<int>(width), static_cast<int>(rows), 3, rgb.data(),
+        static_cast<int>(width * 3));
+    if (ok == 0) {
+        preview.png.clear();
+    }
+    return preview;
+}
+
 std::string_view FilterName(VkFilter filter) {
     return filter == VK_FILTER_NEAREST  ? "nearest"
            : filter == VK_FILTER_LINEAR ? "linear"
@@ -214,7 +305,6 @@ std::string_view WrapName(VkSamplerAddressMode mode) {
     }
 }
 
-/// The host sampler state and the raw guest TSC words it came from.
 std::string SamplerJson(const Sampler* sampler) {
     if (!sampler) {
         return {};
@@ -240,7 +330,50 @@ std::string SamplerJson(const Sampler* sampler) {
         tsc);
 }
 
-} // Anonymous namespace
+}
+
+FrameDumpPreview MakeFrameDumpPreview(PixelFormat format, u32 width, u32 height,
+                                      std::span<const u8> data, u32 max_side) {
+    if (VideoCore::Surface::DefaultBlockWidth(format) != 1 ||
+        VideoCore::Surface::DefaultBlockHeight(format) != 1) {
+        return {};
+    }
+    return PreviewPixels(width, height, VideoCore::Surface::BytesPerBlock(format), IsFloat(format),
+                         data,
+                         [format](const u8* texel, std::array<float, 4>& out) {
+                             return DecodePixel(format, texel, out);
+                         },
+                         max_side);
+}
+
+FrameDumpPreview MakeFrameDumpDepthPreview(u32 depth_encoding, u32 width, u32 height,
+                                           std::span<const u8> data, u32 max_side) {
+    const u32 bytes = depth_encoding == 1 ? 2 : depth_encoding == 4 ? 1 : 4;
+    if (depth_encoding == 0 || depth_encoding > 4) {
+        return {};
+    }
+    return PreviewPixels(width, height, bytes, false, data,
+                         [depth_encoding](const u8* texel, std::array<float, 4>& out) {
+                             switch (depth_encoding) {
+                             case 1:
+                                 out = {Unorm16(Load<u16>(texel, 0)), 0.0f, 0.0f, 1.0f};
+                                 break;
+                             case 2:
+                                 out = {static_cast<float>(Load<u32>(texel, 0) & 0xffffff) /
+                                            16777215.0f,
+                                        0.0f, 0.0f, 1.0f};
+                                 break;
+                             case 3:
+                                 out = {Load<float>(texel, 0), 0.0f, 0.0f, 1.0f};
+                                 break;
+                             default:
+                                 out = {static_cast<float>(texel[0]) / 255.0f, 0.0f, 0.0f, 1.0f};
+                                 break;
+                             }
+                             return 1;
+                         },
+                         max_side);
+}
 
 FrameDump::FrameDump(const Device& device_, MemoryAllocator& memory_allocator_,
                      Scheduler& scheduler_)
@@ -254,7 +387,6 @@ FrameDump::FrameDump(const Device& device_, MemoryAllocator& memory_allocator_,
     start = std::chrono::steady_clock::now();
     const char* const at = std::getenv("EDEN_NX2_FRAME_DUMP_AT");
     const std::string_view value = at ? at : "60";
-    // "file" captures once <dir>/capture.now exists, so a frame can be picked while playing.
     schedule.Configure(value, directory / "capture.now",
                        sampled_value && *sampled_value != '\0' && *sampled_value != '0');
     LOG_INFO(Render_Vulkan, "Frame dump armed: dir={} at={}",
@@ -278,14 +410,19 @@ void FrameDump::StopWriter() {
     stop_writer = false;
 }
 
-void FrameDump::Arm(std::filesystem::path directory_, bool sampled, bool buffers, u64 id,
-                    size_t sampled_max_bytes_, std::vector<u32> sampled_tics_) {
-    if (!schedule.Arm(sampled, buffers, id)) {
-        VideoCore::Nx2Debug::FinishCapture(id, {.error = "another capture is in progress"});
+void FrameDump::Arm(std::filesystem::path directory_, bool sampled, bool buffers, u64 ticket,
+                    size_t sampled_max_bytes_, std::vector<u32> sampled_tics_,
+                    bool previews_only_, u32 preview_max_) {
+    AbortCanceledCapture();
+    if (schedule.Capturing()) {
+        VideoCore::Nx2Debug::FinishCapture(ticket, {.error = "another capture is in progress"});
         return;
     }
     StopWriter();
+    static_cast<void>(schedule.Arm(sampled, buffers, ticket));
     directory = std::move(directory_);
+    previews_only = previews_only_;
+    preview_max = preview_max_;
     sampled_max_bytes = sampled_max_bytes_;
     sampled_tics = std::move(sampled_tics_);
     truncated = false;
@@ -325,7 +462,6 @@ std::optional<FrameDump::Target> FrameDump::MakeTarget(ImageView& view, u32 slot
     }
     DepthEncoding depth_encoding = DepthEncoding::None;
     if (stencil) {
-        // The stencil aspect copies as one byte a pixel, whatever the depth part is.
         switch (
             MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, info.format).format) {
         case VK_FORMAT_D16_UNORM_S8_UINT:
@@ -338,7 +474,6 @@ std::optional<FrameDump::Target> FrameDump::MakeTarget(ImageView& view, u32 slot
             return std::nullopt;
         }
     } else if (type != SurfaceType::ColorTexture) {
-        // The depth aspect copies in the host format's layout, which may differ from the guest's.
         switch (
             MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, info.format).format) {
         case VK_FORMAT_D16_UNORM:
@@ -439,7 +574,6 @@ bool FrameDump::BeginPass(const void* framebuffer, std::span<ImageView* const> c
             pass_targets.push_back(*target);
         }
     }
-    // The depth-stencil attachment as rt8 (depth) and rt9 (stencil), at the end of the pass.
     if (depth_stencil) {
         if (const auto target = MakeTarget(*depth_stencil, 8)) {
             pass_targets.push_back(*target);
@@ -484,7 +618,7 @@ std::optional<std::pair<GPUVAddr, u32>> SampledKey(const FrameDump::Sampled& tex
                                           (static_cast<u32>(texture.view->range.base.level) << 8) |
                                           static_cast<u32>(texture.view->range.base.layer)};
 }
-} // Anonymous namespace
+}
 
 bool FrameDump::RecordSampled(const Sampled& texture, u32 index, std::string name,
                               std::string tags) {
@@ -617,8 +751,6 @@ bool FrameDump::NoteBuffers(bool compute, std::span<const u64> shader_hashes,
         const size_t program = compute ? 0 : buffer.stage + 1;
         const u64 shader = program < shader_hashes.size() ? shader_hashes[program] : 0;
         const bool from_host = buffer.guest.empty();
-        // Guest-read buffers are recorded again whenever their bytes change between draws, so
-        // per-draw constants (inline cbuf writes) show the value each draw saw.
         const u64 contents =
             from_host ? 0
                       : Common::CityHash64(reinterpret_cast<const char*>(buffer.guest.data()),
@@ -992,8 +1124,8 @@ void FrameDump::WriterLoop() {
                      job.tags, written_bytes >> 20, Common::FS::PathToUTF8String(directory),
                      job.truncated ? fmt::format(" (stopped at the {} GiB cap)", SIZE_CAP >> 30)
                                    : "");
-            if (const u64 id = schedule.CaptureId(); id != 0) {
-                VideoCore::Nx2Debug::FinishCapture(id, {});
+            if (job.ticket != 0) {
+                VideoCore::Nx2Debug::FinishCapture(job.ticket, {});
             }
             continue;
         }
@@ -1011,89 +1143,41 @@ void FrameDump::WriterLoop() {
 void FrameDump::Write(const Job& job) {
     const Target& target = job.target;
     const u32 bytes_per_pixel = TexelBytes(target);
-    const size_t pixels = size_t{target.width} * target.height * target.depth;
     const std::span<const u8> data = job.data;
-    WriteFile(job.name + ".raw.zst",
-              Common::Compression::CompressDataZSTDDefault(data.data(), data.size()));
+    std::string raw{"null"};
+    if (!previews_only) {
+        WriteFile(job.name + ".raw.zst",
+                  Common::Compression::CompressDataZSTDDefault(data.data(), data.size()));
+        raw = fmt::format("\"{}.raw.zst\"", job.name);
+    }
     ++images;
 
-    std::array<float, 4> pixel;
-    const int channels = target.host_blocks ? 0 : Decode(target, data.data(), pixel);
-    std::string stats;
-    std::string png{"null"};
-    if (channels != 0) {
-        constexpr double inf = std::numeric_limits<double>::infinity();
-        std::array<double, 4> lo{inf, inf, inf, inf};
-        std::array<double, 4> hi{-inf, -inf, -inf, -inf};
-        std::array<double, 4> sum{};
-        std::array<u64, 4> nans{};
-        std::array<u64, 4> infs{};
-        const bool encode = target.depth_encoding == DepthEncoding::None && IsFloat(target.format);
-        std::vector<u8> rgb(pixels * 3);
-        for (size_t index = 0; index < pixels; ++index) {
-            Decode(target, data.data() + index * bytes_per_pixel, pixel);
-            bool finite = true;
-            for (int c = 0; c < channels; ++c) {
-                const double value = pixel[c];
-                if (std::isnan(value)) {
-                    ++nans[c];
-                    finite = false;
-                } else if (std::isinf(value)) {
-                    ++infs[c];
-                    finite = false;
-                } else {
-                    lo[c] = std::min(lo[c], value);
-                    hi[c] = std::max(hi[c], value);
-                    sum[c] += value;
-                }
-            }
-            u8* const out = &rgb[index * 3];
-            if (!finite) {
-                out[0] = 255;
-                out[1] = 0;
-                out[2] = 255;
-                continue;
-            }
-            for (int c = 0; c < 3; ++c) {
-                out[c] = PreviewByte(pixel[channels == 1 ? 0 : c], encode);
-            }
-        }
-        std::array<double, 4> mean{};
-        for (int c = 0; c < channels; ++c) {
-            const u64 finite_count = pixels - nans[c] - infs[c];
-            mean[c] = finite_count != 0 ? sum[c] / static_cast<double>(finite_count) : inf;
-        }
-        const auto first = [channels](const auto& values) {
-            return std::span(values.data(), static_cast<size_t>(channels));
-        };
-        stats = fmt::format(R"(,"min":{},"max":{},"mean":{},"nan":{},"inf":{})",
-                            JsonArray(first(lo)), JsonArray(first(hi)), JsonArray(first(mean)),
-                            JsonArray(first(nans)), JsonArray(first(infs)));
-        std::vector<u8> encoded;
-        const int ok = stbi_write_png_to_func(
-            [](void* context, void* bytes, int size) {
-                auto* const out = static_cast<std::vector<u8>*>(context);
-                const auto* const begin = static_cast<const u8*>(bytes);
-                out->insert(out->end(), begin, begin + size);
+    FrameDumpPreview preview;
+    if (!target.host_blocks) {
+        preview = PreviewPixels(
+            target.width, target.height * target.depth, bytes_per_pixel,
+            target.depth_encoding == DepthEncoding::None && IsFloat(target.format), data,
+            [&target](const u8* texel, std::array<float, 4>& out) {
+                return Decode(target, texel, out);
             },
-            &encoded, static_cast<int>(target.width),
-            static_cast<int>(target.height * target.depth), 3, rgb.data(),
-            static_cast<int>(target.width * 3));
-        if (ok != 0) {
-            WriteFile(job.name + ".png", encoded);
-            png = fmt::format("\"{}.png\"", job.name);
-        }
+            preview_max);
+    }
+    const std::string& stats = preview.stats;
+    std::string png{"null"};
+    if (!preview.png.empty()) {
+        WriteFile(job.name + ".png", preview.png);
+        png = fmt::format("\"{}.png\"", job.name);
     }
     manifest
         << fmt::format(
                R"({{"name":"{}",{},"format":"{}","width":{},"height":{},"depth":{},"level":{},)"
                R"("layer":{},"gpu_addr":"{:#x}","rescaled":{},"depth_encoding":{},)"
                R"("host_image":"{:#x}","view_image":"{:#x}","view_mip_count":{},)"
-               R"("raw":"{}.raw.zst","png":{}{}{}}})",
+               R"("raw":{},"png":{}{}{}}})",
                job.name, job.tags, target.format, target.width, target.height, target.depth,
                target.level, target.layer, target.gpu_addr, target.rescaled,
                static_cast<u32>(target.depth_encoding), std::bit_cast<u64>(target.image),
-               std::bit_cast<u64>(target.view_image), target.view_mip_count, job.name, png, stats,
+               std::bit_cast<u64>(target.view_image), target.view_mip_count, raw, png, stats,
                target.host_blocks ? fmt::format(R"(,"host_format":"{}")", *target.host_blocks)
                                   : std::string{})
         << '\n';
@@ -1118,19 +1202,39 @@ void FrameDump::WriteFile(const std::string& name, std::span<const u8> data) {
     written_bytes += data.size();
 }
 
+void FrameDump::EnqueueSummary(u64 ticket, bool aborted) {
+    EndPass();
+    Drain();
+    Enqueue({.tags = fmt::format(R"("passes":{},"draws":{},"dispatches":{}{})", pass_index, draws,
+                                 dispatches, aborted ? R"(,"aborted":true)" : ""),
+             .summary = true,
+             .truncated = truncated,
+             .ticket = ticket});
+}
+
+void FrameDump::AbortCanceledCapture() {
+    const u64 ticket = schedule.CaptureId();
+    if (ticket == 0 || !schedule.Armed() || VideoCore::Nx2Debug::CaptureLive(ticket)) {
+        return;
+    }
+    const bool capturing = schedule.Capturing();
+    schedule.Abort();
+    LOG_INFO(Render_Vulkan, "Frame dump: capture {} was canceled or its debug session ended{}",
+             ticket, capturing ? ", closing its files" : "");
+    if (capturing) {
+        EnqueueSummary(0, true);
+    }
+}
+
 void FrameDump::TickFrame() {
+    AbortCanceledCapture();
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     switch (schedule.Tick(elapsed)) {
     case FrameDumpSchedule::Step::None:
         return;
     case FrameDumpSchedule::Step::Finish:
-        EndPass();
-        Drain();
-        Enqueue({.tags = fmt::format(R"("passes":{},"draws":{},"dispatches":{})", pass_index, draws,
-                                     dispatches),
-                 .summary = true,
-                 .truncated = truncated});
+        EnqueueSummary(schedule.CaptureId(), false);
         return;
     case FrameDumpSchedule::Step::Start:
         break;
@@ -1175,7 +1279,7 @@ void FrameDumpSchedule::Configure(std::string_view at, std::filesystem::path tri
     }
 }
 
-bool FrameDumpSchedule::Arm(bool sampled_, bool buffers_, u64 id) {
+bool FrameDumpSchedule::Arm(bool sampled_, bool buffers_, u64 ticket) {
     if (capturing) {
         return false;
     }
@@ -1184,7 +1288,7 @@ bool FrameDumpSchedule::Arm(bool sampled_, bool buffers_, u64 id) {
     sampled = sampled_;
     buffers = buffers_;
     trigger_frame = 0;
-    capture_id = id;
+    capture_id = ticket;
     return true;
 }
 
@@ -1227,4 +1331,4 @@ bool RecordingWrittenImages() noexcept {
     return recording_capture.load(std::memory_order_relaxed);
 }
 
-} // namespace Vulkan
+}

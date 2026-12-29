@@ -54,12 +54,12 @@ struct NcaCryptoConfiguration {
     bool is_plaintext_header_available;
     bool is_available_sw_key;
 };
-static_assert(std::is_trivial_v<NcaCryptoConfiguration>);
+static_assert((std::is_trivially_default_constructible_v<NcaCryptoConfiguration> && std::is_trivially_copyable_v<NcaCryptoConfiguration>));
 
 struct NcaCompressionConfiguration {
     GetDecompressorFunction get_decompressor;
 };
-static_assert(std::is_trivial_v<NcaCompressionConfiguration>);
+static_assert((std::is_trivially_default_constructible_v<NcaCompressionConfiguration> && std::is_trivially_copyable_v<NcaCompressionConfiguration>));
 
 constexpr inline s32 KeyAreaEncryptionKeyCount =
     NcaCryptoConfiguration::KeyAreaEncryptionKeyIndexCount *
@@ -102,6 +102,10 @@ public:
 
     Result Initialize(VirtualFile base_storage, const NcaCryptoConfiguration& crypto_cfg,
                       const NcaCompressionConfiguration& compression_cfg);
+
+    bool IsInitialized() const {
+        return m_body_storage != nullptr;
+    }
 
     VirtualFile GetSharedBodyStorage();
     u32 GetMagic() const;
@@ -264,10 +268,8 @@ public:
                                   s32 fs_index, StorageContext* ctx);
 
     Result OpenStorage(VirtualFile* out, NcaFsHeaderReader* out_header_reader, s32 fs_index) {
-        // Create a storage context.
         StorageContext ctx{};
 
-        // Open the storage.
         R_RETURN(OpenStorageWithContext(out, out_header_reader, fs_index, std::addressof(ctx)));
     }
 
@@ -370,4 +372,4 @@ private:
     std::shared_ptr<NcaReader> m_reader;
 };
 
-} // namespace FileSys
+}

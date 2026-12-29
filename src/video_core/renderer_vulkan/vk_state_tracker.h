@@ -20,7 +20,7 @@ namespace Tegra {
 namespace Control {
 struct ChannelState;
 }
-} // namespace Tegra
+}
 
 namespace Vulkan {
 
@@ -78,7 +78,7 @@ enum : u8 {
 };
 static_assert(Last <= (std::numeric_limits<u8>::max)());
 
-} // namespace Dirty
+}
 
 class StateTracker {
     using Maxwell = Tegra::Engines::Maxwell3D::Regs;
@@ -90,6 +90,19 @@ public:
         (*flags) |= invalidation_flags;
         current_topology = INVALID_TOPOLOGY;
         stencil_reset = true;
+        depth_clamp_range_valid = false;
+    }
+
+    bool ChangeDepthClampRange(bool custom, f32 min_depth, f32 max_depth) {
+        if (depth_clamp_range_valid && custom == depth_clamp_range_custom &&
+            (!custom || (min_depth == depth_clamp_min && max_depth == depth_clamp_max))) {
+            return false;
+        }
+        depth_clamp_range_valid = true;
+        depth_clamp_range_custom = custom;
+        depth_clamp_min = min_depth;
+        depth_clamp_max = max_depth;
+        return true;
     }
 
     void InvalidateInputState() {
@@ -303,7 +316,6 @@ public:
 
     void ChangeChannel(Tegra::Control::ChannelState& channel_state);
 
-    /// Stops using the bound channel's flags, for when it goes away.
     void ClearChannel() {
         flags = &default_flags;
     }
@@ -333,6 +345,10 @@ private:
     StencilProperties front{};
     StencilProperties back{};
     bool stencil_reset = false;
+    bool depth_clamp_range_valid = false;
+    bool depth_clamp_range_custom = false;
+    f32 depth_clamp_min{};
+    f32 depth_clamp_max{};
 };
 
-} // namespace Vulkan
+}

@@ -10,6 +10,7 @@
 #include <array>
 
 #include "common/assert.h"
+#include "common/game_ids.h"
 #include "common/literals.h"
 #include "core/hle/kernel/k_address_space_info.h"
 
@@ -32,13 +33,11 @@ constexpr std::array<KAddressSpaceInfo, 13> AddressSpaceInfos{{
    { .bit_width = 36, .address = Size_Invalid, .size = 8_GiB            , .type = KAddressSpaceInfo::Type::Heap,     },
    { .bit_width = 36, .address = Size_Invalid, .size = 6_GiB            , .type = KAddressSpaceInfo::Type::Alias,    },
 #ifdef HAS_NCE
-   // With NCE, we use a 38-bit address space due to memory limitations. This should (safely) truncate ASLR region.
    { .bit_width = 39, .address = 128_MiB     , .size = 256_GiB - 128_MiB, .type = KAddressSpaceInfo::Type::Map39Bit, },
 #else
    { .bit_width = 39, .address = 128_MiB     , .size = 512_GiB - 128_MiB, .type = KAddressSpaceInfo::Type::Map39Bit, },
 #endif
    { .bit_width = 39, .address = Size_Invalid, .size = 64_GiB           , .type = KAddressSpaceInfo::Type::MapSmall  },
-   // Switch 2 titles size their heap from up to 12 GiB of memory, which doesn't fit Switch 1's 8 GiB.
    { .bit_width = 39, .address = Size_Invalid, .size = 16_GiB           , .type = KAddressSpaceInfo::Type::Heap,     },
    { .bit_width = 39, .address = Size_Invalid, .size = 64_GiB           , .type = KAddressSpaceInfo::Type::Alias,    },
    { .bit_width = 39, .address = Size_Invalid, .size = 2_GiB            , .type = KAddressSpaceInfo::Type::Stack,    },
@@ -54,7 +53,7 @@ const KAddressSpaceInfo& GetAddressSpaceInfo(size_t width, KAddressSpaceInfo::Ty
     UNREACHABLE_MSG("Could not find AddressSpaceInfo");
 }
 
-} // namespace
+}
 
 std::size_t KAddressSpaceInfo::GetAddressSpaceStart(size_t width, KAddressSpaceInfo::Type type) {
     return GetAddressSpaceInfo(width, type).address;
@@ -62,12 +61,11 @@ std::size_t KAddressSpaceInfo::GetAddressSpaceStart(size_t width, KAddressSpaceI
 
 std::size_t KAddressSpaceInfo::GetAddressSpaceSize(size_t width, KAddressSpaceInfo::Type type,
                                                u64 program_id) {
-    // Xenoblade Chronicles 2 Nintendo Switch 2 Edition reserves two 60 GiB ranges from its alias
-    // region during startup.
-    if (width == 39 && type == Type::Alias && program_id == 0x0400E95004038001ULL) {
+    if (width == 39 && type == Type::Alias &&
+        program_id == Common::GameIds::XenobladeChronicles2ProgramId) {
         return 128_GiB;
     }
     return GetAddressSpaceInfo(width, type).size;
 }
 
-} // namespace Kernel
+}

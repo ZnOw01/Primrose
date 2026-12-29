@@ -7,24 +7,16 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// This file implements the SSA rewriting algorithm proposed in
-//
-//      Simple and Efficient Construction of Static Single Assignment Form.
-//      Braun M., Buchwald S., Hack S., Leiba R., Mallon C., Zwinkau A. (2013)
-//      In: Jhala R., De Bosschere K. (eds)
-//      Compiler Construction. CC 2013.
-//      Lecture Notes in Computer Science, vol 7791.
-//      Springer, Berlin, Heidelberg
-//
-//      https://link.springer.com/chapter/10.1007/978-3-642-37051-9_6
-//
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <span>
 #include "common/container/unordered_map.h"
 #include <variant>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "shader_recompiler/frontend/ir/basic_block.h"
 #include "shader_recompiler/frontend/ir/opcodes.h"
@@ -57,15 +49,11 @@ struct IndirectBranchVariable {
 };
 
 using Variant = std::variant<IR::Reg, IR::Pred, ZeroFlagTag, SignFlagTag, CarryFlagTag, OverflowFlagTag, GotoVariable, IndirectBranchVariable>;
-// Definitions are copied out as soon as they are read, so the tables need no stable references.
-// Fixed-count variables live in the blocks, like registers: every read walks back through
-// blocks and looks up or writes a definition in each, and node-based maps per variable made
-// those lookups and their allocations a large part of the pass.
-constexpr size_t SSA_ZERO_FLAG = IR::NUM_USER_PREDS;
-constexpr size_t SSA_SIGN_FLAG = IR::NUM_USER_PREDS + 1;
-constexpr size_t SSA_CARRY_FLAG = IR::NUM_USER_PREDS + 2;
-constexpr size_t SSA_OVERFLOW_FLAG = IR::NUM_USER_PREDS + 3;
-constexpr size_t SSA_INDIRECT_BRANCH = IR::NUM_USER_PREDS + 4;
+constexpr size_t SSA_ZERO_FLAG = IR::NUM_SSA_PREDS;
+constexpr size_t SSA_SIGN_FLAG = IR::NUM_SSA_PREDS + 1;
+constexpr size_t SSA_CARRY_FLAG = IR::NUM_SSA_PREDS + 2;
+constexpr size_t SSA_OVERFLOW_FLAG = IR::NUM_SSA_PREDS + 3;
+constexpr size_t SSA_INDIRECT_BRANCH = IR::NUM_SSA_PREDS + 4;
 static_assert(SSA_INDIRECT_BRANCH < IR::Block::NUM_SSA_VALUES);
 
 struct GotoKey {
@@ -172,11 +160,9 @@ struct ReadState {
 
     IR::Block* block{};
     IR::Value result{};
-    /// Phi of a sealed block with several predecessors, null while it is only pending
     IR::Inst* phi{};
     IR::Block* const* pred_it{};
     IR::Block* const* pred_end{};
-    /// Operands of a pending phi, in Pass::pending_operands
     size_t operands_begin{};
     size_t num_operands{};
     Status pc{Status::Start};
@@ -191,8 +177,6 @@ public:
 
     template <typename Type>
     IR::Value ReadVariable(Type variable, IR::Block* root_block) {
-        // Reads walk back through every block until they find a definition, often dozens deep:
-        // reuse one stack instead of growing a new vector on every read.
         auto& stack{read_stack};
         stack.clear();
         stack.emplace_back(nullptr);
@@ -221,13 +205,11 @@ public:
             case Status::Start: {
                 if (IR::Value def{current_def.Def(block, variable)}; !def.IsEmpty()) {
                     if (def == pending_phi) {
-                        // A cycle reached a pending phi: it needs to exist now
                         def = IR::Value{MaterializePhi(PendingFrame(block), undef_opcode)};
                         WriteVariable(variable, block, def);
                     }
                     stack.back().result = def;
                 } else if (!block->IsSsaSealed()) {
-                    // Incomplete CFG
                     IR::Inst* phi{&*block->PrependNewInst(block->begin(), IR::Opcode::Phi)};
                     phi->SetFlags(IR::TypeOf(UndefOpcode(variable)));
 
@@ -235,16 +217,10 @@ public:
                     stack.back().result = IR::Value{&*phi};
                 } else if (const std::span imm_preds = block->ImmPredecessors();
                            imm_preds.size() == 1) {
-                    // Optimize the common case of one predecessor: no phi needed
                     stack.back().pc = Status::SetValue;
                     stack.emplace_back(imm_preds.front());
                     break;
                 } else {
-                    // Break potential cycles with an operandless phi. Most of these phis turn out
-                    // trivial, so it stays pending (pending_phi marks the block) and is only
-                    // created when a cycle reads it or when it merges different values. Nothing
-                    // is inserted at the front of this block until then, so it is created where
-                    // it would have been created right away.
                     WriteVariable(variable, block, pending_phi);
 
                     stack.back().phi = nullptr;
@@ -305,7 +281,6 @@ private:
         throw LogicError("Pending phi without a frame");
     }
 
-    /// Creates the phi of a pending frame with the operands it collected so far
     IR::Inst* MaterializePhi(ReadState& state, IR::Opcode undef_opcode) {
         IR::Block* const block{state.block};
         IR::Inst* const phi{&*block->PrependNewInst(block->begin(), IR::Opcode::Phi)};
@@ -318,8 +293,6 @@ private:
         return phi;
     }
 
-    /// TryRemoveTrivialPhi for a phi nothing has seen yet: no self-references, and nothing to
-    /// remove or reroute when it is trivial
     IR::Value ResolvePendingPhi(ReadState& state, IR::Opcode undef_opcode) {
         IR::Value same;
         for (size_t i = 0; i < state.num_operands; ++i) {
@@ -333,7 +306,6 @@ private:
             same = op;
         }
         if (same.IsEmpty()) {
-            // Unreachable, or the start block: same insertion point as in TryRemoveTrivialPhi
             IR::Block* const block{state.block};
             const auto insert_point{std::ranges::find_if_not(block->Instructions(), IR::IsPhi)};
             same = IR::Value{&*block->PrependNewInst(insert_point, undef_opcode)};
@@ -354,44 +326,32 @@ private:
         const size_t num_args{phi.NumArgs()};
         for (size_t arg_index = 0; arg_index < num_args; ++arg_index) {
             const IR::Value& op{phi.Arg(arg_index)};
-            if (op.Resolve() == same.Resolve() || op == IR::Value{&phi}) {
-                // Unique value or self-reference
+            if (op.Resolve() == same.Resolve() || op.Resolve() == IR::Value{&phi}) {
                 continue;
             }
             if (!same.IsEmpty()) {
-                // The phi merges at least two values: not trivial
                 return IR::Value{&phi};
             }
             same = op;
         }
-        // Remove the phi node from the block, it will be reinserted
         IR::Block::InstructionList& list{block->Instructions()};
         list.erase(IR::Block::InstructionList::s_iterator_to(phi));
 
-        // Find the first non-phi instruction and use it as an insertion point
         IR::Block::iterator reinsert_point{std::ranges::find_if_not(list, IR::IsPhi)};
         if (same.IsEmpty()) {
-            // The phi is unreachable or in the start block
-            // Insert an undefined instruction and make it the phi node replacement
-            // The "phi" node reinsertion point is specified after this instruction
             reinsert_point = block->PrependNewInst(reinsert_point, undef_opcode);
             same = IR::Value{&*reinsert_point};
             ++reinsert_point;
         }
-        // Reinsert the phi node and reroute all its uses to the "same" value
         list.insert(reinsert_point, phi);
         phi.ReplaceUsesWith(same);
-        // TODO: Try to recursively remove all phi users, which might have become trivial
         return same;
     }
 
-    // TODO: Windows dies with stack exhaustion?
     std::unordered_map<IR::Block*, std::map<Variant, IR::Inst*>> incomplete_phis;
     DefTable current_def;
-    // ReadVariable never nests, so its walk stack can be shared
     std::vector<ReadState> read_stack;
     std::vector<std::pair<IR::Block*, IR::Value>> pending_operands;
-    // Definition of blocks whose phi is pending
     IR::Inst pending_phi_inst{IR::Opcode::Void, 0};
     const IR::Value pending_phi{&pending_phi_inst};
 };
@@ -467,31 +427,95 @@ void VisitBlock(Pass& pass, IR::Block* block) {
 }
 
 IR::Type GetConcreteType(IR::Inst* inst) {
+    boost::container::small_vector<IR::Inst*, 16> visited;
     std::deque<IR::Inst*> queue;
+    visited.push_back(inst);
     queue.push_back(inst);
     while (!queue.empty()) {
         IR::Inst* current = queue.front();
         queue.pop_front();
         const size_t num_args{current->NumArgs()};
         for (size_t i = 0; i < num_args; ++i) {
-            const auto set_type = current->Arg(i).Type();
+            const IR::Value resolved = current->Arg(i).Resolve();
+            const auto set_type = resolved.Type();
             if (set_type != IR::Type::Opaque) {
                 return set_type;
             }
-            if (!current->Arg(i).IsImmediate()) {
-                queue.push_back(current->Arg(i).Inst());
+            if (!resolved.IsImmediate()) {
+                IR::Inst* const next_inst = resolved.Inst();
+                if (std::ranges::find(visited, next_inst) == visited.end()) {
+                    visited.push_back(next_inst);
+                    queue.push_back(next_inst);
+                }
             }
         }
     }
     return IR::Type::Opaque;
 }
-} // Anonymous namespace
+}
 
 void SsaRewritePass(IR::Program& program) {
     Pass pass;
     const auto end{program.post_order_blocks.rend()};
     for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
         VisitBlock(pass, *block);
+    }
+    const auto undef_for_type = [](IR::Type type) {
+        switch (type) {
+        case IR::Type::U1:
+            return IR::Opcode::UndefU1;
+        case IR::Type::U8:
+            return IR::Opcode::UndefU8;
+        case IR::Type::U16:
+            return IR::Opcode::UndefU16;
+        case IR::Type::U64:
+            return IR::Opcode::UndefU64;
+        default:
+            return IR::Opcode::UndefU32;
+        }
+    };
+    for (int iter = 0; iter < 16; ++iter) {
+        bool changed = false;
+        for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
+            IR::Block* const blk = *block;
+            auto& list = blk->Instructions();
+            for (auto it = list.begin(); it != list.end() && it->GetOpcode() == IR::Opcode::Phi;) {
+                auto next = std::next(it);
+                IR::Inst& inst = *it;
+                IR::Value same;
+                bool trivial = true;
+                const size_t num_args = inst.NumArgs();
+                for (size_t i = 0; i < num_args; ++i) {
+                    const IR::Value op = inst.Arg(i).Resolve();
+                    if (op == same.Resolve() || op == IR::Value{&inst}) {
+                        continue;
+                    }
+                    if (!same.IsEmpty()) {
+                        trivial = false;
+                        break;
+                    }
+                    same = op;
+                }
+                if (trivial) {
+                    list.erase(it);
+                    auto reinsert = std::ranges::find_if_not(list, IR::IsPhi);
+                    if (same.IsEmpty()) {
+                        const IR::Type concrete =
+                            inst.Type() == IR::Type::Opaque ? GetConcreteType(&inst) : inst.Type();
+                        reinsert = blk->PrependNewInst(reinsert, undef_for_type(concrete));
+                        same = IR::Value{&*reinsert};
+                        ++reinsert;
+                    }
+                    list.insert(reinsert, inst);
+                    inst.ReplaceUsesWith(same);
+                    changed = true;
+                }
+                it = next;
+            }
+        }
+        if (!changed) {
+            break;
+        }
     }
     for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
         for (IR::Inst& inst : (*block)->Instructions()) {
@@ -503,10 +527,6 @@ void SsaRewritePass(IR::Program& program) {
             }
         }
     }
-    // Trivial phis and replaced reads stay in their blocks as Identity instructions, often more
-    // of them than real instructions. Those without uses cannot gain any now that the definition
-    // tables are gone: drop them here, as dead code elimination would later (same order), instead
-    // of letting every pass until then walk them.
     for (IR::Block* const block : program.post_order_blocks) {
         auto it{block->end()};
         while (it != block->begin()) {
@@ -519,4 +539,4 @@ void SsaRewritePass(IR::Program& program) {
     }
 }
 
-} // namespace Shader::Optimization
+}

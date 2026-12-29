@@ -39,7 +39,6 @@ void TranslatorVisitor::BRK(u64) {
 }
 
 void TranslatorVisitor::CAL(u64) {
-    // CAL is a no-op
 }
 
 void TranslatorVisitor::CCTL(u64) {
@@ -94,22 +93,6 @@ void TranslatorVisitor::IDP_imm(u64) {
     ThrowNotImplemented(Opcode::IDP_imm);
 }
 
-void TranslatorVisitor::IMAD_reg(u64) {
-    ThrowNotImplemented(Opcode::IMAD_reg);
-}
-
-void TranslatorVisitor::IMAD_rc(u64) {
-    ThrowNotImplemented(Opcode::IMAD_rc);
-}
-
-void TranslatorVisitor::IMAD_cr(u64) {
-    ThrowNotImplemented(Opcode::IMAD_cr);
-}
-
-void TranslatorVisitor::IMAD_imm(u64) {
-    ThrowNotImplemented(Opcode::IMAD_imm);
-}
-
 void TranslatorVisitor::IMAD32I(u64) {
     ThrowNotImplemented(Opcode::IMAD32I);
 }
@@ -130,22 +113,6 @@ void TranslatorVisitor::IMADSP_imm(u64) {
     ThrowNotImplemented(Opcode::IMADSP_imm);
 }
 
-void TranslatorVisitor::IMUL_reg(u64) {
-    ThrowNotImplemented(Opcode::IMUL_reg);
-}
-
-void TranslatorVisitor::IMUL_cbuf(u64) {
-    ThrowNotImplemented(Opcode::IMUL_cbuf);
-}
-
-void TranslatorVisitor::IMUL_imm(u64) {
-    ThrowNotImplemented(Opcode::IMUL_imm);
-}
-
-void TranslatorVisitor::IMUL32I(u64) {
-    ThrowNotImplemented(Opcode::IMUL32I);
-}
-
 void TranslatorVisitor::JCAL(u64) {
     ThrowNotImplemented(Opcode::JCAL);
 }
@@ -155,7 +122,6 @@ void TranslatorVisitor::JMP(u64) {
 }
 
 void TranslatorVisitor::KIL(u64) {
-    // KIL is a no-op
 }
 
 void TranslatorVisitor::LD(u64) {
@@ -171,15 +137,12 @@ void TranslatorVisitor::LONGJMP(u64) {
 }
 
 void TranslatorVisitor::NOP(u64) {
-    // NOP is a no-op
 }
 
 void TranslatorVisitor::PBK(u64) {
-    // PBK is a no-op
 }
 
 void TranslatorVisitor::PCNT(u64) {
-    // PCNT is a no-op
 }
 
 void TranslatorVisitor::PEXIT(u64) {
@@ -191,7 +154,6 @@ void TranslatorVisitor::PLONGJMP(u64) {
 }
 
 void TranslatorVisitor::PRET(u64) {
-    ThrowNotImplemented(Opcode::PRET);
 }
 
 void TranslatorVisitor::PRMT_reg(u64) {
@@ -239,7 +201,6 @@ void TranslatorVisitor::SETLMEMBASE(u64) {
 }
 
 void TranslatorVisitor::SSY(u64) {
-    // SSY is a no-op
 }
 
 void TranslatorVisitor::ST(u64) {
@@ -285,4 +246,4 @@ void TranslatorVisitor::VSHR(u64) {
     ThrowNotImplemented(Opcode::VSHR);
 }
 
-} // namespace Shader::Maxwell
+}

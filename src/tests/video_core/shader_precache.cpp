@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -15,9 +16,11 @@
 #include <fmt/format.h>
 
 #include "shader_recompiler/exception.h"
+#include "shader_recompiler/frontend/ampere/control_flow.h"
 #include "video_core/pipeline_cache_backups.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/shader_environment.h"
+#include "video_core/shader_warm/library_programs.h"
 #include "video_core/shader_warm/shader_archives.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
 #include "video_core/shader_warm/warm_records.h"
@@ -45,7 +48,7 @@ void WriteBytes(const std::filesystem::path& file, std::string_view bytes) {
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
-} // Anonymous namespace
+}
 
 TEST_CASE("ShaderPrecache: the marker matches only the same file and driver", "[video_core]") {
     TempDir dir;
@@ -63,7 +66,6 @@ TEST_CASE("ShaderPrecache: the marker matches only the same file and driver", "[
     const auto marker = ShaderWarm::ReadWarmMarker(warm);
     REQUIRE(marker.has_value());
     REQUIRE(marker->entries == 12);
-    // The entry count is informative: a stamp taken before reading the file still matches.
     REQUIRE(marker->Matches(*ShaderWarm::CurrentWarmStamp(warm, 0, 0x1234, 0x2206, 53)));
     REQUIRE_FALSE(marker->Matches(*ShaderWarm::CurrentWarmStamp(warm, 12, 0x1235, 0x2206, 53)));
     REQUIRE_FALSE(marker->Matches(*ShaderWarm::CurrentWarmStamp(warm, 12, 0x1234, 0x2207, 53)));
@@ -124,7 +126,6 @@ TEST_CASE("ShaderPrecache: a compute entry reads back like a pipeline cache entr
     REQUIRE(key.shared_memory_size == control.shared_memory);
     REQUIRE(key.workgroup_size == control.workgroup);
 
-    // The entry has no recorded reads: without guesses they are errors, with them the guesses.
     REQUIRE_THROWS_AS(env.ReadCbufValue(0, 0x40), Shader::LogicError);
     static const VideoCommon::GuessMissing guess{};
     env.SetGuessMissing(&guess);
@@ -141,9 +142,108 @@ TEST_CASE("ShaderPrecache: a program naming no texture bank reads bank 0", "[vid
     ShaderWarm::ComputeKey key{};
     const auto entry = ShaderWarm::ComputeEntry(lowered, {{1, 1, 1}, 0, 0}, key);
     u32 texture_bound{};
-    // num_envs, then six u64 counts and local memory before the texture bank.
     std::memcpy(&texture_bound, entry.data() + 4 + 6 * 8 + 4, sizeof(texture_bound));
     REQUIRE(texture_bound == 0);
+}
+
+TEST_CASE("ShaderPrecache: only programs that read their PC need an address in the key",
+          "[video_core][ampere]") {
+    using namespace Shader::Ampere;
+    constexpr std::array<u64, 10> header{};
+    constexpr Instruction exit{{0x0000794d, 0, 0x03800000, 0}};
+    constexpr LoweringOptions live_options{.native_code_address = 0x123000000ULL};
+    const auto compile_offline = [](std::span<const Instruction> program,
+                                    ShaderWarm::LoweredCode& out) {
+        return ShaderWarm::LowerProgram(
+            {reinterpret_cast<const u8*>(program.data()), program.size_bytes()}, out);
+    };
+
+    constexpr std::array relocatable{exit};
+    ShaderWarm::LoweredCode warm;
+    REQUIRE_FALSE(compile_offline(relocatable, warm).has_value());
+    const auto live = PackNativeAmpereCode(header, relocatable, live_options, false);
+    CHECK(VideoCommon::NativeShaderHash(live) == ShaderWarm::StageHash(warm.code));
+
+    constexpr std::array reads_pc{Instruction{{0x0004734e, 0, 0, 0}}, exit};
+    constexpr LoweringOptions geometry_options{
+        .geometry = true, .native_code_address = live_options.native_code_address};
+    REQUIRE(AnalyzeProgram(reads_pc, geometry_options));
+    ShaderWarm::LoweredCode skipped;
+    REQUIRE(compile_offline(reads_pc, skipped).has_value());
+    CHECK(skipped.code.empty());
+    const auto pc_live = PackNativeAmpereCode(header, reads_pc, geometry_options, false);
+    const auto pc_moved = PackNativeAmpereCode(
+        header, reads_pc, {.geometry = true, .native_code_address = 0x123100000ULL}, false);
+    CHECK(VideoCommon::NativeShaderHash(pc_live) != VideoCommon::NativeShaderHash(pc_moved));
+    const auto restored = UnpackNativeAmpereCode(pc_live);
+    REQUIRE(restored);
+    CHECK(restored->options.native_code_address == live_options.native_code_address);
+}
+
+TEST_CASE("ShaderPrecache: tensor flags only change the key for HMMA programs",
+          "[video_core][ampere]") {
+    using namespace Shader::Ampere;
+    constexpr std::array<u64, 10> header{};
+    constexpr Instruction exit{{0x0000794d, 0, 0x03800000, 0}};
+    constexpr Instruction hmma{{0x102c723c, 0x30, 0x8ff, 0}};
+    constexpr LoweringOptions compact_tensor{.tensor = true, .compact_tensor = true};
+
+    constexpr std::array program{exit};
+    ShaderWarm::LoweredCode warm;
+    REQUIRE_FALSE(ShaderWarm::LowerProgram(
+                      {reinterpret_cast<const u8*>(program.data()), sizeof(program)}, warm)
+                      .has_value());
+    const auto live = PackNativeAmpereCode(header, program, compact_tensor, false);
+    CHECK(VideoCommon::NativeShaderHash(live) == ShaderWarm::StageHash(warm.code));
+
+    constexpr std::array matrix_program{hmma, exit};
+    const auto compact = PackNativeAmpereCode(header, matrix_program, compact_tensor, false);
+    const auto expanded = PackNativeAmpereCode(header, matrix_program, {.tensor = true}, false);
+    const auto disabled = PackNativeAmpereCode(header, matrix_program, {}, false);
+    CHECK(VideoCommon::NativeShaderHash(compact) != VideoCommon::NativeShaderHash(expanded));
+    CHECK(VideoCommon::NativeShaderHash(expanded) != VideoCommon::NativeShaderHash(disabled));
+    const auto restored = UnpackNativeAmpereCode(compact);
+    REQUIRE(restored);
+    CHECK(restored->options.tensor);
+    CHECK(restored->options.compact_tensor);
+}
+
+TEST_CASE("ShaderPrecache: restored Ampere gather analysis stops at branch targets",
+          "[video_core][ampere]") {
+    using namespace Shader::Ampere;
+    constexpr std::array program{
+        Instruction{{0x00000947, 16, 0x03800000, 0}},
+        Instruction{{0x00087802, 0x01020304, 0x00000f00, 0}},
+        Instruction{{0x0000794d, 0, 0x03800000, 0}},
+    };
+    const auto live = AnalyzeProgram(program);
+    REQUIRE(live);
+    ShaderWarm::LoweredCode warm;
+    REQUIRE_FALSE(ShaderWarm::LowerProgram(
+                      {reinterpret_cast<const u8*>(program.data()), sizeof(program)}, warm)
+                      .has_value());
+    ShaderWarm::ComputeKey key{};
+    const auto entry = ShaderWarm::ComputeEntry(warm, {{1, 1, 1}, 0, 0}, key);
+    TempDir dir;
+    const auto file = dir.path / "entry.bin";
+    WriteBytes(file, {reinterpret_cast<const char*>(entry.data()), entry.size()});
+    std::ifstream in(file, std::ios::binary);
+    in.exceptions(std::ifstream::failbit);
+    in.seekg(sizeof(u32));
+    VideoCommon::FileEnvironment env;
+    env.Deserialize(in);
+    const auto restored = env.NativeAmpereProgram();
+    REQUIRE(restored);
+    REQUIRE(restored->branch_targets);
+    CHECK(*restored->branch_targets == live.branch_targets);
+
+    std::string_view error;
+    constexpr u32 join_index = 2;
+    CHECK(FindGatherPtpOffsetImmediate(restored->code, join_index, 8, 7, nullptr, error) ==
+          0x01020304);
+    CHECK_FALSE(FindGatherPtpOffsetImmediate(restored->code, join_index, 8, 7,
+                                            restored->branch_targets, error)
+                    .has_value());
 }
 
 TEST_CASE("ShaderPrecache: a file from an older builder or cache version is stale",
@@ -157,7 +257,6 @@ TEST_CASE("ShaderPrecache: a file from an older builder or cache version is stal
     header.append(reinterpret_cast<const char*>(&version), sizeof(version));
     WriteBytes(warm, header);
     const auto count = ShaderWarm::WarmCountPath(warm);
-    // Count files written before the builder version was recorded have two fields.
     WriteBytes(count, "0 12\n");
     REQUIRE(ShaderWarm::WarmFilesStale(warm).has_value());
     WriteBytes(count, fmt::format("0 12 {}\n", ShaderWarm::WarmBuilderVersion - 1));
@@ -216,12 +315,136 @@ TEST_CASE("ShaderPrecache: a particle effect without shader programs is not an e
     REQUIRE(errors == 0);
 }
 
+namespace {
+
+void PutWord(std::vector<u8>& bytes, size_t offset, u32 value) {
+    std::memcpy(bytes.data() + offset, &value, sizeof(value));
+}
+
+std::vector<u8> ComputeControlBlock(u32 instruction_bytes, u32 code_bytes) {
+    std::vector<u8> control(0x100, 0);
+    PutWord(control, 0, 0x98761234);
+    PutWord(control, 4, 0xc9);
+    PutWord(control, 0x38, instruction_bytes);
+    PutWord(control, 0x40, instruction_bytes);
+    PutWord(control, 0x44, code_bytes);
+    control[0x56] = 5;
+    return control;
+}
+
+std::vector<u8> ComputeArchive(const std::vector<u8>& control, const std::vector<u8>& code) {
+    constexpr size_t METADATA = 32;
+    constexpr size_t TABLE = METADATA + 0x150;
+    constexpr size_t RECORD = TABLE + 8;
+    const auto control_size = static_cast<u32>(control.size());
+    const auto pool = static_cast<u32>(RECORD + 32 + control.size());
+    std::vector<u8> archive(pool, 0);
+    std::memcpy(archive.data(), "BAHS", 4);
+    PutWord(archive, 4, 11);
+    PutWord(archive, 8, pool + static_cast<u32>(code.size()));
+    PutWord(archive, 12, 5);
+    PutWord(archive, 20, METADATA);
+    PutWord(archive, 24, static_cast<u32>(code.size()));
+    PutWord(archive, 28, pool);
+    PutWord(archive, TABLE, 8 + 32 + control_size);
+    PutWord(archive, TABLE + 4, 1);
+    PutWord(archive, RECORD, 32 + control_size);
+    PutWord(archive, RECORD + 4, 3);
+    PutWord(archive, RECORD + 12, 16 + control_size);
+    PutWord(archive, RECORD + 24, control_size);
+    PutWord(archive, RECORD + 28, 16);
+    std::memcpy(archive.data() + RECORD + 32, control.data(), control.size());
+    archive.insert(archive.end(), code.begin(), code.end());
+    return archive;
+}
+
+}
+
+TEST_CASE("ShaderPrecache: an archived program keeps the constants behind its instructions",
+          "[video_core]") {
+    const auto control = ComputeControlBlock(32, 96);
+    std::vector<u8> code(96);
+    for (size_t i = 0; i < code.size(); ++i) {
+        code[i] = static_cast<u8>(i + 1);
+    }
+    const auto archive = ComputeArchive(control, code);
+    std::vector<std::vector<u8>> found;
+    ShaderWarm::WalkArchive(
+        archive, "Library.sharcb", nullptr,
+        [&](const ShaderWarm::ShaderRecord& record) {
+            CHECK(record.stage == ShaderWarm::ProgramStage::Compute);
+            CHECK(std::vector<u8>(record.control.begin(), record.control.end()) == control);
+            found.emplace_back(record.code.begin(), record.code.end());
+        },
+        [](const std::string& error) { FAIL(error); }, {});
+    REQUIRE(found.size() == 1);
+    CHECK(found[0] == code);
+}
+
+TEST_CASE("ShaderPrecache: shared libraries give each compute program once",
+          "[video_core]") {
+    using ShaderWarm::ProgramStage;
+    const std::vector<u8> small(64, 1);
+    const std::vector<u8> large(ShaderWarm::MaxLibraryComputeBytes, 2);
+    const std::vector<u8> too_large(ShaderWarm::MaxLibraryComputeBytes + 16, 3);
+    const auto small_control = ComputeControlBlock(32, 64);
+    const auto large_control = ComputeControlBlock(32, static_cast<u32>(large.size()));
+    const auto too_large_control = ComputeControlBlock(32, static_cast<u32>(too_large.size()));
+
+    ShaderWarm::LibraryProgramSet programs;
+    CHECK(programs.Add({ProgramStage::Compute, small, small_control}));
+    CHECK_FALSE(programs.Add({ProgramStage::Compute, small, small_control}));
+    CHECK_FALSE(programs.Add({ProgramStage::Vertex, large, large_control}));
+    CHECK_FALSE(programs.Add({ProgramStage::Compute, small, large_control}));
+    CHECK_FALSE(programs.Add({ProgramStage::Compute, too_large, too_large_control}));
+    CHECK(programs.Add({ProgramStage::Compute, large, large_control}));
+    CHECK(programs.ComputeCount() == 2);
+
+    const auto taken = programs.TakeInOrder().compute;
+    REQUIRE(taken.size() == 2);
+    CHECK(taken[0].code == large);
+    CHECK(taken[1].code == small);
+    CHECK(taken[1].control == small_control);
+    CHECK(programs.ComputeCount() == 0);
+
+    ShaderWarm::LibraryProgramSet only_small{ShaderWarm::MaxLibraryProgramBytes};
+    CHECK_FALSE(only_small.Add({ProgramStage::Compute, large, large_control}));
+    CHECK(only_small.Add({ProgramStage::Compute, small, small_control}));
+
+    CHECK(ShaderWarm::IsLibraryArchive("Shader/Shared.release.sarc.zs"));
+    CHECK(ShaderWarm::IsLibraryArchive("Shader/Shared.sharcb"));
+    CHECK_FALSE(ShaderWarm::IsLibraryArchive("Shader/Model.bfsha.zs"));
+    CHECK_FALSE(ShaderWarm::IsLibraryArchive("Effect/Fx.sharcb"));
+    CHECK_FALSE(ShaderWarm::IsLibraryArchive("Model/Mesh.bfres.zs"));
+}
+
+TEST_CASE("ShaderPrecache: shared libraries put the largest compute programs behind the other large ones",
+          "[video_core]") {
+    using ShaderWarm::ProgramStage;
+    constexpr size_t KIB = 1024;
+    const std::array<size_t, 7> sizes{8 * KIB,   ShaderWarm::LateLibraryComputeBytes + 16,
+                                      32 * KIB,  ShaderWarm::MaxLibraryProgramBytes,
+                                      400 * KIB, ShaderWarm::LateLibraryComputeBytes,
+                                      ShaderWarm::MaxLibraryProgramBytes + 16};
+    ShaderWarm::LibraryProgramSet programs;
+    for (const size_t size : sizes) {
+        const std::vector<u8> code(size, 1);
+        CHECK(programs.Add(
+            {ProgramStage::Compute, code, ComputeControlBlock(32, static_cast<u32>(size))}));
+    }
+    std::vector<size_t> order;
+    for (const auto& program : programs.TakeInOrder().compute) {
+        order.push_back(program.code.size());
+    }
+    CHECK(order == std::vector<size_t>{sizes[5], sizes[2], sizes[6], sizes[4], sizes[1], sizes[3],
+                                       sizes[0]});
+}
+
 TEST_CASE("ShaderPrecache: programs that cannot be lowered are refused", "[video_core]") {
     ShaderWarm::LoweredCode lowered;
     REQUIRE(ShaderWarm::LowerProgram({}, lowered).has_value());
     const std::array<u8, 15> partial{};
     REQUIRE(ShaderWarm::LowerProgram(partial, lowered).has_value());
-    // One instruction with no exit: not a complete program.
     const std::array<u8, 16> no_exit{};
     REQUIRE(ShaderWarm::LowerProgram(no_exit, lowered).has_value());
     REQUIRE(lowered.code.empty());
@@ -246,7 +469,6 @@ TEST_CASE("PipelineCacheFile: a damaged last record keeps the records before it"
 
     TempDir dir;
     const auto file = dir.path / "vulkan.bin";
-    // A crash in the middle of an append leaves half of the third record.
     WriteBytes(file, header + records.substr(0, record_size * 2 + record_size / 2));
 
     size_t loaded = 0;
@@ -310,18 +532,14 @@ TEST_CASE("PipelineCacheFile: a build gets its own cache back after another vers
         return loaded;
     };
 
-    // A newer build sets the older cache aside and starts empty.
     WriteBytes(file, cache(7, 2));
     REQUIRE(load(8) == 0);
     REQUIRE_FALSE(std::filesystem::exists(file));
     REQUIRE(std::filesystem::exists(backup(7)));
 
-    // The older build takes it back.
     REQUIRE(load(7) == 2);
     REQUIRE_FALSE(std::filesystem::exists(backup(7)));
 
-    // The newer build finds the older cache in place and its own set aside: it takes its own
-    // instead of upgrading the older one.
     WriteBytes(backup(8), cache(8, 3));
     VideoCommon::CacheUpgrade upgrade;
     REQUIRE(load(8, &upgrade) == 3);
@@ -329,7 +547,6 @@ TEST_CASE("PipelineCacheFile: a build gets its own cache back after another vers
     REQUIRE(std::filesystem::exists(backup(7)));
     REQUIRE_FALSE(std::filesystem::exists(backup(8)));
 
-    // Only the two newest set-aside caches are kept.
     WriteBytes(backup(3), cache(3, 1));
     WriteBytes(backup(4), cache(4, 1));
     const auto now = std::filesystem::file_time_type::clock::now();

@@ -16,24 +16,21 @@
 namespace Vulkan::Nvn {
 namespace {
 
-/// The push constant block of bc_encoder.comp.
 struct PushConstants {
     u32 blocks_x;
     u32 blocks_y;
     u32 width;
     u32 height;
-    u32 mode;       ///< BcBlocks, | MODE_REFINE
-    u32 out_offset; ///< in 8-byte units
+    u32 mode;
+    u32 out_offset;
 };
 static_assert(sizeof(PushConstants) == 24);
 
-/// bc_encoder.comp's REFINE bit of `mode`.
 constexpr u32 MODE_REFINE = 16;
 
 constexpr u32 BINDING_SOURCE = 0;
 constexpr u32 BINDING_OUTPUT = 1;
 
-/// The push constant block of bc7_encoder.comp.
 struct Bc7PushConstants {
     u32 blocks_x;
     u32 blocks_y;
@@ -47,15 +44,13 @@ constexpr u32 BC7_BINDING_SOURCE = 0;
 constexpr u32 BC7_BINDING_MODES = 1;
 constexpr u32 BC7_BINDING_OUTPUT = 2;
 
-/// bc7_encoder.comp's STAGE specialization constant: modes 4-6, one partitioned mode, encode.
 constexpr u32 BC7_STAGE_456 = 0;
 constexpr u32 BC7_STAGE_PARTITIONS = 1;
 constexpr u32 BC7_STAGE_ENCODE = 2;
 
-/// Blocks per workgroup of each stage (64 invocations: 16, 64 and 1 per block).
 constexpr std::array<u32, 3> BC7_BLOCKS_PER_GROUP{4, 1, 64};
 
-} // Anonymous namespace
+}
 
 u32 ParseBc7Quality(const char* text) {
     if (text != nullptr && text[0] >= '0' && text[0] <= '0' + static_cast<char>(BC7_QUALITY_MAX) &&
@@ -228,26 +223,40 @@ BcGpuEncoder::BcGpuEncoder(const Device& device_, bool bc7, std::span<const u32>
         .codeSize = static_cast<u32>(code.size_bytes()),
         .pCode = code.data(),
     });
-    pipeline = logical.CreateComputePipeline(
-        VkComputePipelineCreateInfo{
-            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            .pNext = nullptr,
-            .flags = 0,
-            .stage{
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+    auto make_pipeline = [&](u32 spec_refine) {
+        const VkSpecializationMapEntry spec_entry{
+            .constantID = 0,
+            .offset = 0,
+            .size = sizeof(u32),
+        };
+        const VkSpecializationInfo spec_info{
+            .mapEntryCount = 1,
+            .pMapEntries = &spec_entry,
+            .dataSize = sizeof(u32),
+            .pData = &spec_refine,
+        };
+        return logical.CreateComputePipeline(
+            VkComputePipelineCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                 .pNext = nullptr,
                 .flags = 0,
-                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                .module = *module,
-                .pName = "main",
-                .pSpecializationInfo = nullptr,
+                .stage{
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                    .module = *module,
+                    .pName = "main",
+                    .pSpecializationInfo = &spec_info,
+                },
+                .layout = *pipeline_layout,
+                .basePipelineHandle = {},
+                .basePipelineIndex = 0,
             },
-            .layout = *pipeline_layout,
-            .basePipelineHandle = {},
-            .basePipelineIndex = 0,
-        },
-        // Compiled on a worker like the ASTC decoder: no shared, externally synchronized cache.
-        VK_NULL_HANDLE);
+            VK_NULL_HANDLE);
+    };
+    pipeline = make_pipeline(0u);
+    pipeline_refined = make_pipeline(1u);
     if (!bc7) {
         return;
     }
@@ -371,7 +380,6 @@ void BcGpuEncoder::RecordBc7(vk::CommandBuffer cmd, VkImageView source, u32 widt
         .height = height,
         .mode = 0,
     };
-    // Each pass reads and rewrites the modes the previous one left.
     const VkMemoryBarrier modes_written{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .pNext = nullptr,
@@ -387,7 +395,6 @@ void BcGpuEncoder::RecordBc7(vk::CommandBuffer cmd, VkImageView source, u32 widt
     cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *bc7_pipelines[BC7_STAGE_456]);
     cmd.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_COMPUTE, *bc7_pipeline_layout, 0, writes);
     dispatch(BC7_STAGE_456);
-    // DirectXTex's order: 1, 3, 7, then the rarely chosen and slower three-subset modes.
     constexpr std::array<u32, 5> PARTITIONED_MODES{1, 3, 7, 0, 2};
     const u32 partitioned = quality >= 2 ? 5 : (quality >= 1 ? 3 : 0);
     for (u32 i = 0; i < partitioned; ++i) {
@@ -449,7 +456,7 @@ void BcGpuEncoder::Record(vk::CommandBuffer cmd, VkImageView source, u32 width, 
         .mode = static_cast<u32>(blocks) | (refine ? MODE_REFINE : 0u),
         .out_offset = 0,
     };
-    cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+    cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *(refine ? pipeline_refined : pipeline));
     cmd.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline_layout, 0, writes);
     cmd.PushConstants(*pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, constants);
     cmd.Dispatch((constants.blocks_x + 7) / 8, (constants.blocks_y + 7) / 8, layers);
@@ -528,6 +535,31 @@ std::shared_ptr<BcScratch> MakeBcScratch(const Device& device, const MemoryAlloc
     return scratch;
 }
 
+std::vector<BcChunk> SplitBcUpload(u32 level, u32 first_layer, u32 layers, u32 width, u32 height,
+                                   u32 row_alignment) {
+    if (u64{width} * height * 4 <= BC_SCRATCH_BUDGET || row_alignment == 0 ||
+        row_alignment >= height) {
+        return SplitBcLayers(level, first_layer, layers, width, height);
+    }
+    const u64 row_bytes = u64{width} * row_alignment * 4;
+    const u32 rows = static_cast<u32>((std::max)(u64{1}, BC_SCRATCH_BUDGET / row_bytes));
+    const u32 band_height = rows * row_alignment;
+    std::vector<BcChunk> chunks;
+    for (u32 layer = 0; layer < layers; ++layer) {
+        for (u32 y = 0; y < height; y += band_height) {
+            chunks.push_back({
+                .level = level,
+                .first_layer = first_layer + layer,
+                .layers = 1,
+                .width = width,
+                .height = (std::min)(band_height, height - y),
+                .y = y,
+            });
+        }
+    }
+    return chunks;
+}
+
 std::vector<BcChunk> SplitBcLayers(u32 level, u32 first_layer, u32 layers, u32 width, u32 height,
                                    u32 x, u32 y) {
     const u64 layer_bytes = (std::max)(u64{width} * height * 4, u64{1});
@@ -548,4 +580,4 @@ std::vector<BcChunk> SplitBcLayers(u32 level, u32 first_layer, u32 layers, u32 w
     return chunks;
 }
 
-} // namespace Vulkan::Nvn
+}

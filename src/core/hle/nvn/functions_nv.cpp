@@ -5,16 +5,11 @@
 #include "common/logging.h"
 #include "core/hle/nvn/hle_call.h"
 #include "core/hle/nvn/hle_runtime.h"
+#include "core/hle/service/nx2_display_rate.h"
 
-// nv:: (the driver glue layer beneath NVN). nxnative replaces it wholesale; here the original guest
-// code keeps running: nn::vi::Initialize (and the rest of the sdk) checks state that only the real
-// nv::InitializeGraphics sets (a call-once flag at sdk+0xde66a0 with the pool arguments, read at
-// sdk+0x3dfa40), and the run aborted with a nn::Result in nn::vi::Initialize when the call was
-// answered by the host. The bodies here only observe the calls.
 namespace Core::NvnHle::Hle {
 namespace {
 
-/// nv::InitializeGraphics(void* memory, size_t size): the arguments are logged (DK passes 0, 0).
 void nvInitializeGraphics(Call& c) {
     const u64 memory = c.args.NextPointer();
     const u64 size = c.args.NextU64();
@@ -29,11 +24,29 @@ void nvFinalizeGraphics(Call& c) {
     c.runtime.nv_pool_size = 0;
 }
 
-} // namespace
+void viSetLayerExtendedSwapInterval(Call& c) {
+    static_cast<void>(c.args.NextPointer());
+    const s32 interval = c.args.NextS32();
+    const s32 hz = c.args.NextS32();
+    const u32 word = Service::Nx2DisplayRate::SwapWord(interval, hz);
+    if (Service::Nx2DisplayRate::g_state.layer_swap_word.exchange(word) != word) {
+        LOG_INFO(Core, "[nvn] the game shows each frame for {} / {} s", interval, hz);
+    }
+}
+
+void viClearLayerExtendedSwapInterval(Call&) {
+    Service::Nx2DisplayRate::g_state.layer_swap_word = 0;
+}
+
+}
 
 void RegisterNvFunctions(Registry& registry) {
     registry.ObserveNv<&nvInitializeGraphics>("_ZN2nv18InitializeGraphicsEPvm");
     registry.ObserveNv<&nvFinalizeGraphics>("_ZN2nv16FinalizeGraphicsEv");
+    registry.ObserveNv<&viSetLayerExtendedSwapInterval>(
+        "_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii");
+    registry.ObserveNv<&viClearLayerExtendedSwapInterval>(
+        "_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE");
 }
 
-} // namespace Core::NvnHle::Hle
+}

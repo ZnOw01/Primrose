@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <system_error>
 #include <JlCompress.h>
+#include "common/fs/fs_util.h"
 #include "frontend_common/mod_manager.h"
 #include "mod.h"
 #include "qt_common/abstract/frontend.h"
@@ -16,18 +17,14 @@ QStringList GetModFolders(const QString& root, const QString& fallbackName) {
 
     auto paths = FrontendCommon::GetModFolder(std_root);
 
-    // multi mod zip
     if (paths.size() > 1) {
-        // We just have to assume it's properly formed here.
-        // If not, you're out of luck.
         QStringList qpaths;
         for (const fs::path& path : paths) {
-            qpaths << QString::fromStdString(path.string());
+            qpaths << QString::fromStdU16String(path.u16string());
         }
 
         return qpaths;
     }
-    // either frontend didn't detect any romfs/exefs, or is a single-mod zip
     else {
         fs::path std_path;
         if (!paths.empty())
@@ -35,10 +32,8 @@ QStringList GetModFolders(const QString& root, const QString& fallbackName) {
 
         QString default_name;
 
-        // If this is an atmosphere-packed mod, the default name will end up as the game's title ID.
-        // So in this case ignore it and use the zip name instead
-        if (!paths.empty() && std_path.string().find("atmosphere") == std::string::npos)
-            default_name = QString::fromStdString(std_path.filename().string());
+        if (!paths.empty() && std_path.u16string().find(u"atmosphere") == std::u16string::npos)
+            default_name = QString::fromStdU16String(std_path.filename().u16string());
         else if (!fallbackName.isEmpty())
             default_name = fallbackName;
         else
@@ -50,10 +45,7 @@ QStringList GetModFolders(const QString& root, const QString& fallbackName) {
         if (name.isEmpty())
             return {};
 
-        // if std_path is empty, frontend_common could not determine mod type and/or name.
-        // so we have to prompt the user and set up the structure ourselves
         if (paths.empty()) {
-            // TODO: Carboxyl impl.
             const QStringList choices = {
                 tr("RomFS"),
                 tr("ExeFS/Patch"),
@@ -84,28 +76,26 @@ QStringList GetModFolders(const QString& root, const QString& fallbackName) {
                 return {};
             }
 
-            // now make a temp directory...
-            const auto mod_dir = fs::temp_directory_path() / "eden" / "mod" / name.toStdString();
+            const auto mod_dir = fs::temp_directory_path() / "eden" / "mod" / name.toStdU16String();
             const auto tmp = mod_dir / to_make;
             std::error_code ec;
             fs::remove_all(mod_dir, ec);
             if (!fs::create_directories(tmp, ec)) {
-                LOG_ERROR(Frontend, "Failed to create temporary directory {}", tmp.string());
+                LOG_ERROR(Frontend, "Failed to create temporary directory {}",
+                          Common::FS::PathToUTF8String(tmp));
                 return {};
             }
 
             std_path = mod_dir;
 
-            // ... and copy everything from the root to the temp dir
-            for (const auto& entry : fs::directory_iterator(root.toStdString())) {
+            for (const auto& entry : fs::directory_iterator(fs::path{root.toStdU16String()})) {
                 const auto target = tmp / entry.path().filename();
 
                 fs::copy(entry.path(), target,
                          fs::copy_options::recursive | fs::copy_options::overwrite_existing);
             }
         } else {
-            // Rename the existing mod folder.
-            const auto new_path = std_path.parent_path() / name.toStdString();
+            const auto new_path = std_path.parent_path() / name.toStdU16String();
             if (new_path != std_path) {
                 fs::remove_all(new_path);
                 fs::rename(std_path, new_path);
@@ -113,11 +103,10 @@ QStringList GetModFolders(const QString& root, const QString& fallbackName) {
             std_path = new_path;
         }
 
-        return {QString::fromStdString(std_path.string())};
+        return {QString::fromStdU16String(std_path.u16string())};
     }
 }
 
-// TODO(crueter): Make this a common extract_to_tmp func
 const QString ExtractMod(const QString& path) {
     namespace fs = std::filesystem;
     fs::path tmp{fs::temp_directory_path() / "eden" / "unzip_mod"};
@@ -126,15 +115,14 @@ const QString ExtractMod(const QString& path) {
     if (!fs::create_directories(tmp, ec)) {
         QtCommon::Frontend::Critical(tr("Mod Extract Failed"),
                                     tr("Failed to create temporary directory %1")
-                                        .arg(QString::fromStdString(tmp.string())));
+                                        .arg(QString::fromStdU16String(tmp.u16string())));
         return QString();
     }
 
-    QString qCacheDir = QString::fromStdString(tmp.string());
+    QString qCacheDir = QString::fromStdU16String(tmp.u16string());
 
     QFile zip{path};
 
-    // TODO(crueter): use QtCompress
     QStringList result = JlCompress::extractDir(&zip, qCacheDir);
     if (result.isEmpty()) {
         QtCommon::Frontend::Critical(tr("Mod Extract Failed"),
@@ -145,4 +133,4 @@ const QString ExtractMod(const QString& path) {
     return qCacheDir;
 }
 
-} // namespace QtCommon::Mod
+}

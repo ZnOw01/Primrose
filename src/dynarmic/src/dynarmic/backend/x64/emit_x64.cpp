@@ -29,8 +29,6 @@
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
 
-// TODO: Have ARM flags in host flags and not have them use up GPR registers unless necessary.
-// TODO: Actually implement that proper instruction selector you've always wanted to sweetheart.
 
 namespace Dynarmic::Backend::X64 {
 
@@ -95,26 +93,27 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
     }
 }
 
+void EmitX64::EmitReturnTarget(IR::LocationDescriptor target) {
+    const auto iter = block_descriptors.find(target);
+    const CodePtr target_code_ptr = iter != block_descriptors.end()
+                                      ? iter->second.entrypoint
+                                      : code.GetReturnFromRunCodeAddress();
+    AddPatchLocation(target, PatchKind::MovRcx);
+    EmitPatchMovRcx(target_code_ptr);
+}
+
 void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target) {
     using namespace Xbyak::util;
 
-    const auto iter = block_descriptors.find(target);
-    CodePtr target_code_ptr = iter != block_descriptors.end()
-                                ? iter->second.entrypoint
-                                : code.GetReturnFromRunCodeAddress();
-
-    code.mov(index_reg.cvt32(), dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_rsb_ptr]);
+    code.mov(index_reg.cvt32(), dword[code.JIT_STATE + code.GetJitStateInfo().offsetof_rsb_ptr]);
     code.mov(loc_desc_reg, target.Value());
-    AddPatchLocation(target, PatchKind::MovRcx);
-    EmitPatchMovRcx(target_code_ptr);
-    code.mov(qword[code.ABI_JIT_PTR + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
-    code.mov(qword[code.ABI_JIT_PTR + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
-    // Byte size hack
+    EmitReturnTarget(target);
+    code.mov(qword[code.JIT_STATE + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
+    code.mov(qword[code.JIT_STATE + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
     DEBUG_ASSERT(code.GetJitStateInfo().rsb_ptr_mask <= 0xFF);
-    code.add(index_reg.cvt32(), 1); //flags trashed, 1 single byte, haswell doesn't care
-    code.and_(index_reg.cvt32(), u32(code.GetJitStateInfo().rsb_ptr_mask)); //trashes flags
-    // Results ready and sort by least needed: give OOO some break
-    code.mov(dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_rsb_ptr], index_reg.cvt32());
+    code.add(index_reg.cvt32(), 1);
+    code.and_(index_reg.cvt32(), u32(code.GetJitStateInfo().rsb_ptr_mask));
+    code.mov(dword[code.JIT_STATE + code.GetJitStateInfo().offsetof_rsb_ptr], index_reg.cvt32());
 }
 
 #ifndef NDEBUG
@@ -239,8 +238,9 @@ void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg value = ctx.reg_alloc.UseGpr(code, args[0]).changeBit(bitsize);
     code.test(value, value);
     code.lahf();
-    code.xor_(al, al);
+    code.mov(al, 0);
     ctx.reg_alloc.DefineValue(code, inst, nzcv);
+    HoldHostFlags(inst);
 }
 
 void EmitX64::EmitGetCFlagFromNZCV(EmitContext& ctx, IR::Inst* inst) {
@@ -295,12 +295,21 @@ void EmitX64::EmitAddCycles(size_t cycles) {
     code.sub(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(cycles));
 }
 
+void EmitX64::HoldHostFlags(const IR::Inst* nzcv) {
+    host_flags = {.nzcv = nzcv, .end = code.getCurr<const u8*>()};
+}
+
 Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
     Xbyak::Label pass;
 
-    code.mov(eax, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
-
-    code.LoadRequiredFlagsForCondFromRax(cond);
+    if (host_flags.stored && host_flags.end == code.getCurr<const u8*>()) {
+        if (cond == IR::Cond::HI || cond == IR::Cond::LS) {
+            code.cmc();
+        }
+    } else {
+        code.mov(eax, dword[code.JIT_STATE + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+        code.LoadRequiredFlagsForCondFromRax(cond);
+    }
 
     switch (cond) {
     case IR::Cond::EQ:
@@ -352,7 +361,9 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
 }
 
 EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& descriptor, CodePtr entrypoint, size_t size) {
-    PerfMapRegister(entrypoint, code.getCurr(), LocationDescriptorToFriendlyName(descriptor));
+    if (PerfMapEnabled()) [[unlikely]] {
+        PerfMapRegister(entrypoint, code.getCurr(), LocationDescriptorToFriendlyName(descriptor));
+    }
     Patch(descriptor, entrypoint);
 
     BlockDescriptor block_desc{entrypoint, size};
@@ -424,7 +435,7 @@ void EmitX64::ClearCache() {
     PerfMapClear();
 }
 
-void EmitX64::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& locations) {
+int EmitX64::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& locations) try {
     code.EnableWriting();
     for (const auto& descriptor : locations) {
         if (auto const it = block_descriptors.find(descriptor); it != block_descriptors.end()) {
@@ -433,6 +444,10 @@ void EmitX64::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDe
         }
     }
     code.DisableWriting();
+    return 0;
+} catch (const Xbyak::Error& error) {
+    code.DisableWriting();
+    return static_cast<int>(error);
 }
 
-}  // namespace Dynarmic::Backend::X64
+}

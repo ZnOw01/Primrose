@@ -44,7 +44,7 @@ constexpr u32 BlockSize(PixelFormat pixel_format) {
         return 16;
     }
 }
-} // Anonymous namespace
+}
 
 u32 ConvertedBytesPerBlock(VideoCore::Surface::PixelFormat pixel_format) {
     switch (pixel_format) {
@@ -53,6 +53,8 @@ u32 ConvertedBytesPerBlock(VideoCore::Surface::PixelFormat pixel_format) {
         return 1;
     case PixelFormat::BC5_SNORM:
     case PixelFormat::BC5_UNORM:
+    case PixelFormat::EAC_R11_UNORM:
+    case PixelFormat::EAC_R11_SNORM:
         return 2;
     case PixelFormat::BC6H_SFLOAT:
     case PixelFormat::BC6H_UFLOAT:
@@ -135,4 +137,4 @@ void DecompressBCn(std::span<const u8> input, std::span<u8> output, BufferImageC
     }
 }
 
-} // namespace VideoCommon
+}

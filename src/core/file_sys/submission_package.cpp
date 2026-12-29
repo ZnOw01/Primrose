@@ -227,6 +227,9 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
         }
 
         const auto nca = std::make_shared<NCA>(outer_file);
+        if (!nca->HasParsedHeader()) {
+            continue;
+        }
         if (nca->GetStatus() != Loader::ResultStatus::Success || nca->GetSubdirectories().empty()) {
             program_status[nca->GetTitleId()] = nca->GetStatus();
             continue;
@@ -270,6 +273,12 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
                 }
 
                 auto next_nca = std::make_shared<NCA>(std::move(next_file));
+                if (!next_nca->HasParsedHeader()) {
+                    if (rec.type == ContentRecordType::Program) {
+                        program_status.try_emplace(cnmt.GetTitleID(), next_nca->GetStatus());
+                    }
+                    continue;
+                }
 
                 if (next_nca->GetType() == NCAContentType::Program) {
                     program_status[next_nca->GetTitleId()] = next_nca->GetStatus();
@@ -281,19 +290,12 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
                     continue;
                 }
 
-                // If the last 3 hexadecimal digits of the CNMT TitleID is 0x800 or is missing the
-                // BKTRBaseRomFS, this is an update NCA. Otherwise, this is a base NCA.
                 if ((cnmt.GetTitleID() & 0x800) != 0 ||
                     next_nca->GetStatus() == Loader::ResultStatus::ErrorMissingBKTRBaseRomFS) {
-                    // If the last 3 hexadecimal digits of the NCA's TitleID is between 0x1 and
-                    // 0x7FF, this is a multi-program update NCA. Otherwise, this is a regular
-                    // update NCA.
                     if ((next_nca->GetTitleId() & AOC_TITLE_ID_MASK) != 0) {
                         ncas[next_nca->GetTitleId()][{cnmt.GetType(), rec.type}] =
                             std::move(next_nca);
                     } else {
-                        // fix for Bayonetta Origins in Bayonetta 3 and external content
-                        // where multiple update NCAs exist for the same title and type.
                         auto& target_map = ncas[cnmt.GetTitleID()];
                         auto existing = target_map.find({cnmt.GetType(), rec.type});
 
@@ -311,4 +313,4 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
         }
     }
 }
-} // namespace FileSys
+}

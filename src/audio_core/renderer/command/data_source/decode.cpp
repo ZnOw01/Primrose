@@ -4,11 +4,14 @@
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <span>
 #include <vector>
 
 #include "audio_core/renderer/command/data_source/decode.h"
 #include "audio_core/renderer/command/resample/resample.h"
+#include "audio_core/sink/sound_onset.h"
 #include "common/fixed_point.h"
 #include "common/logging.h"
 #include "common/scratch_buffer.h"
@@ -19,12 +22,6 @@ namespace AudioCore::Renderer {
 
 constexpr u32 TempBufferSize = 0x3F00;
 
-/// @brief Decode PCM data. Only s16 or f32 is supported.
-/// @tparam T         - Type to decode. Only s16 and f32 are supported.
-/// @param memory     - Core memory for reading samples.
-/// @param out_buffer - Output mix buffer to receive the samples.
-/// @param req        - Information for how to decode.
-/// @return Number of samples decoded.
 template <typename T>
 static u32 DecodePcm(Core::Memory::Memory& memory, std::span<s16> out_buffer, const DecodeArg& req) {
     constexpr s32 min{(std::numeric_limits<s16>::min)()};
@@ -89,11 +86,6 @@ static u32 DecodePcm(Core::Memory::Memory& memory, std::span<s16> out_buffer, co
     return samples_to_decode;
 }
 
-/// @brief Decode ADPCM data.
-/// @param memory     - Core memory for reading samples.
-/// @param out_buffer - Output mix buffer to receive the samples.
-/// @param req        - Information for how to decode.
-/// @return Number of samples decoded.
 static u32 DecodeAdpcm(Core::Memory::Memory& memory, std::span<s16> out_buffer, const DecodeArg& req) {
     constexpr u32 SamplesPerFrame{14};
     constexpr u32 NibblesPerFrame{16};
@@ -142,15 +134,8 @@ static u32 DecodeAdpcm(Core::Memory::Memory& memory, std::span<s16> out_buffer, 
 
     auto yn0 = context->yn0;
     auto yn1 = context->yn1;
-    auto const get_step = [](u32 index) {
-        // Emulates the following table
-        // 0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1,
-        constexpr u64 steps_table = 0x1234567876543210ull;
-        constexpr u64 steps_sign = 0b1111111100000000ull;
-        auto const r = s32((steps_table >> (index * 4)) & 0xf);
-        return ((steps_sign >> index) & 1) == 0 ? -r : r;
-    };
-    auto const decode_sample = [&](const s32 code) -> s16 {
+    auto const decode_sample = [&](const s32 nibble) -> s16 {
+        const s32 code = nibble < 8 ? nibble : nibble - 16;
         const auto xn = code * (1 << scale);
         const auto prediction = coeff0 * yn0 + coeff1 * yn1;
         const auto sample = ((xn << 11) + 0x400 + prediction) >> 11;
@@ -161,7 +146,6 @@ static u32 DecodeAdpcm(Core::Memory::Memory& memory, std::span<s16> out_buffer, 
 
     u32 read_index = 0;
     for (u32 write_index = 0; samples_to_read > 0 && write_index < out_buffer.size(); ) {
-        // Are we at a new frame?
         if ((position_in_frame % NibblesPerFrame) == 0) {
             header = wavebuffer[read_index++];
             scale = header & 0xFu;
@@ -170,14 +154,11 @@ static u32 DecodeAdpcm(Core::Memory::Memory& memory, std::span<s16> out_buffer, 
             coeff1 = req.coefficients[coeff_index * 2 + 1];
             position_in_frame += 2;
 
-            // Can we consume all of this frame's samples?
             if (samples_to_read >= SamplesPerFrame) {
-                // Can grab all samples until the next header
                 for (u32 i = 0; i < SamplesPerFrame / 2; i++) {
-                    auto code0 = get_step((wavebuffer[read_index + i] >> 4) & 0xF);
-                    auto code1 = get_step(wavebuffer[read_index + i] & 0xF);
-                    out_buffer[write_index++] = decode_sample(code0);
-                    out_buffer[write_index++] = decode_sample(code1);
+                    const u8 byte = wavebuffer[read_index + i];
+                    out_buffer[write_index++] = decode_sample(byte >> 4);
+                    out_buffer[write_index++] = decode_sample(byte & 0xF);
                 }
                 read_index += SamplesPerFrame / 2;
                 position_in_frame += SamplesPerFrame;
@@ -186,15 +167,14 @@ static u32 DecodeAdpcm(Core::Memory::Memory& memory, std::span<s16> out_buffer, 
             }
         }
 
-        // Decode a single sample
-        auto code = wavebuffer[read_index];
+        auto nibble = wavebuffer[read_index];
         if (position_in_frame & 1) {
-            code &= 0xF;
+            nibble &= 0xF;
             read_index++;
         } else {
-            code >>= 4;
+            nibble >>= 4;
         }
-        out_buffer[write_index++] = decode_sample(get_step(code));
+        out_buffer[write_index++] = decode_sample(nibble);
 
         position_in_frame++;
         samples_to_read--;
@@ -206,11 +186,6 @@ static u32 DecodeAdpcm(Core::Memory::Memory& memory, std::span<s16> out_buffer, 
     return samples_to_process;
 }
 
-/// @brief Decode implementation.
-/// Decode wavebuffers according to the given args.
-///
-/// @param memory - Core memory to read data from.
-/// @param args   - The wavebuffer data, and information for how to decode it.
 void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuffersArgs& args) {
     constexpr auto EndWaveBuffer = [](auto& voice_state, auto& wavebuffer, auto& index, auto& played_samples, auto& consumed) -> void {
         voice_state.wave_buffer_valid[index] = false;
@@ -233,7 +208,6 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
         return;
     }
 
-    // 0 -> 4, 1 -> 8, 2 -> 4
     auto pitch = u32((0x040804ul >> (u32(args.src_quality) * 8)) & 0xfful);
     if (u32(pitch + size_required.to_int_floor()) > TempBufferSize) {
         return;
@@ -249,6 +223,8 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
     auto played_sample_count{voice_state.played_sample_count};
 
     bool is_buffer_starved{false};
+    const bool was_sounding{std::ranges::any_of(std::span{voice_state.sample_history}.first(pitch),
+                                                [](s16 sample) { return sample != 0; })};
     u32 offset{voice_state.offset};
 
     auto output_buffer = args.output;
@@ -396,6 +372,11 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
         output_buffer = output_buffer.subspan(samples_to_write);
     }
 
+    if (is_buffer_starved && was_sounding && wavebuffers_consumed != 0 &&
+        !args.wave_buffers[(wavebuffer_index + MaxWaveBuffers - 1) % MaxWaveBuffers].stream_ended) {
+        Sink::SoundGaps::Instance().AddVoice();
+    }
+
     voice_state.wave_buffers_consumed = wavebuffers_consumed;
     voice_state.played_sample_count = played_sample_count;
     voice_state.wave_buffer_index = wavebuffer_index;
@@ -403,4 +384,4 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
     voice_state.fraction = fraction;
 }
 
-} // namespace AudioCore::Renderer
+}

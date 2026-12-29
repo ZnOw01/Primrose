@@ -8,6 +8,7 @@
 #include <iterator>
 
 #include "common/bit_field.h"
+#include "shader_recompiler/frontend/ampere/program_address_map.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
 
@@ -20,13 +21,12 @@ namespace {
     }
     return ir.GetCbuf(binding, IR::U32{IR::Value{offset}});
 }
-} // Anonymous namespace
+}
 
 void TranslatorVisitor::SetAddress(u32 address) {
     if (remaps.empty()) {
         return;
     }
-    // The remaps of one instruction share its range, and ranges don't overlap.
     const auto after = std::ranges::upper_bound(remaps, address, {},
                                                 &Ampere::NativeRegisterRemap::begin);
     if (after == remaps.begin() || address >= std::prev(after)->end) {
@@ -305,4 +305,4 @@ void TranslatorVisitor::ResetOFlag() {
     SetOFlag(ir.Imm1(false));
 }
 
-} // namespace Shader::Maxwell
+}

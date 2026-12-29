@@ -45,7 +45,9 @@ void FSR::CreateImages(const Device& device) {
     m_dynamic_images.resize(m_image_count);
     for (auto& images : m_dynamic_images) {
         images.images[Easu] = CreateWrappedImage(m_memory_allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
-        images.images[Rcas] = CreateWrappedImage(m_memory_allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
+        images.images[Rcas] = CreateWrappedImage(m_memory_allocator, m_extent,
+                                                 VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         images.image_views[Easu] = CreateWrappedImageView(device, images.images[Easu], VK_FORMAT_R16G16B16A16_SFLOAT);
         images.image_views[Rcas] = CreateWrappedImageView(device, images.images[Rcas], VK_FORMAT_R16G16B16A16_SFLOAT);
     }
@@ -60,7 +62,7 @@ void FSR::CreateRenderPasses(const Device& device) {
 }
 
 void FSR::CreateSampler(const Device& device) {
-    m_sampler = CreateBilinearSampler(device);
+    m_sampler = CreateBilinearSampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
 }
 
 void FSR::CreateShaders(const Device& device) {
@@ -76,9 +78,6 @@ void FSR::CreateShaders(const Device& device) {
 }
 
 void FSR::CreateDescriptorPool(const Device& device) {
-    // EASU: 1 descriptor
-    // RCAS: 1 descriptor
-    // 2 descriptors, 2 descriptor sets per invocation
     m_descriptor_pool = CreateWrappedDescriptorPool(device, 2 * m_image_count, 2 * m_image_count);
 }
 
@@ -216,8 +215,6 @@ VkImageView FSR::Record(const Device& device, vk::CommandBuffer cmdbuf, size_t i
     Images& images = m_dynamic_images[image_index];
     const VkImage easu_image = *images.images[Easu];
     const VkImage rcas_image = *images.images[Rcas];
-    // Fresh descriptor sets per recording: earlier command buffers may still be using the last
-    // ones. The caller retains them (TakeRecordResources) until this recording has completed.
     m_record_descriptor_sets = std::make_shared<RecordDescriptorSets>();
     RecordDescriptorSets& record_sets = *m_record_descriptor_sets;
     record_sets.pool = CreateWrappedDescriptorPool(device, 2, 2);
@@ -283,4 +280,4 @@ VkImage FSR::ResultImage(size_t image_index) const {
     return *m_dynamic_images.at(image_index).images[Rcas];
 }
 
-} // namespace Vulkan
+}

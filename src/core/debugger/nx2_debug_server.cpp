@@ -19,7 +19,6 @@ namespace {
 
 using boost::asio::ip::tcp;
 
-/// Longest request line; a client sending more is disconnected.
 constexpr size_t MAX_REQUEST = size_t{1} << 20;
 
 class Session : public std::enable_shared_from_this<Session> {
@@ -52,7 +51,6 @@ public:
     }
 
 private:
-    /// A non-blocking peek: end of stream or a reset means the client left.
     bool ClientGone() {
         boost::system::error_code error;
         socket.non_blocking(true, error);
@@ -78,7 +76,7 @@ private:
     std::string output;
 };
 
-} // Anonymous namespace
+}
 
 std::optional<Endpoint> ParseEndpoint(std::string_view text, std::string& error) {
     std::string_view host = "127.0.0.1";
@@ -93,9 +91,10 @@ std::optional<Endpoint> ParseEndpoint(std::string_view text, std::string& error)
     if (host == "localhost") {
         host = "127.0.0.1";
     }
-    if (host != "127.0.0.1" && host != "::1") {
-        error = fmt::format(
-            "host {} is not loopback; only 127.0.0.1, ::1 and localhost are allowed", host);
+    boost::system::error_code address_error;
+    (void)boost::asio::ip::make_address(std::string{host}, address_error);
+    if (address_error) {
+        error = fmt::format("host {} is not an IP address", host);
         return std::nullopt;
     }
     unsigned port = 0;
@@ -112,26 +111,41 @@ std::optional<Endpoint> ParseEndpoint(std::string_view text, std::string& error)
 std::string HandleRequest(const Handlers& handlers, std::string_view line,
                           const ClientGone& client_gone) {
     nlohmann::json response = {{"id", nullptr}};
+    const auto encode = [&] {
+        return response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    };
     try {
-        const nlohmann::json request = nlohmann::json::parse(line);
+        const nlohmann::json request = nlohmann::json::parse(line, nullptr, false);
+        if (request.is_discarded()) {
+            response["error"] = "invalid JSON request";
+            return encode();
+        }
         if (!request.is_object()) {
-            throw std::runtime_error{"request is not an object"};
+            response["error"] = "request is not an object";
+            return encode();
         }
         response["id"] = request.value("id", nlohmann::json{});
+        if (const auto method = request.find("method");
+            method != request.end() && !method->is_string()) {
+            response["error"] = "method is not a string";
+            return encode();
+        }
         const std::string method = request.value("method", std::string{});
         const auto it = handlers.find(method);
         if (it == handlers.end()) {
-            throw std::runtime_error{fmt::format("unknown method \"{}\"", method)};
+            response["error"] = fmt::format("unknown method \"{}\"", method);
+            return encode();
         }
         const nlohmann::json params = request.value("params", nlohmann::json::object());
         if (!params.is_object()) {
-            throw std::runtime_error{"params is not an object"};
+            response["error"] = "params is not an object";
+            return encode();
         }
         response["result"] = it->second(params, client_gone);
     } catch (const std::exception& error) {
         response = {{"id", response["id"]}, {"error", error.what()}};
     }
-    return response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    return encode();
 }
 
 std::string Base64(std::span<const u8> data) {
@@ -157,8 +171,6 @@ struct Server::Impl {
         const tcp::endpoint address{boost::asio::ip::make_address(endpoint.host), endpoint.port};
         acceptor.open(address.protocol());
 #ifndef _WIN32
-        // Rebinding after a relaunch while the old socket is in TIME_WAIT. On Windows the option
-        // would let a second instance bind the same port instead.
         acceptor.set_option(tcp::acceptor::reuse_address(true));
 #endif
         acceptor.bind(address);
@@ -166,7 +178,11 @@ struct Server::Impl {
         Accept();
         thread = std::thread{[this] {
             Common::SetCurrentThreadName("DebugServer");
-            io.run();
+            try {
+                io.run();
+            } catch (const std::exception& error) {
+                LOG_ERROR(Debug, "Debug server stopped: {}", error.what());
+            }
         }};
     }
 
@@ -203,4 +219,4 @@ u16 Server::Port() const noexcept {
     return impl->acceptor.local_endpoint(error).port();
 }
 
-} // namespace Core::Nx2Debug
+}

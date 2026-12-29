@@ -23,6 +23,8 @@ namespace Vulkan {
 
 using Maxwell = Tegra::Engines::Maxwell3D::Regs;
 
+bool DrawsPolygonOutline(const Maxwell& regs, Maxwell::PrimitiveTopology topology);
+
 struct DynamicFeatures {
     u32 driver_id;
     u32 driver_version;
@@ -33,6 +35,7 @@ struct DynamicFeatures {
     bool has_extended_dynamic_state_3_blend;
     bool has_extended_dynamic_state_3_enables;
     bool has_dynamic_state3_depth_clamp_enable;
+    bool has_depth_clip_enable;
     bool has_dynamic_state3_logic_op_enable;
     bool has_dynamic_state3_line_stipple_enable;
     bool has_dynamic_vertex_input;
@@ -43,6 +46,12 @@ struct DynamicFeatures {
     bool has_provoking_vertex_last_mode;
     bool has_provoking_vertex_tf_preserve;
 };
+
+struct DepthClampClip {
+    bool clamp;
+    bool clip;
+};
+[[nodiscard]] DepthClampClip MaxwellDepthClampClip(const Maxwell& regs, bool has_depth_clip_enable);
 
 struct FixedPipelineState {
     static u32 PackComparisonOp(Maxwell::ComparisonOp op) noexcept;
@@ -123,6 +132,7 @@ struct FixedPipelineState {
         BitField<6, 14, u32> offset;
         BitField<20, 3, u32> type;
         BitField<23, 6, u32> size;
+        BitField<29, 1, u32> bgra;
 
         Maxwell::VertexAttribute::Type Type() const noexcept {
             return static_cast<Maxwell::VertexAttribute::Type>(type.Value());
@@ -169,6 +179,7 @@ struct FixedPipelineState {
             BitField<10, 1, u32> logic_op_enable;
             BitField<11, 1, u32> depth_clamp_disabled;
             BitField<12, 1, u32> line_stipple_enable;
+            BitField<13, 1, u32> depth_clip_disabled;
         };
         union {
             u32 raw2;
@@ -235,6 +246,11 @@ struct FixedPipelineState {
         BitField<15, 1, u32> alpha_to_coverage_enabled;
         BitField<16, 1, u32> alpha_to_one_enabled;
         BitField<17, 3, Tegra::Engines::Maxwell3D::EngineHint> app_stage;
+        BitField<20, 3, Maxwell::AntiAliasRaster> coverage_raster_mode;
+        BitField<23, 4, u32> coverage_color_location_plus_one;
+        BitField<27, 2, Maxwell::TIRModulation::Component> coverage_modulation;
+        BitField<29, 1, u32> use_coverage_modulation_table;
+        BitField<30, 1, u32> use_array_instance_id;
     };
     std::array<u8, Maxwell::NumRenderTargets> color_formats;
 
@@ -245,15 +261,19 @@ struct FixedPipelineState {
 
     std::array<u16, Maxwell::NumViewports> viewport_swizzles;
     union {
-        u64 attribute_types; // Used with VK_EXT_vertex_input_dynamic_state
+        u64 attribute_types;
         u64 enabled_divisors;
     };
+    std::array<u32, 2> sample_mask;
+    std::array<u32, 4> sample_locations;
+    std::array<u32, 2> fragment_depth_clamp_range;
+    std::array<u32, 4> coverage_modulation_table;
+    std::array<u32, 6> default_tessellation_levels;
 
     DynamicState dynamic_state;
     std::array<BlendingAttachment, Maxwell::NumRenderTargets> attachments;
     std::array<VertexAttribute, Maxwell::NumVertexAttributes> attributes;
     std::array<u32, Maxwell::NumVertexArrays> binding_divisors;
-    // Vertex stride is a 12 bits value, we have 4 bits to spare per element
     std::array<u16, Maxwell::NumVertexArrays> vertex_strides;
 
     VideoCommon::TransformFeedbackState xfb_state;
@@ -268,6 +288,7 @@ struct FixedPipelineState {
                                     const DynamicFeatures& features);
 
     void Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features);
+    void RefreshFragmentDepthClampRange(const Maxwell& regs, bool writes_depth);
 
     size_t Hash() const noexcept;
 
@@ -279,21 +300,17 @@ struct FixedPipelineState {
 
     size_t Size() const noexcept {
         if (xfb_enabled) {
-            // When transform feedback is enabled, use the whole struct
             return sizeof(*this);
         }
         if (dynamic_vertex_input && extended_dynamic_state_3_blend) {
             return offsetof(FixedPipelineState, attachments);
         }
         if (dynamic_vertex_input) {
-            // Exclude dynamic state
             return offsetof(FixedPipelineState, attributes);
         }
         if (extended_dynamic_state) {
-            // Exclude dynamic state
             return offsetof(FixedPipelineState, vertex_strides);
         }
-        // Default
         return offsetof(FixedPipelineState, xfb_state);
     }
 
@@ -305,7 +322,7 @@ static_assert(std::has_unique_object_representations_v<FixedPipelineState>);
 static_assert(std::is_trivially_copyable_v<FixedPipelineState>);
 static_assert(std::is_trivially_constructible_v<FixedPipelineState>);
 
-} // namespace Vulkan
+}
 
 namespace std {
 
@@ -316,4 +333,4 @@ struct hash<Vulkan::FixedPipelineState> {
     }
 };
 
-} // namespace std
+}

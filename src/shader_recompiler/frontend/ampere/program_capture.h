@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+#include "shader_recompiler/frontend/ampere/instruction.h"
 
 namespace Shader::Ampere {
 class ProgramCaptureState {
@@ -15,8 +15,11 @@ public:
 
     Result Observe(const Instruction& instruction, u32 index) {
         const u32 opcode = instruction.Bits(0, 12);
+        const u32 pred = instruction.Bits(12, 4);
+        if (pred == 15) {
+            return Result::Continue;
+        }
         if (opcode == 0x944 || opcode == 0x947 || opcode == 0x945) {
-            // BRA keeps its .DIV/.CONV mode in the offset's two low bits.
             const u32 low = instruction.words[1] & (opcode == 0x947 ? ~3U : ~0U);
             const u64 raw = low | (u64{instruction.words[2] & 0x3ffff} << 32);
             const s64 relative = opcode == 0x945 ? static_cast<s32>(instruction.words[1])
@@ -24,23 +27,17 @@ public:
             const s64 target = s64{index} * 16 + 16 + relative;
             if (target < 0 || target % 16 || target >= MaximumInstructions * 16)
                 return Result::InvalidTarget;
-            // CALL.REL.NOINC (bit 86) pushes no return address, but its callee still returns
-            // with RET.REL.NODEC through the link register set ahead of the call.
             if (opcode == 0x944) {
-                last_call_target = std::max(last_call_target, static_cast<u32>(target / 16));
+                last_call_target = (std::max)(last_call_target, static_cast<u32>(target / 16));
             } else {
-                last_forward_target = std::max(last_forward_target, static_cast<u32>(target / 16));
+                last_forward_target =
+                    (std::max)(last_forward_target, static_cast<u32>(target / 16));
             }
-            // The compiler ends every program with an unconditional branch to itself; with a jump
-            // table (whose targets live in a constant buffer) that is the only reliable end.
-            if (opcode == 0x947 && computed_branch && instruction.Bits(12, 4) == 7 &&
+            if (opcode == 0x947 && computed_branch && pred == 7 &&
+                instruction.Bits(87, 4) == 7 && instruction.Bits(32, 2) != 2 &&
+                index >= last_forward_target && index >= last_call_target &&
                 target == s64{index} * 16)
                 return Result::Complete;
-            // A closing self-branch past every branch target also ends programs whose end the
-            // EXIT/RET rules below can't see. Only used when the capture then runs into an
-            // invalid branch (FallbackEnd): ending every capture there broke Donkey Kong Bananza's
-            // level loading.
-            // Not BRA.DIV (mode 2): the lowering drops it, so it doesn't end anything.
             if (opcode == 0x947 && instruction.Bits(12, 4) == 7 && instruction.Bits(87, 4) == 7 &&
                 instruction.Bits(32, 2) != 2 && target == s64{index} * 16 &&
                 index >= last_forward_target &&
@@ -49,17 +46,17 @@ public:
         }
         if (opcode == 0x949 || opcode == 0x958) computed_branch = true;
         if (computed_branch) return Result::Continue;
-        if (opcode == 0x94d && instruction.Bits(12, 4) == 7 && index >= last_forward_target) {
+        if (opcode == 0x94d && pred == 7 && instruction.Bits(87, 4) == 7 &&
+            instruction.Bits(84, 2) == 0 && index >= last_forward_target) {
             if (index >= last_call_target) return Result::Complete;
             main_exited = true;
         }
-        if (opcode == 0x950 && instruction.Bits(12, 4) == 7 && main_exited &&
+        if (opcode == 0x950 && pred == 7 && main_exited &&
             index >= last_call_target && index >= last_forward_target)
             return Result::Complete;
         return Result::Continue;
     }
 
-    /// Instruction count up to the first closing self-branch past every branch target, or 0.
     u32 FallbackEnd() const {
         return fallback_end;
     }
@@ -71,4 +68,4 @@ private:
     bool main_exited{};
     bool computed_branch{};
 };
-} // namespace Shader::Ampere
+}

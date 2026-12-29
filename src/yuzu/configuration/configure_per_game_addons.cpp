@@ -61,8 +61,6 @@ ConfigurePerGameAddons::ConfigurePerGameAddons(Core::System& system_, QWidget* p
     tree_view->header()->setSectionResizeMode(0, QHeaderView::ResizeMode::Stretch);
     tree_view->header()->setMinimumSectionSize(150);
 
-    // We must register all custom types with the Qt Automoc system so that we are able to use it
-    // with signals/slots. In this case, QList falls under the umbrella of custom types.
     qRegisterMetaType<QList<QStandardItem*>>("QList<QStandardItem*>");
 
     layout->setContentsMargins(0, 0, 0, 0);
@@ -144,8 +142,8 @@ void ConfigurePerGameAddons::SetTitleId(u64 id) {
 void ConfigurePerGameAddons::InstallMods(const QStringList& mods) {
     QStringList failed;
     for (const auto& mod : mods) {
-        if (FrontendCommon::InstallMod(mod.toStdString(), title_id, true) ==
-            FrontendCommon::Failed) {
+        const std::filesystem::path path{mod.toStdU16String()};
+        if (FrontendCommon::InstallMod(path, title_id, true) == FrontendCommon::Failed) {
             failed << QFileInfo(mod).baseName();
         }
     }
@@ -190,7 +188,6 @@ void ConfigurePerGameAddons::InstallModFolder() {
 }
 
 void ConfigurePerGameAddons::InstallModZip() {
-    // TODO(crueter): use GetOpenFileName to allow select multiple ZIPs
     const auto path = QtCommon::Frontend::GetOpenFileName(
         tr("Zipped Mod Location"),
         QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),

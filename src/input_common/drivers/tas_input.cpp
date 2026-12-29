@@ -4,8 +4,10 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <utility>
 #include <fmt/ranges.h>
 
 #include "common/fs/file.h"
@@ -13,6 +15,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/string_util.h"
 #include "input_common/drivers/tas_input.h"
 
 namespace InputCommon::TasInput {
@@ -25,7 +28,6 @@ enum class Tas::TasAxis : u8 {
     Undefined,
 };
 
-// Supported keywords and buttons from a TAS file
 constexpr std::array<std::pair<std::string_view, TasButton>, 18> text_to_tas_button = {
     std::pair{"KEY_A", TasButton::BUTTON_A},
     {"KEY_B", TasButton::BUTTON_B},
@@ -43,9 +45,6 @@ constexpr std::array<std::pair<std::string_view, TasButton>, 18> text_to_tas_but
     {"KEY_DDOWN", TasButton::BUTTON_DOWN},
     {"KEY_SL", TasButton::BUTTON_SL},
     {"KEY_SR", TasButton::BUTTON_SR},
-    // These buttons are disabled to avoid TAS input from activating hotkeys
-    // {"KEY_CAPTURE", TasButton::BUTTON_CAPTURE},
-    // {"KEY_HOME", TasButton::BUTTON_HOME},
     {"KEY_ZL", TasButton::TRIGGER_ZL},
     {"KEY_ZR", TasButton::TRIGGER_ZR},
 };
@@ -90,7 +89,7 @@ void Tas::LoadTasFile(size_t player_index, size_t file_index) {
         Common::FS::FileType::BinaryFile);
     std::istringstream command_line(file);
     std::string line;
-    int frame_no = 0;
+    size_t frame_no = 0;
     while (std::getline(command_line, line, '\n')) {
         if (line.empty()) {
             continue;
@@ -109,16 +108,18 @@ void Tas::LoadTasFile(size_t player_index, size_t file_index) {
             continue;
         }
 
-        try {
-            const auto num_frames = std::stoi(seg_list[0]);
-            while (frame_no < num_frames) {
+        long num_frames{};
+        const auto frame_error =
+            Common::ParseNumberPrefix(seg_list[0].c_str(), num_frames, std::strtol, 10);
+        if (frame_error == std::errc::invalid_argument) {
+            LOG_ERROR(Input, "Invalid argument: '{}' at command {}", seg_list[0], frame_no);
+        } else if (frame_error == std::errc::result_out_of_range || !std::in_range<int>(num_frames)) {
+            LOG_ERROR(Input, "Out of range: '{}' at command {}", seg_list[0], frame_no);
+        } else {
+            while (std::cmp_less(frame_no, num_frames)) {
                 commands[player_index].emplace_back();
                 frame_no++;
             }
-        } catch (const std::invalid_argument&) {
-            LOG_ERROR(Input, "Invalid argument: '{}' at command {}", seg_list[0], frame_no);
-        } catch (const std::out_of_range&) {
-            LOG_ERROR(Input, "Out of range: '{}' at command {}", seg_list[0], frame_no);
         }
 
         TASCommand command = {
@@ -254,16 +255,21 @@ TasAnalog Tas::ReadCommandAxis(const std::string& line) const {
         return {};
     }
 
-    try {
-        const float x = std::stof(seg_list.at(0)) / 32767.0f;
-        const float y = std::stof(seg_list.at(1)) / 32767.0f;
-        return {x, y};
-    } catch (const std::invalid_argument&) {
-        LOG_ERROR(Input, "Invalid argument: '{}'", line);
-    } catch (const std::out_of_range&) {
-        LOG_ERROR(Input, "Out of range: '{}'", line);
+    std::array<float, 2> axes{};
+    for (size_t i = 0; i < axes.size(); ++i) {
+        float value{};
+        const auto error = Common::ParseNumberPrefix(seg_list[i].c_str(), value, std::strtof);
+        if (error == std::errc::invalid_argument) {
+            LOG_ERROR(Input, "Invalid argument: '{}'", line);
+            return {};
+        }
+        if (error == std::errc::result_out_of_range) {
+            LOG_ERROR(Input, "Out of range: '{}'", line);
+            return {};
+        }
+        axes[i] = value / 32767.0f;
     }
-    return {};
+    return {axes[0], axes[1]};
 }
 
 u64 Tas::ReadCommandButtons(const std::string& line) const {
@@ -344,4 +350,4 @@ void Tas::SaveRecording(bool overwrite_file) {
     record_commands.clear();
 }
 
-} // namespace InputCommon::TasInput
+}

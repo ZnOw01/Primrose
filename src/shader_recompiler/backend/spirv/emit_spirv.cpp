@@ -8,6 +8,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <span>
 #include <tuple>
 #include <type_traits>
@@ -38,12 +40,15 @@ struct FuncTraits<ReturnType_ (*)(Args...)> {
 
 #ifdef _MSC_VER
 #pragma warning(push)
-#pragma warning(disable : 4702) // Ignore unreachable code warning
+#pragma warning(disable : 4702)
 #endif
 
 template <auto func, typename... Args>
 void SetDefinition(EmitContext& ctx, IR::Inst* inst, Args... args) {
-    inst->SetDefinition<Id>(func(ctx, std::forward<Args>(args)...));
+    const Id result = func(ctx, std::forward<Args>(args)...);
+    if (!ctx.error) {
+        inst->SetDefinition<Id>(result);
+    }
 }
 
 #ifdef _MSC_VER
@@ -110,7 +115,7 @@ void EmitInst(EmitContext& ctx, IR::Inst* inst) {
 #include "shader_recompiler/frontend/ir/opcodes.inc"
 #undef OPCODE
     }
-    throw LogicError("Invalid opcode {}", inst->GetOpcode());
+    ctx.error.emplace(EmitError::Kind::Logic, fmt::format("Invalid opcode {}", inst->GetOpcode()));
 }
 
 Id TypeId(const EmitContext& ctx, IR::Type type) {
@@ -162,6 +167,7 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
 
 void Traverse(EmitContext& ctx, IR::Program& program) {
     IR::Block* current_block{};
+    bool declare_load_outputs{ctx.global_load_output_parameters};
     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Block: {
@@ -171,8 +177,16 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             }
             current_block = node.data.block;
             ctx.AddLabel(label);
+            if (declare_load_outputs) {
+                ctx.DeclareGlobalLoadOutputs(program);
+                declare_load_outputs = false;
+            }
             for (IR::Inst& inst : node.data.block->Instructions()) {
                 EmitInst(ctx, &inst);
+                if (ctx.error) {
+                    ctx.error->message += fmt::format(" (opcode {})", inst.GetOpcode());
+                    return;
+                }
             }
             break;
         }
@@ -245,7 +259,9 @@ Id DefineMain(EmitContext& ctx, IR::Program& program) {
         block->SetDefinition(ctx.OpLabel());
     }
     Traverse(ctx, program);
-    ctx.OpFunctionEnd();
+    if (!ctx.error) {
+        ctx.OpFunctionEnd();
+    }
     return main;
 }
 
@@ -288,7 +304,6 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
         execution_model = spv::ExecutionModel::Vertex;
         break;
     case Stage::Task:
-        // Mesh emulation runs task programs as compute shaders too.
         execution_model = ctx.runtime_info.mesh_as_compute ? spv::ExecutionModel::GLCompute
                                                            : spv::ExecutionModel::TaskEXT;
         ctx.AddExecutionMode(main, spv::ExecutionMode::LocalSize, program.workgroup_size[0], 1U,
@@ -296,7 +311,6 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
         break;
     case Stage::Mesh:
         if (ctx.runtime_info.mesh_as_compute) {
-            // Mesh emulation: one compute workgroup per mesh workgroup.
             execution_model = spv::ExecutionModel::GLCompute;
             ctx.AddExecutionMode(main, spv::ExecutionMode::LocalSize, program.workgroup_size[0],
                                  1U, 1U);
@@ -409,7 +423,6 @@ void SetupDenormControl(const Profile& profile, const IR::Program& program, Emit
             ctx.AddCapability(spv::Capability::DenormFlushToZero);
             ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormFlushToZero, 32U);
         } else {
-            // Drivers will most likely flush denorms by default, no need to warn
         }
     } else if (info.uses_fp32_denorms_preserve) {
         if (profile.support_fp32_denorm_preserve) {
@@ -420,7 +433,6 @@ void SetupDenormControl(const Profile& profile, const IR::Program& program, Emit
         }
     }
     if (!profile.support_separate_denorm_behavior || profile.has_broken_fp16_float_controls) {
-        // No separate denorm behavior
         return;
     }
     if (info.uses_fp16_denorms_flush && info.uses_fp16_denorms_preserve) {
@@ -430,7 +442,6 @@ void SetupDenormControl(const Profile& profile, const IR::Program& program, Emit
             ctx.AddCapability(spv::Capability::DenormFlushToZero);
             ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormFlushToZero, 16U);
         } else {
-            // Same as fp32, no need to warn as most drivers will flush by default
         }
     } else if (info.uses_fp16_denorms_preserve) {
         if (profile.support_fp16_denorm_preserve) {
@@ -505,8 +516,6 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
             ctx.AddCapability(spv::Capability::ShaderViewportIndexLayerEXT);
         }
     }
-    // BaseInstance, BaseVertex and DrawIndex are DrawParameters built-ins no matter how the
-    // instance and vertex ids are read.
     if (info.loads[IR::Attribute::BaseInstance] || info.loads[IR::Attribute::BaseVertex] ||
         info.loads[IR::Attribute::DrawID] ||
         (!profile.support_vertex_instance_id &&
@@ -523,7 +532,6 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
             ctx.AddCapability(spv::Capability::GroupNonUniformShuffleRelative);
         }
         if (!profile.warp_size_potentially_larger_than_guest) {
-            // vote ops are only used when not taking the long path
             ctx.AddCapability(spv::Capability::GroupNonUniformVote);
         }
     }
@@ -551,7 +559,6 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
     if (info.uses_derivatives) {
         ctx.AddCapability(spv::Capability::DerivativeControl);
     }
-    // TODO: Track this usage
     ctx.AddCapability(spv::Capability::ImageGatherExtended);
     ctx.AddCapability(spv::Capability::ImageQuery);
     ctx.AddCapability(spv::Capability::SampledBuffer);
@@ -575,7 +582,6 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
 }
 
 void PatchPhiNodes(IR::Program& program, EmitContext& ctx) {
-            // Flatten all leading PHIs from each block into a vector
             std::vector<IR::Inst*> phi_instructions;
             for (IR::Block* block : program.blocks) {
                 for (auto it = block->begin(); it != block->end(); ++it) {
@@ -586,10 +592,9 @@ void PatchPhiNodes(IR::Program& program, EmitContext& ctx) {
             }
 
             if (phi_instructions.empty()) {
-                return; // nothing to patch
+                return;
             }
 
-            // Start "before" first PHI; advance on phi_arg == 0
             size_t phi_index = static_cast<size_t>(-1);
 
             ctx.PatchDeferredPhi([&](size_t phi_arg, Id parent) -> std::pair<Id, Id> {
@@ -624,14 +629,11 @@ void RewriteOpcodes(std::vector<u32>& code, std::span<const std::pair<u32, spv::
     }
 }
 
-// Replaces the OpStore markers of the mesh instructions Sirit cannot emit: OpStore(vertices,
-// primitives) becomes OpSetMeshOutputsEXT, and OpStore(x, y), OpStore(z, payload), OpReturn
-// becomes the OpEmitMeshTasksEXT terminator.
-void PatchMeshInstructions(std::vector<u32>& code, const EmitContext& ctx) {
+bool PatchMeshInstructions(std::vector<u32>& code, const EmitContext& ctx) {
     const bool set_outputs{Sirit::ValidId(ctx.mesh_outputs_marker[0])};
     const bool emit_tasks{Sirit::ValidId(ctx.mesh_tasks_marker[0])};
     if (!set_outputs && !emit_tasks) {
-        return;
+        return true;
     }
     const auto store_at = [&](size_t offset, Id pointer, Id object) {
         return offset + 2 < code.size() &&
@@ -656,24 +658,31 @@ void PatchMeshInstructions(std::vector<u32>& code, const EmitContext& ctx) {
             const std::array<u32, 5> emit{(5U << 16) | static_cast<u32>(spv::Op::OpEmitMeshTasksEXT),
                                           tasks[0].value, tasks[1].value, tasks[2].value,
                                           tasks[3].value};
-            code.erase(code.begin() + offset, code.begin() + offset + 7);
-            code.insert(code.begin() + offset, emit.begin(), emit.end());
+            const auto at = code.begin() + static_cast<std::ptrdiff_t>(offset);
+            code.erase(at, at + 7);
+            code.insert(at, emit.begin(), emit.end());
             patched = true;
             offset += emit.size();
             continue;
         }
         offset += word_count;
     }
-    if (!patched) {
-        throw LogicError("Mesh instruction markers not found");
-    }
+    return patched;
 }
-} // Anonymous namespace
 
-std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings) {
-    EmitContext ctx{profile, runtime_info, program, bindings};
+std::optional<EmitError> EmitSPIRVImpl(const Profile& profile, const RuntimeInfo& runtime_info,
+                                     IR::Program& program, Bindings& bindings,
+                                     std::vector<u32>& code) {
+    Bindings next_bindings = bindings;
+    EmitContext ctx{profile, runtime_info, program, next_bindings};
     DefineSoftwareMatrixFunctions(ctx, program);
+    if (ctx.error) {
+        return std::move(ctx.error);
+    }
     const Id main{DefineMain(ctx, program)};
+    if (ctx.error) {
+        return std::move(ctx.error);
+    }
     DefineEntryPoint(program, ctx, main);
     if (profile.support_float_controls) {
         ctx.AddExtension("SPV_KHR_float_controls");
@@ -683,13 +692,55 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     SetupCapabilities(profile, program.info, ctx);
     SetupTransformFeedbackCapabilities(ctx, main);
     PatchPhiNodes(program, ctx);
-    std::vector<u32> code{ctx.Assemble()};
-    RewriteOpcodes(code, ctx.opcode_rewrites);
-    PatchMeshInstructions(code, ctx);
+    std::vector<u32> next_code{ctx.Assemble()};
+    RewriteOpcodes(next_code, ctx.opcode_rewrites);
+    if (!PatchMeshInstructions(next_code, ctx)) {
+        return EmitError{EmitError::Kind::Logic, "Mesh instruction markers not found"};
+    }
     if (ctx.cooperative_hmma) {
-        PatchCooperativeHmma(code, *ctx.cooperative_hmma);
+        PatchCooperativeHmma(next_code, *ctx.cooperative_hmma);
     }
     program.info.uses_cooperative_matrix = ctx.cooperative_hmma.has_value();
+    code = std::move(next_code);
+    bindings = next_bindings;
+    return std::nullopt;
+}
+}
+
+bool MeshGlobalLoadOutputParametersEnabled() {
+    static const char* const value = std::getenv("EDEN_NX2_GLOBAL_LOAD_OUT_PARAM");
+    return value && std::string_view{value} == "1";
+}
+
+std::optional<EmitError> TryEmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
+                                     IR::Program& program, Bindings& bindings,
+                                     std::vector<u32>& code) try {
+    return EmitSPIRVImpl(profile, runtime_info, program, bindings, code);
+} catch (const NotImplementedException& error) {
+    return EmitError{EmitError::Kind::NotImplemented, error.what()};
+} catch (const LogicError& error) {
+    return EmitError{EmitError::Kind::Logic, error.what()};
+} catch (const RuntimeError& error) {
+    return EmitError{EmitError::Kind::Runtime, error.what()};
+} catch (const std::exception& error) {
+    return EmitError{EmitError::Kind::Other, error.what()};
+}
+
+std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
+                          IR::Program& program, Bindings& bindings) {
+    std::vector<u32> code;
+    if (auto error = EmitSPIRVImpl(profile, runtime_info, program, bindings, code)) {
+        switch (error->kind) {
+        case EmitError::Kind::NotImplemented:
+            throw NotImplementedException{std::move(error->message), NotImplementedException::FormattedMessage{}};
+        case EmitError::Kind::Logic:
+            throw LogicError("{}", error->message);
+        case EmitError::Kind::Runtime:
+            throw RuntimeError("{}", error->message);
+        case EmitError::Kind::Other:
+            throw Exception{std::move(error->message)};
+        }
+    }
     return code;
 }
 
@@ -700,7 +751,6 @@ Id EmitPhi(EmitContext& ctx, IR::Inst* inst) {
     for (size_t index = 0; index < num_args; ++index) {
         blocks.push_back(inst->PhiBlock(index)->Definition<Id>());
     }
-    // The type of a phi instruction is stored in its flags
     const Id result_type{TypeId(ctx, inst->Flags<IR::Type>())};
     return ctx.DeferredOpPhi(result_type, std::span(blocks.data(), blocks.size()));
 }
@@ -753,4 +803,4 @@ void EmitGetInBoundsFromOp(EmitContext&) {
     throw LogicError("Unreachable instruction");
 }
 
-} // namespace Shader::Backend::SPIRV
+}

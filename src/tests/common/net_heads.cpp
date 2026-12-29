@@ -26,7 +26,7 @@ std::string PullJson(const std::string& sha, const std::string& extra) {
     return fmt::format(R"({{"title":"Fix","head":{{"sha":"{}"}}{}}})", sha, extra);
 }
 
-} // namespace
+}
 
 TEST_CASE("Net: branch head from JSON", "[tester]") {
     const auto head = RemoteHead::FromBranchJson(BranchJson(std::string{kSha}));
@@ -137,7 +137,6 @@ namespace {
 
 constexpr std::string_view kOtherSha = "fedcba9876543210fedcba9876543210fedcba98";
 
-// A release for `target` (a commit or anything else) with the given asset files.
 Common::Net::Release MakeCommitRelease(const std::string& tag, const std::string& target,
                                        const std::string& published,
                                        const std::vector<std::string>& files) {
@@ -158,7 +157,7 @@ Common::Net::Release MakeCommitRelease(const std::string& tag, const std::string
     return *release;
 }
 
-} // namespace
+}
 
 TEST_CASE("Net: release target commit", "[tester]") {
     const auto sha = std::string{kSha};
@@ -178,6 +177,24 @@ TEST_CASE("Net: release target commit", "[tester]") {
     CHECK(release->target_commit.empty());
 }
 
+TEST_CASE("Net: malformed release metadata is rejected", "[tester]") {
+    using Common::Net::Release;
+    constexpr std::string_view host = "https://github.com";
+    CHECK_FALSE(Release::FromJson(std::string_view{"{"}, std::string{host}, "o/r"));
+    CHECK_FALSE(Release::FromJson(nlohmann::json{{"tag_name", 42}}, std::string{host}, "o/r"));
+    CHECK_FALSE(Release::FromJson(
+        std::string_view{R"({"tag_name":"a","assets":[{"browser_download_url":42}]})"},
+        std::string{host}, "o/r"));
+    CHECK(Release::ListFromJson(
+              std::string_view{R"([{"tag_name":"valid"},{"tag_name":"invalid","prerelease":[]}] )"},
+              std::string{host}, "o/r")
+              .empty());
+    const auto releases = Release::ListFromJson(
+        std::string_view{R"([{"draft":true},{"tag_name":"valid"}])"}, std::string{host}, "o/r");
+    REQUIRE(releases.size() == 1);
+    CHECK(releases.front().tag == "valid");
+}
+
 TEST_CASE("Net: FindReleaseForCommit", "[tester]") {
     using Common::Net::FindReleaseForCommit;
     using Common::Net::LinuxPackage;
@@ -190,14 +207,11 @@ TEST_CASE("Net: FindReleaseForCommit", "[tester]") {
         MakeCommitRelease("branch-dev-1", sha, "2026-01-01T00:00:00Z", windows),
         MakeCommitRelease("branch-dev-2", sha, "2026-03-01T00:00:00Z", windows),
         MakeCommitRelease("branch-dev-0", sha, "2026-02-01T00:00:00Z", windows),
-        // Targets a branch name, not a commit.
         MakeCommitRelease("daily", "dev", "2026-06-01T00:00:00Z", windows),
-        // Right commit, wrong platform.
         MakeCommitRelease("linux-only", sha, "2026-07-01T00:00:00Z", linux_files),
         MakeCommitRelease("other", std::string{kOtherSha}, "2026-08-01T00:00:00Z", windows),
     };
 
-    // Several matches: the most recently published one.
     const auto found = FindReleaseForCommit(releases, kSha, "windows-x86_64");
     REQUIRE(found);
     CHECK(found->tag == "branch-dev-2");
@@ -218,6 +232,25 @@ TEST_CASE("Net: FindReleaseForCommit", "[tester]") {
     CHECK_FALSE(FindReleaseForCommit(releases, "dev", "windows-x86_64").has_value());
     CHECK_FALSE(FindReleaseForCommit(releases, "", "windows-x86_64").has_value());
     CHECK_FALSE(FindReleaseForCommit({}, kSha, "windows-x86_64").has_value());
+}
+
+TEST_CASE("Net: release assets with the tag in the name", "[tester]") {
+    using Common::Net::FindReleaseForCommit;
+    const auto sha = std::string{kSha};
+    const auto versioned = MakeCommitRelease(
+        "branch-tagged", sha, "2026-09-01T00:00:00Z",
+        {"eglantine_branch-tagged_windows-x86_64.zip"});
+    const auto legacy = MakeCommitRelease("branch-legacy", sha, "2026-01-01T00:00:00Z",
+                                          {"eglantine-windows-x86_64.zip"});
+
+    const auto found = FindReleaseForCommit({versioned}, kSha, "windows-x86_64");
+    REQUIRE(found);
+    CHECK(found->tag == "branch-tagged");
+    const auto assets = found->GetPlatformAssets("windows-x86_64");
+    REQUIRE(assets.size() == 1);
+    CHECK(assets[0].filename == "eglantine_branch-tagged_windows-x86_64.zip");
+
+    CHECK(FindReleaseForCommit({legacy}, kSha, "windows-x86_64").has_value());
 }
 
 TEST_CASE("Net: commits from JSON", "[tester]") {

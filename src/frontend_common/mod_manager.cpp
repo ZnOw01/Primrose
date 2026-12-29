@@ -12,12 +12,11 @@
 
 namespace FrontendCommon {
 
-// TODO: Handle cases where the folder appears to contain multiple mods.
 std::vector<std::filesystem::path> GetModFolder(const std::string& root) {
     std::vector<std::filesystem::path> paths;
 
     auto callback = [&paths](const std::filesystem::directory_entry& entry) -> bool {
-        const auto name = entry.path().filename().string();
+        const auto name = Common::FS::PathToUTF8String(entry.path().filename());
         static const std::array<std::string, 5> valid_names = {"exefs",
                                                                "romfs",
                                                                "romfs_ext",
@@ -45,10 +44,8 @@ ModInstallResult InstallMod(const std::filesystem::path& path, const u64 program
     const auto mod_dir =
         DataManager::GetDataDir(DataManager::DataDir::Mods) / program_id_string / mod_name;
 
-    // pre-emptively remove any existing mod here
     std::filesystem::remove_all(mod_dir);
 
-    // now copy
     try {
         std::filesystem::copy(path, mod_dir, std::filesystem::copy_options::recursive);
         if (!copy)
@@ -58,9 +55,10 @@ ModInstallResult InstallMod(const std::filesystem::path& path, const u64 program
         return Failed;
     }
 
-    LOG_INFO(Frontend, "Copied mod from {} to {}", path.string(), mod_dir.string());
+    LOG_INFO(Frontend, "Copied mod from {} to {}", Common::FS::PathToUTF8String(path),
+             Common::FS::PathToUTF8String(mod_dir));
 
     return Success;
 }
 
-} // namespace FrontendCommon
+}

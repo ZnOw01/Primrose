@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -18,8 +19,11 @@
 #include "common/settings.h"
 #include "video_core/pipeline_cache_files.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw_resources.h"
+#include "video_core/renderer_vulkan/nvn/nvn_movie_network.h"
+#include "video_core/renderer_vulkan/nvn/nvn_pipeline_discovery.h"
 #include "video_core/renderer_vulkan/nvn/nvn_sampler_aniso.h"
 #include "video_core/sampler_overrides.h"
+#include "video_core/upscaler.h"
 
 VideoCommon::NvnCacheTransition VideoCommon::ClearShaderCachesForNvn(
     const std::filesystem::path& title_dir, bool mario_kart_world) {
@@ -62,7 +66,6 @@ VideoCommon::NvnCacheTransition VideoCommon::ClearShaderCachesForNvn(
     if (legacy_files.empty()) {
         return NvnCacheTransition::Unchanged;
     }
-    // Keep the evidence of an emulated run until every NVN cache file has been removed.
     const auto remove_file = [&](const fs::path& path) {
         if (!fs::is_directory(path, ec) && !ec) {
             fs::remove(path, ec);
@@ -89,16 +92,11 @@ namespace {
 constexpr u64 ARENA_CHUNK_SIZE = u64{4} << 20;
 constexpr u64 DUMMY_BUFFER_SIZE = 64 * 1024;
 constexpr u64 SHADOW_CHUNK_SIZE = u64{8} << 20;
-/// Chunks kept for reuse: the vertex staging of a busy frame (nvn_vertex_stage.h, 20-40 MiB at
-/// DK's city spot) fills a few chunks per submission, for every submission in flight, and a slow
-/// GPU keeps more frames in flight. With 16 kept, a run that shared the GPU with another emulator
-/// created and destroyed a chunk every third frame (F:/eg/results/vertex-stage2, L-new1-b).
 constexpr u32 MAX_FREE_SHADOWS = 32;
 constexpr u64 SHADOW_KEEP_MAX = u64{32} << 20;
+constexpr u32 MAX_FREE_DESCRIPTOR_POOLS = 32;
 constexpr u64 MAX_FREE_SHADOW_BYTES = u64{256} << 20;
 
-/// What a shadow of a storage range is bound as, and copied from and to the pool buffer; staged
-/// vertex and index ranges (nvn_vertex_stage.h) are carved from the same chunks.
 constexpr VkBufferUsageFlags SHADOW_USAGE =
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -108,20 +106,21 @@ constexpr VkBufferUsageFlags ARENA_USAGE =
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
 
 VkSamplerAddressMode WrapMode(u32 nvn) {
     switch (nvn) {
-    case 0: // CLAMP
-    case 7: // CLAMP_TO_EDGE
+    case 0:
+    case 7:
         return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     case 1:
         return VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    case 2: // MIRROR_CLAMP
-    case 3: // MIRROR_CLAMP_TO_EDGE
+    case 2:
+    case 3:
         return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
-    case 4: // MIRROR_CLAMP_TO_BORDER
-    case 5: // CLAMP_TO_BORDER
+    case 4:
+    case 5:
         return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     case 6:
         return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
@@ -131,13 +130,9 @@ VkSamplerAddressMode WrapMode(u32 nvn) {
 }
 
 VkCompareOp CompareOp(u32 nvn) {
-    // NVNcompareFunc NEVER=1 .. ALWAYS=8 -> VK_COMPARE_OP_NEVER=0 .. ALWAYS=7
     return static_cast<VkCompareOp>(std::clamp<u32>(nvn, 1, 8) - 1);
 }
 
-/// The sampler an NVN sampler descriptor asks for, before the diagnostic overrides, the reduction
-/// mode and the border colour (GetSampler adds those). `steps`: the doublings the Anisotropic
-/// Filtering setting adds (nvn_sampler_aniso.h); 0 is the guest's own sampler.
 VkSamplerCreateInfo SamplerInfoOf(const VC::SamplerDesc& d, s32 steps, f32 max_limit) {
     const u32 min = d.min_filter;
     const bool mipmapped = min >= 2;
@@ -158,7 +153,6 @@ VkSamplerCreateInfo SamplerInfoOf(const VC::SamplerDesc& d, s32 steps, f32 max_l
         .compareEnable = static_cast<VkBool32>(d.compare_mode == 1),
         .compareOp = CompareOp(d.compare_func),
         .minLod = mipmapped ? d.lod_min : 0.0f,
-        // A filter without mipmaps samples level 0 only.
         .maxLod = mipmapped ? d.lod_max : 0.25f,
         .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
         .unnormalizedCoordinates = VK_FALSE,
@@ -169,13 +163,19 @@ VkFormat DummyFormat() {
     return VK_FORMAT_R8G8B8A8_UNORM;
 }
 
-} // namespace
+}
 
-DrawResources::DrawResources(Context::Impl& impl_) : impl{impl_}, clears{impl_.device} {
+DrawResources::DrawResources(Context::Impl& impl_)
+    : impl{impl_}, clears{impl_.device}, upscale_decode{impl_.device} {
     shader_refresh = Settings::values.nvn_shader_refresh.GetValue();
     dummy_buffer = impl.CreateHostBuffer(DUMMY_BUFFER_SIZE, ARENA_USAGE, MemoryUsage::Upload);
     std::memset(dummy_buffer.Mapped().data(), 0, DUMMY_BUFFER_SIZE);
     dummy_buffer.Flush();
+    missing_input_buffer =
+        impl.CreateHostBuffer(sizeof(MISSING_INPUT_VALUE), ARENA_USAGE, MemoryUsage::Upload);
+    std::memcpy(missing_input_buffer.Mapped().data(), MISSING_INPUT_VALUE.data(),
+                sizeof(MISSING_INPUT_VALUE));
+    missing_input_buffer.Flush();
     sink_buffer =
         impl.CreateHostBuffer(SINK_SLICE_SIZE * SINK_SLICES, ARENA_USAGE, MemoryUsage::Upload);
     std::memset(sink_buffer.Mapped().data(), 0, SINK_SLICE_SIZE * SINK_SLICES);
@@ -209,12 +209,16 @@ PipelineCache& DrawResources::Cache() {
     if (!cache_instance) {
         std::scoped_lock lock{cache_mutex};
         PipelineCacheOptions options;
+        options.prefetch_graphics = !shader_refresh;
         options.async_compile =
             !shader_refresh && Settings::values.use_asynchronous_shaders.GetValue();
         options.graphics_pipeline_library = Settings::values.nvn_pipeline_library.GetValue();
+        options.gpl_optimize_after_presents = 30;
+        options.dedup_dynamic_state = true;
         options.sync_diet = Settings::values.nvn_sync_diet.GetValue();
         options.shader_notify = impl.options.shader_notify;
         options.load_progress = impl.options.load_progress;
+        options.raw_miss_reporting = true;
         cache_instance = std::make_unique<PipelineCache>(impl.device, std::move(options));
     }
     return *cache_instance;
@@ -227,19 +231,30 @@ void DrawResources::CollectCacheRows(std::vector<PipelineCache::Row>& rows) {
     }
 }
 
-void DrawResources::OpenCache(u64 title_id) {
+void DrawResources::OpenCache(u64 title_id, const std::array<u8, 32>& build_id) {
     if (cache_instance) {
         return;
     }
     PipelineCacheOptions options;
     options.title_id = title_id;
+    options.game_build_id = build_id;
+    const auto discovery = Discovery::PolicyForEnvironment(
+        !shader_refresh && Discovery::HasIdentity(title_id, build_id), std::getenv("EDEN_NX2_NVN_PORTABLE_DISCOVERY"));
+    options.record_portable_discovery = discovery.record;
+    options.read_portable_discovery = discovery.read;
     options.revision = Common::g_scm_rev;
-    options.prefetch_graphics = title_id == Settings::MarioKartWorldProgramId && !shader_refresh;
+    options.prefetch_graphics = !shader_refresh;
     options.async_compile = !shader_refresh && Settings::values.use_asynchronous_shaders.GetValue();
     options.graphics_pipeline_library = Settings::values.nvn_pipeline_library.GetValue();
+    options.gpl_optimize_after_presents = 30;
+    options.dedup_dynamic_state = true;
     options.sync_diet = Settings::values.nvn_sync_diet.GetValue();
     options.shader_notify = impl.options.shader_notify;
     options.load_progress = impl.options.load_progress;
+    options.raw_miss_reporting = true;
+    if (!shader_refresh) {
+        options.library_programs = impl.options.library_programs;
+    }
     if (options.async_compile) {
         LOG_INFO(Render_Vulkan,
                  "[nvn] asynchronous shaders on: run-time pipeline compiles run on workers; the "
@@ -265,8 +280,6 @@ void DrawResources::OpenCache(u64 title_id) {
         LOG_INFO(Render_Vulkan, "[nvn] cleared shader caches for {:016x} on the switch from "
                                 "Emulated GPU to VTX-HLE", title_id);
     }
-    // Isolate MKW's warm-start rendering regression from the opaque NVIDIA cache while keeping
-    // the portable pipeline records available for preload.
     if (title_id == Settings::MarioKartWorldProgramId && impl.device.IsNvidia() &&
         options.driver_cache_file && !shader_refresh) {
         options.driver_cache_file = false;
@@ -280,9 +293,6 @@ void DrawResources::OpenCache(u64 title_id) {
                  "[nvn] periodic shader refresh on: fresh synchronous compiles every 60 seconds; "
                  "disk caches are not read or written");
     } else if (!Settings::values.use_disk_shader_cache.GetValue()) {
-        // As on the emulated GPU (no LoadDiskResources, no cache file): nothing is read from or
-        // written to the profile's shader directory; every pipeline is translated and compiled
-        // when a draw first needs it.
         LOG_INFO(Render_Vulkan,
                  "[nvn] disk shader cache off (use_disk_shader_cache): pipelines are not loaded "
                  "from or saved to disk");
@@ -290,8 +300,6 @@ void DrawResources::OpenCache(u64 title_id) {
         LOG_ERROR(Render_Vulkan, "[nvn] could not clear {}; running with an in-memory cache",
                   title_dir.string());
     } else if (isolated_cache) {
-        // A/B runs that must not share a profile's cache at all (the cache files of one
-        // directory are pruned to a few). The cache creates the directory.
         options.directory = own_dir;
         LOG_INFO(Render_Vulkan, "[nvn] pipeline cache directory: {}", options.directory.string());
     } else {
@@ -307,6 +315,13 @@ void DrawResources::OpenCache(u64 title_id) {
 }
 DrawResources::~DrawResources() = default;
 
+void DrawResources::OnPresent() {
+    std::scoped_lock lock{cache_mutex};
+    if (cache_instance) {
+        cache_instance->OnPresent();
+    }
+}
+
 void DrawResources::MaybeRefreshShaders() {
     if (!shader_refresh || !cache_instance) {
         return;
@@ -318,8 +333,6 @@ void DrawResources::MaybeRefreshShaders() {
         try {
             cache_instance->ClearShaders();
         } catch (const std::exception& e) {
-            // A failed replacement allocation leaves the old cache usable. The present's GPU
-            // work is already submitted: do not fail its flight because a refresh failed.
             LOG_WARNING(Render_Vulkan,
                         "[nvn] shader cache refresh failed; keeping current shaders: {}", e.what());
         }
@@ -338,8 +351,6 @@ void DrawResources::TraceDispatch(bool tensor_like) {
 
 void DrawResources::TracePresent(u64 present) {
     FrameTrace& t = frame_trace;
-    // The main scene target is the largest render pass extent that more than one pass uses; the
-    // line is logged every 30th present and whenever that size changes.
     std::pair<u32, u32> main{};
     u64 main_area = 0;
     u32 total = 0;
@@ -382,39 +393,79 @@ void DrawResources::NoteAsyncSkips(u64 present) {
     if (draws == noted_draw_skips) {
         return;
     }
-    counters.frames_with_async_skips.fetch_add(1, std::memory_order_relaxed);
-    // One line per frame with skips, for the pop-in analysis; bounded so a pathological run
-    // cannot flood the log.
+    const u64 absent = counters.shapes_absent.load(std::memory_order_relaxed);
+    const u64 open = counters.shapes_left_open.load(std::memory_order_relaxed);
+    const u64 depth_passes = counters.depth_passes_left_out.load(std::memory_order_relaxed);
+    ++counters.frames_with_async_skips;
     constexpr u64 MAX_LINES = 6000;
     if (async_skip_lines < MAX_LINES) {
         ++async_skip_lines;
         LOG_INFO(Render_Vulkan,
-                 "[nvn] async pipelines: present {}: {} draws skipped awaiting a pipeline", present,
-                 draws - noted_draw_skips);
+                 "[nvn] async pipelines: present {}: {} draws skipped awaiting a pipeline, {} of "
+                 "them with their depth pass left out and {} with it drawn; {} depth draws left out",
+                 present, draws - noted_draw_skips, absent - noted_shapes_absent,
+                 open - noted_shapes_left_open, depth_passes - noted_depth_passes);
     }
+    noted_shapes_absent = absent;
+    noted_shapes_left_open = open;
+    noted_depth_passes = depth_passes;
     noted_draw_skips = draws;
 }
 
 void DrawResources::OnProgramCreated(const std::shared_ptr<const VC::ProgramDesc>& program) {
     const VC::ProgramDesc& desc = *program;
     std::array<u64, STAGE_COUNT> hashes{};
-    std::array<StageProgram, STAGE_COUNT> stages{};
     for (u32 stage = 0; stage < STAGE_COUNT; ++stage) {
         if (!desc.control[stage].empty() && !desc.code[stage].empty()) {
             hashes[stage] = HashProgramStage(desc.control[stage], desc.code[stage]);
-            stages[stage] = {hashes[stage], &desc.control[stage], &desc.code[stage]};
         }
     }
     program_hashes[desc.serial] = hashes;
-    PipelineCache* cache{};
-    {
-        std::scoped_lock lock{cache_mutex};
-        cache = cache_instance.get();
+    if (!shader_refresh) {
+        unsubmitted_programs.insert(desc.serial);
     }
-    if (cache != nullptr && cache->UsesGraphicsPipelineLibrary()) {
-        // The stage pointers stay valid: the cache keeps `program` until it is done.
-        cache->PrepareProgram(stages, program);
+    if (!shader_refresh && cache_instance) {
+        std::array<StageProgram, STAGE_COUNT> stages{};
+        for (u32 stage = 0; stage < STAGE_COUNT; ++stage) {
+            if (hashes[stage] != 0) {
+                stages[stage] = {hashes[stage], &desc.control[stage], &desc.code[stage]};
+            }
+        }
+        cache_instance->PrepareProgram(stages, program);
     }
+    if (!desc.control[STAGE_COMPUTE].empty()) {
+        ParsedComputeControl parsed;
+        parsed.clear_grass_counter = VC::IsMkwGrassCull(desc.code[STAGE_COMPUTE]);
+        parsed.control = VC::ParseControl(desc.control[STAGE_COMPUTE], parsed.error);
+        if (!shader_refresh && cache_instance && hashes[STAGE_COMPUTE] != 0 && parsed.control &&
+            parsed.control->has_compute_counts) {
+            const auto& code = desc.code[STAGE_COMPUTE];
+            const size_t bytes = (std::min<size_t>)(code.size(), parsed.control->inst_bytes);
+            const bool tensor = VideoCore::Upscaler::CodeUsesTensorMath({code.data(), bytes});
+            const bool movie = IsMovieNetworkProgram(parsed.control->thread_group, tensor) &&
+                               cache_instance->Profile().support_cooperative_hmma;
+            if (movie) {
+                LOG_INFO(Render_Vulkan,
+                         "[nvn] movie network program {:016x} created: group {}x{}x{}, {} textures, "
+                         "{} images",
+                         hashes[STAGE_COMPUTE], parsed.control->thread_group[0],
+                         parsed.control->thread_group[1], parsed.control->thread_group[2],
+                         parsed.control->compute.texture_count,
+                         parsed.control->compute.image_count);
+            }
+            if (!tensor || movie) {
+                cache_instance->PrepareCompute(
+                    {hashes[STAGE_COMPUTE], &desc.control[STAGE_COMPUTE], &code}, program, movie);
+            }
+        }
+        compute_controls[desc.serial] = std::move(parsed);
+    }
+}
+
+void DrawResources::ReleaseProgram(u64 serial) {
+    program_hashes.erase(serial);
+    unsubmitted_programs.erase(serial);
+    compute_controls.erase(serial);
 }
 
 void DrawResources::RefreshSamplerSetting() {
@@ -427,7 +478,6 @@ void DrawResources::RefreshSamplerSetting() {
 
 namespace {
 
-/// The border colour of a sampler without custom border colours: the nearest built-in one.
 VkBorderColor BuiltinBorderColor(const VC::SamplerDesc& d) {
     const bool opaque = d.border[3] > 0.5f;
     const bool white = d.border[0] > 0.5f;
@@ -436,7 +486,7 @@ VkBorderColor BuiltinBorderColor(const VC::SamplerDesc& d) {
                    : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
 }
 
-} // namespace
+}
 
 VkSampler DrawResources::GetSampler(u64 serial, bool boosted) {
     const auto desc_it = impl.samplers.find(serial);
@@ -444,8 +494,6 @@ VkSampler DrawResources::GetSampler(u64 serial, bool boosted) {
         return *fallback_sampler;
     }
     const VC::SamplerDesc& d = desc_it->second;
-    // The key: a sampler the setting leaves alone is the guest's own for every setting, one the
-    // setting changes is built per setting value, so a changed setting never reuses a VkSampler.
     const s32 steps = SamplerStepsKey(d, boosted ? anisotropy_steps : 0, max_sampler_anisotropy);
     if (const auto it = samplers.find(serial); it != samplers.end()) {
         for (const SamplerVariant& variant : it->second) {
@@ -455,8 +503,6 @@ VkSampler DrawResources::GetSampler(u64 serial, bool boosted) {
         }
     }
     VkSamplerCreateInfo info = SamplerInfoOf(d, steps, max_sampler_anisotropy);
-    // EDEN_NX2_FORCE_FILTER / EDEN_NX2_FORCE_ANISO / EDEN_NX2_SAMPLER_DIAGNOSTICS
-    // (video_core/sampler_overrides.h): the same diagnostics as the legacy Sampler.
     bool forced = VideoCore::SamplerOverrides::ApplyFilters(info.magFilter, info.minFilter,
                                                             info.mipmapMode, info.maxAnisotropy);
     forced |= VideoCore::SamplerOverrides::ApplyLod(info.minLod, info.maxLod);
@@ -476,7 +522,6 @@ VkSampler DrawResources::GetSampler(u64 serial, bool boosted) {
                          : d.reduction == 2 ? VK_SAMPLER_REDUCTION_MODE_MAX
                                             : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
     };
-    // A compare sampler must use WEIGHTED_AVERAGE (VUID-VkSamplerCreateInfo-compareEnable-01423).
     if (d.reduction != 0 && info.compareEnable == VK_FALSE &&
         impl.device.IsExtSamplerFilterMinmaxSupported()) {
         info.pNext = &reduction;
@@ -515,8 +560,6 @@ std::optional<VideoCommon::PathDiff::Sampler> DrawResources::DescribeSampler(u64
         return std::nullopt;
     }
     const VC::SamplerDesc& d = desc_it->second;
-    // What the emulated path reports too: the sampler with the setting applied, before its
-    // per-view reduction.
     const VkSamplerCreateInfo info = SamplerInfoOf(
         d, SamplerStepsKey(d, anisotropy_steps, max_sampler_anisotropy), max_sampler_anisotropy);
     const bool border_used = info.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
@@ -535,7 +578,6 @@ std::optional<VideoCommon::PathDiff::Sampler> DrawResources::DescribeSampler(u64
         .max_anisotropy = info.maxAnisotropy,
         .compare = info.compareEnable != VK_FALSE,
         .compare_op = static_cast<u32>(info.compareOp),
-        // Only meaningful when an address mode clamps to the border (0 otherwise, both paths).
         .border_color = static_cast<u32>(!border_used ? VkBorderColor{}
                                          : impl.device.IsCustomBorderColorUsable()
                                              ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT
@@ -559,15 +601,13 @@ void DrawResources::ReleaseSampler(u64 serial, u64 after_seq) {
     impl.retired.push_back({after_seq, [variants]() mutable { variants->clear(); }});
 }
 
-VkImageView DrawResources::GetView(const Texture& texture, const ViewKey& key) {
-    // A stand-in changes BC format when a later upload classifies it differently (smart BC,
-    // RefitStandin recreates its image as BC1/BC4/BC5/BC3). A ViewKey made before that (a clear's,
-    // an attachment's, one memoised by a caller) still names the old format, and a view of another
-    // BC class than the image's is invalid usage: NVIDIA loses the device on it. Such a draw is
-    // left without the texture for this binding (the next binding pass rebuilds the key from the
-    // storage, ViewKeyOf) instead of creating the view.
+VkImageView DrawResources::GetView(const Texture& texture, const ViewKey& key,
+                                   bool for_framebuffer) {
     const ViewKey& key_valid = key;
-    if (texture.storage && texture.storage->host.bc_standin &&
+    if (!texture.storage) {
+        return VK_NULL_HANDLE;
+    }
+    if (texture.storage->host.bc_standin &&
         !ViewsBcStandin(key.format, texture.storage->host.format)) {
         static std::atomic<u32> skipped{0};
         if (skipped.fetch_add(1) < 16) {
@@ -579,25 +619,26 @@ VkImageView DrawResources::GetView(const Texture& texture, const ViewKey& key) {
         }
         return VK_NULL_HANDLE;
     }
-    // The texture remembers its texture_views node (stable until TakeViews erases it).
-    if (texture.view_slot == nullptr || texture.view_slot_epoch != views_epoch) {
-        auto& fresh = const_cast<Texture&>(texture);
-        fresh.view_slot = &texture_views[texture.serial];
-        fresh.view_slot_epoch = views_epoch;
+    if (!texture.views) {
+        texture.views = texture.storage->views.lock();
+        if (!texture.views) {
+            texture.views = std::make_shared<TextureViews>();
+            texture.views->storage = texture.storage;
+            texture.storage->views = texture.views;
+        }
     }
-    TextureViews& views = *static_cast<TextureViews*>(texture.view_slot);
-    if (!views.storage) {
-        views.storage = texture.storage;
-    }
+    TextureViews& views = *texture.views;
     for (auto& [existing, view] : views.views) {
         if (existing == key_valid) {
+            if (for_framebuffer) {
+                views.used_in_framebuffer = true;
+            }
             return *view;
         }
     }
     const auto swizzle = [&](u32 shift) {
         return static_cast<VkComponentSwizzle>((key.swizzle >> shift) & 0xF);
     };
-    // A view inherits the image's usage; a format without storage support (sRGB) must not claim it.
     VkImageViewUsageCreateInfo usage_info{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
         .pNext = nullptr,
@@ -631,6 +672,9 @@ VkImageView DrawResources::GetView(const Texture& texture, const ViewKey& key) {
             },
         });
         views.views.emplace_back(key_valid, std::move(view));
+        if (for_framebuffer) {
+            views.used_in_framebuffer = true;
+        }
         return *views.views.back().second;
     } catch (const vk::Exception& exception) {
         LOG_ERROR(Render_Vulkan,
@@ -642,29 +686,31 @@ VkImageView DrawResources::GetView(const Texture& texture, const ViewKey& key) {
     }
 }
 
-std::vector<vk::ImageView> DrawResources::TakeStorageViews(const Storage& storage) {
+std::vector<vk::ImageView> DrawResources::TakeStorageViews(Storage& storage) {
+    const auto shared = storage.views.lock();
+    if (!shared || shared->views.empty()) {
+        return {};
+    }
     std::vector<vk::ImageView> taken;
-    for (auto& [serial, views] : texture_views) {
-        if (views.storage.get() != &storage) {
-            continue;
-        }
-        for (auto& [key, view] : views.views) {
-            taken.push_back(std::move(view));
-        }
-        views.views.clear();
+    taken.reserve(shared->views.size());
+    for (auto& [key, view] : shared->views) {
+        taken.push_back(std::move(view));
+    }
+    shared->views.clear();
+    ++storage.view_epoch;
+    if (std::exchange(shared->used_in_framebuffer, false)) {
+        ++framebuffer_views_epoch;
     }
     return taken;
 }
 
-std::shared_ptr<TextureViews> DrawResources::TakeViews(u64 serial) {
-    const auto it = texture_views.find(serial);
-    if (it == texture_views.end()) {
-        return nullptr;
+std::shared_ptr<TextureViews> DrawResources::TakeViews(Texture& texture) {
+    auto views = std::move(texture.views);
+    if (views && views->used_in_framebuffer) {
+        ++framebuffer_views_epoch;
     }
-    auto result = std::make_shared<TextureViews>(std::move(it->second));
-    texture_views.erase(it);
-    ++views_epoch;
-    return result;
+    texture.descriptor.view = VK_NULL_HANDLE;
+    return views;
 }
 
 DrawResources::Scratch* DrawResources::FindScratch(const Storage& storage) {
@@ -685,6 +731,7 @@ DrawResources::Scratch* DrawResources::GetScratch(const Storage& source, u32 slo
             s.extent.depth == source.extent.depth && s.levels == source.levels &&
             s.layers == source.layers && s.aspect == source.aspect &&
             (s.create_flags & cube_flag) == cube_flag) {
+            scratch.storage->last_used_present = impl.stats.presents.load(std::memory_order_relaxed);
             return &scratch;
         }
     }
@@ -721,14 +768,15 @@ DrawResources::Scratch* DrawResources::GetScratch(const Storage& source, u32 slo
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        });
+        }, false, true);
     } catch (const vk::Exception& exception) {
         LOG_ERROR(Render_Vulkan, "[nvn] feedback scratch image ({}x{}x{}, format {}) failed: {}",
                   source.extent.width, source.extent.height, source.extent.depth,
                   static_cast<int>(source.host.format), exception.what());
         return nullptr;
     }
-    // Written by copies only: no guest bytes behind it, nothing to upload or check.
+    storage->vram_bytes = storage->image.GetMemoryBlock().size;
+    storage->last_used_present = impl.stats.presents.load(std::memory_order_relaxed);
     storage->contents_valid = true;
     storage->origin = StorageOrigin::Gpu;
     auto texture = std::make_shared<Texture>();
@@ -754,6 +802,7 @@ DrawResources::Scratch* DrawResources::GetRetypedScratch(const Storage& source, 
             s.extent.width == extent.width && s.extent.height == extent.height &&
             s.extent.depth == 1 &&
             s.layers == layers && s.aspect == source.aspect) {
+            scratch.storage->last_used_present = impl.stats.presents.load(std::memory_order_relaxed);
             return &scratch;
         }
     }
@@ -794,6 +843,7 @@ DrawResources::Scratch* DrawResources::GetRetypedScratch(const Storage& source, 
                   cube ? "cube" : target == RetypeTarget::Row ? "1D" : "3D", exception.what());
         return nullptr;
     }
+    storage->last_used_present = impl.stats.presents.load(std::memory_order_relaxed);
     storage->contents_valid = true;
     storage->origin = StorageOrigin::Gpu;
     auto texture = std::make_shared<Texture>();
@@ -802,6 +852,25 @@ DrawResources::Scratch* DrawResources::GetRetypedScratch(const Storage& source, 
     texture->host = storage->host;
     scratch_images.push_back({std::move(storage), std::move(texture), slot});
     return &scratch_images.back();
+}
+
+void DrawResources::TrimScratchImages(u64 present, u64 max_age) {
+    constexpr size_t MAX_RELEASES = 8;
+    const u64 completed = impl.completed_seq.load(std::memory_order_acquire);
+    size_t released = 0;
+    std::erase_if(scratch_images, [&](const Scratch& scratch) {
+        const Storage& s = *scratch.storage;
+        const u64 keep = s.vram_bytes > Device::SeparatePoolBlockSize / 2 ? 2 : max_age;
+        if (released >= MAX_RELEASES || present < s.last_used_present ||
+            present - s.last_used_present < keep || scratch.texture.use_count() != 1 ||
+            scratch.texture->views.use_count() > 1 ||
+            scratch.storage.use_count() != (scratch.texture->views ? 3 : 2) ||
+            s.InUseAfter(completed)) {
+            return false;
+        }
+        ++released;
+        return true;
+    });
 }
 
 std::shared_ptr<ArenaChunk> DrawResources::AcquireArena(u64 min_size) {
@@ -825,11 +894,12 @@ std::shared_ptr<ArenaChunk> DrawResources::AcquireArena(u64 min_size) {
 }
 
 void DrawResources::ReleaseArenas(std::vector<std::shared_ptr<ArenaChunk>>& chunks) {
-    std::scoped_lock lock{arena_mutex};
-    for (auto& chunk : chunks) {
-        // Keep the pool small: oversize one-offs are dropped.
-        if (chunk->size == ARENA_CHUNK_SIZE && free_arenas.size() < 8) {
-            free_arenas.push_back(std::move(chunk));
+    {
+        std::scoped_lock lock{arena_mutex};
+        for (auto& chunk : chunks) {
+            if (chunk->size == ARENA_CHUNK_SIZE && free_arenas.size() < 8) {
+                free_arenas.push_back(std::move(chunk));
+            }
         }
     }
     chunks.clear();
@@ -838,19 +908,31 @@ void DrawResources::ReleaseArenas(std::vector<std::shared_ptr<ArenaChunk>>& chun
 std::shared_ptr<ShadowChunk> DrawResources::AcquireShadow(u64 min_size) {
     {
         std::scoped_lock lock{shadow_mutex};
+        auto best = free_shadows.end();
         for (auto it = free_shadows.begin(); it != free_shadows.end(); ++it) {
-            if ((*it)->size >= min_size) {
-                std::shared_ptr<ShadowChunk> chunk = std::move(*it);
-                free_shadows.erase(it);
-                chunk->used = 0;
-                return chunk;
+            if ((*it)->size >= min_size &&
+                !(min_size <= SHADOW_KEEP_MAX && (*it)->size > SHADOW_KEEP_MAX) &&
+                (best == free_shadows.end() || (*it)->size < (*best)->size)) {
+                best = it;
+                if ((*it)->size == (std::max)(min_size, SHADOW_CHUNK_SIZE)) {
+                    break;
+                }
             }
+        }
+        if (best != free_shadows.end()) {
+            std::swap(*best, free_shadows.back());
+            auto chunk = std::move(free_shadows.back());
+            free_shadows.pop_back();
+            chunk->used = 0;
+            return chunk;
         }
     }
     auto chunk = std::make_shared<ShadowChunk>();
-    // A multiple of 256: staged vertex copies by shader write whole 16-byte units up to the end of
-    // their allocation (AppendVertexStageTasks).
-    chunk->size = ((std::max)(min_size, SHADOW_CHUNK_SIZE) + 255) / 256 * 256;
+    const u64 granularity = impl.LimitedVram() && min_size > SHADOW_KEEP_MAX
+                                ? SHADOW_CHUNK_SIZE
+                                : 256;
+    chunk->size = ((std::max)(min_size, SHADOW_CHUNK_SIZE) + granularity - 1) /
+                  granularity * granularity;
     try {
         chunk->buffer = impl.CreateHostBuffer(chunk->size, SHADOW_USAGE, MemoryUsage::DeviceLocal,
                                               AllocationKind::Shadow);
@@ -864,23 +946,78 @@ std::shared_ptr<ShadowChunk> DrawResources::AcquireShadow(u64 min_size) {
 }
 
 void DrawResources::ReleaseShadows(std::vector<std::shared_ptr<ShadowChunk>>& chunks) {
-    std::scoped_lock lock{shadow_mutex};
-    u64 free_bytes = 0;
-    for (const auto& existing : free_shadows) {
-        free_bytes += existing->size;
-    }
-    for (auto& chunk : chunks) {
-        // Chunks up to SHADOW_KEEP_MAX stay: the alias transfer's scratch buffer is a chunk sized
-        // to the shared bytes of two textures, asked for many times a second.
-        if (chunk->size <= SHADOW_KEEP_MAX && free_shadows.size() < MAX_FREE_SHADOWS &&
-            free_bytes + chunk->size <= MAX_FREE_SHADOW_BYTES) {
-            free_bytes += chunk->size;
-            free_shadows.push_back(std::move(chunk));
-        } else {
-            counters.shadow_chunks_destroyed.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::scoped_lock lock{shadow_mutex};
+        u64 free_bytes = 0;
+        for (const auto& existing : free_shadows) {
+            free_bytes += existing->size;
+        }
+        for (auto& chunk : chunks) {
+            const u64 keep_max = impl.LimitedVram() ? (u64{64} << 20) : SHADOW_KEEP_MAX;
+            if (chunk->size <= keep_max && free_shadows.size() < MAX_FREE_SHADOWS &&
+                free_bytes + chunk->size <= MAX_FREE_SHADOW_BYTES) {
+                free_bytes += chunk->size;
+                free_shadows.push_back(std::move(chunk));
+            } else {
+                counters.shadow_chunks_destroyed.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     chunks.clear();
+}
+
+std::shared_ptr<vk::DescriptorPool> DrawResources::AcquireDescriptorPool(u32 max_sets) {
+    {
+        std::scoped_lock lock{descriptor_pool_mutex};
+        while (!free_descriptor_pools.empty()) {
+            std::shared_ptr<vk::DescriptorPool> pool = std::move(free_descriptor_pools.back());
+            free_descriptor_pools.pop_back();
+            if (!pool) {
+                continue;
+            }
+            try {
+                pool->Reset();
+                return pool;
+            } catch (const vk::Exception& exception) {
+                LOG_WARNING(Render_Vulkan, "[nvn] descriptor pool reset failed: {}",
+                            exception.what());
+            }
+        }
+    }
+    const std::array<VkDescriptorPoolSize, 6> sizes{{
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, max_sets * 24},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_sets * 16},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, max_sets * 48},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, max_sets * 8},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, max_sets * 4},
+        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, max_sets * 4},
+    }};
+    try {
+        return std::make_shared<vk::DescriptorPool>(impl.device.GetLogical().CreateDescriptorPool({
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .maxSets = max_sets,
+            .poolSizeCount = static_cast<u32>(sizes.size()),
+            .pPoolSizes = sizes.data(),
+        }));
+    } catch (const vk::Exception& exception) {
+        LOG_ERROR(Render_Vulkan, "[nvn] descriptor pool creation failed: {}", exception.what());
+        return nullptr;
+    }
+}
+
+void DrawResources::ReleaseDescriptorPools(
+    std::vector<std::shared_ptr<vk::DescriptorPool>>& pools) {
+    {
+        std::scoped_lock lock{descriptor_pool_mutex};
+        for (auto& pool : pools) {
+            if (pool && free_descriptor_pools.size() < MAX_FREE_DESCRIPTOR_POOLS) {
+                free_descriptor_pools.push_back(std::move(pool));
+            }
+        }
+    }
+    pools.clear();
 }
 
 VkBuffer DrawResources::DummyBuffer() {
@@ -893,7 +1030,7 @@ u64 DrawResources::SinkSlice(u64 program_hash, u32 stage, u32 slot) {
         return (u64{it->second} + 1) * SINK_SLICE_SIZE;
     }
     if (sink_keys.size() + 1 >= SINK_SLICES) {
-        return 0; // the shared slice
+        return 0;
     }
     const u32 index = static_cast<u32>(sink_keys.size());
     sink_keys.push_back({program_hash, stage, slot, false});
@@ -973,7 +1110,7 @@ VkImageView DrawResources::DummyView(VkImageViewType type) {
         index = 5;
         layers = 2;
         break;
-    default: // CUBE_ARRAY
+    default:
         index = 6;
         layers = 6;
         flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -1083,4 +1220,4 @@ VkBuffer DrawResources::ProgramConstants(const PipelineBase& pipeline, u32 stage
     return *buffer;
 }
 
-} // namespace Vulkan::Nvn
+}

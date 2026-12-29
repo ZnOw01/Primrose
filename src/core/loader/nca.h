@@ -22,19 +22,11 @@ namespace Loader {
 
 class AppLoader_DeconstructedRomDirectory;
 
-/// Loads an NCA file
 class AppLoader_NCA final : public AppLoader {
 public:
     explicit AppLoader_NCA(FileSys::VirtualFile file_, u64 update_only_program_id = 0);
     ~AppLoader_NCA() override;
 
-    /**
-     * Identifies whether or not the given file is an NCA file.
-     *
-     * @param nca_file The file to identify.
-     *
-     * @return FileType::NCA, or FileType::Error if the file is not an NCA file.
-     */
     static FileType IdentifyType(const FileSys::VirtualFile& nca_file);
 
     FileType GetFileType() const override {
@@ -46,6 +38,7 @@ public:
     ResultStatus VerifyIntegrity(std::function<bool(size_t, size_t)> progress_callback) override;
 
     ResultStatus ReadRomFS(FileSys::VirtualFile& dir) override;
+    ResultStatus ReadExeFS(Core::System& system, FileSys::VirtualDir& out_exefs) override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
     ResultStatus ReadControlData(FileSys::NACP& out_control) override;
     ResultStatus ReadTitle(std::string& out_title) override;
@@ -64,4 +57,4 @@ private:
     std::unique_ptr<AppLoader_DeconstructedRomDirectory> directory_loader;
 };
 
-} // namespace Loader
+}

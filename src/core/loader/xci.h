@@ -11,7 +11,7 @@ namespace FileSys {
 class ContentProvider;
 class NACP;
 class XCI;
-} // namespace FileSys
+}
 
 namespace Service::FileSystem {
 class FileSystemController;
@@ -21,7 +21,6 @@ namespace Loader {
 
 class AppLoader_NCA;
 
-/// Loads an XCI file
 class AppLoader_XCI final : public AppLoader {
 public:
     explicit AppLoader_XCI(FileSys::VirtualFile file_,
@@ -30,13 +29,6 @@ public:
                            std::size_t program_index);
     ~AppLoader_XCI() override;
 
-    /**
-     * Identifies whether or not the given file is an XCI file.
-     *
-     * @param xci_file The file to identify.
-     *
-     * @return FileType::XCI, or FileType::Error if the file is not an XCI file.
-     */
     static FileType IdentifyType(const FileSys::VirtualFile& xci_file);
 
     FileType GetFileType() const override {
@@ -48,6 +40,7 @@ public:
     ResultStatus VerifyIntegrity(std::function<bool(size_t, size_t)> progress_callback) override;
 
     ResultStatus ReadRomFS(FileSys::VirtualFile& out_file) override;
+    ResultStatus ReadExeFS(Core::System& system, FileSys::VirtualDir& out_exefs) override;
     ResultStatus ReadUpdateRaw(FileSys::VirtualFile& out_file) override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
     ResultStatus ReadProgramIds(std::vector<u64>& out_program_ids) override;
@@ -69,4 +62,4 @@ private:
     std::unique_ptr<FileSys::NACP> nacp_file;
 };
 
-} // namespace Loader
+}

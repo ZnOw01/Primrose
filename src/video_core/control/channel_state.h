@@ -42,28 +42,23 @@ struct ChannelState {
     struct Payload {
         explicit Payload(Core::System& system, MemoryManager& memory_manager, ChannelState& channel_state);
 
-        /// 3D engine
         Engines::Maxwell3D maxwell_3d;
-        /// 2D engine
         Engines::Fermi2D fermi_2d;
-        /// Compute engine
         Engines::KeplerCompute kepler_compute;
-        /// DMA engine
         Engines::MaxwellDMA maxwell_dma;
-        /// Inline memory engine
         Engines::KeplerMemory kepler_memory;
-        /// NV01 Timer
         Engines::Nv01Timer nv01_timer;
         DmaPusher dma_pusher;
     };
     std::optional<Payload> payload;
-    MemoryManager* memory_manager = nullptr;
+    std::shared_ptr<MemoryManager> memory_manager;
 
     s32 bind_id = -1;
     u64 program_id = 0;
     bool initialized = false;
+    bool closing = false;
 };
 
-} // namespace Control
+}
 
-} // namespace Tegra
+}

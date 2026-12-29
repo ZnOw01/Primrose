@@ -15,6 +15,7 @@
 #include "common/dynamic_library.h"
 #include "common/logging.h"
 #include "qt_common/util/vk.h"
+#include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_instance.h"
 #include "video_core/vulkan_common/vulkan_library.h"
@@ -26,16 +27,17 @@ class QWindow;
 
 namespace VkDeviceInfo {
 Record::Record(std::string_view name_, const std::vector<VkPresentModeKHR>& vsync_modes_,
-               bool has_broken_compute_, Capabilities capabilities_)
+               bool has_broken_compute_, Capabilities capabilities_, u64 device_local_memory_,
+               bool integrated_, bool software_)
     : name{name_}, vsync_support{vsync_modes_}, has_broken_compute{has_broken_compute_},
-      capabilities{std::move(capabilities_)} {}
+      capabilities{std::move(capabilities_)}, device_local_memory{device_local_memory_},
+      integrated{integrated_}, software{software_} {}
 
 Record::~Record() = default;
 
-void PopulateRecords(std::vector<Record>& records, QWindow* window) try {
+void PopulateRecords(std::vector<Record>& records, QWindow* window) {
     using namespace Vulkan;
 
-    // Create a test window with a Vulkan surface type for checking present modes.
     QWindow test_window(window);
     test_window.setSurfaceType(QWindow::VulkanSurface);
     test_window.create();
@@ -43,9 +45,26 @@ void PopulateRecords(std::vector<Record>& records, QWindow* window) try {
 
     vk::InstanceDispatch dld;
     const auto library = OpenLibrary();
-    const vk::Instance instance = CreateInstance(*library, dld, VK_API_VERSION_1_1, wsi.type);
-    const std::vector<VkPhysicalDevice> physical_devices = instance.EnumeratePhysicalDevices();
-    vk::SurfaceKHR surface = CreateSurface(instance, wsi);
+    vk::Instance instance;
+    if (const VkResult result = TryCreateInstance(*library, dld, VK_API_VERSION_1_1, instance,
+                                                  wsi.type);
+        result != VK_SUCCESS) {
+        LOG_ERROR(Frontend, "Failed to create a Vulkan instance for device enumeration: {}",
+                  string_VkResult(result));
+        return;
+    }
+    std::vector<VkPhysicalDevice> physical_devices;
+    if (const VkResult result = instance.EnumeratePhysicalDevices(physical_devices);
+        result != VK_SUCCESS) {
+        LOG_ERROR(Frontend, "Failed to enumerate Vulkan devices: {}", string_VkResult(result));
+        return;
+    }
+    vk::SurfaceKHR surface;
+    if (const VkResult result = TryCreateSurface(instance, wsi, surface); result != VK_SUCCESS) {
+        LOG_ERROR(Frontend, "Failed to create a surface for device enumeration: {}",
+                  string_VkResult(result));
+        return;
+    }
 
     records.clear();
     records.reserve(physical_devices.size());
@@ -53,8 +72,13 @@ void PopulateRecords(std::vector<Record>& records, QWindow* window) try {
         const auto physical_device = vk::PhysicalDevice(device, dld);
         std::string name = physical_device.GetProperties().deviceName;
 
-        const std::vector<VkPresentModeKHR> present_modes =
-            physical_device.GetSurfacePresentModesKHR(*surface);
+        std::vector<VkPresentModeKHR> present_modes;
+        if (const VkResult result = physical_device.GetSurfacePresentModesKHR(*surface, present_modes);
+            result != VK_SUCCESS) {
+            LOG_WARNING(Frontend, "Could not list present modes for {}: {}", name,
+                        string_VkResult(result));
+            continue;
+        }
 
         VkPhysicalDeviceDriverProperties driver_properties{};
         driver_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
@@ -79,21 +103,32 @@ void PopulateRecords(std::vector<Record>& records, QWindow* window) try {
         Capabilities capabilities;
         capabilities.vendor_id = properties.properties.vendorID;
         capabilities.driver_id = static_cast<u32>(driverID);
-        try {
-            for (const VkExtensionProperties& extension :
-                 physical_device.EnumerateDeviceExtensionProperties()) {
+        std::vector<VkExtensionProperties> extensions;
+        if (const VkResult result = physical_device.EnumerateDeviceExtensionProperties(extensions);
+            result == VK_SUCCESS) {
+            for (const auto& extension : extensions) {
                 capabilities.extensions.emplace_back(extension.extensionName);
             }
-        } catch (const Vulkan::vk::Exception& exception) {
+        } else {
             LOG_WARNING(Frontend, "Could not list the extensions of {}: {}", name,
-                        exception.what());
+                        string_VkResult(result));
         }
 
-        records.push_back(
-            VkDeviceInfo::Record(name, present_modes, has_broken_compute, std::move(capabilities)));
+        const auto memory_properties = physical_device.GetMemoryProperties().memoryProperties;
+        u64 device_local_memory = 0;
+        for (u32 heap = 0; heap < memory_properties.memoryHeapCount; ++heap) {
+            if ((memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                device_local_memory += memory_properties.memoryHeaps[heap].size;
+            }
+        }
+        const VkPhysicalDeviceType device_type = properties.properties.deviceType;
+        const bool integrated = device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        const bool software = device_type == VK_PHYSICAL_DEVICE_TYPE_CPU;
+
+        records.push_back(VkDeviceInfo::Record(name, present_modes, has_broken_compute,
+                                               std::move(capabilities), device_local_memory,
+                                               integrated, software));
     }
-} catch (const Vulkan::vk::Exception& exception) {
-    LOG_ERROR(Frontend, "Failed to enumerate devices with error: {}", exception.what());
 }
 
-} // namespace VkDeviceInfo
+}

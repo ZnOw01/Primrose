@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "core/hle/service/kernel_helpers.h"
@@ -27,7 +29,7 @@ public:
     explicit EventObserver(Core::System& system, WindowSystem& window_system);
     ~EventObserver();
 
-    void TrackAppletProcess(Applet& applet);
+    void TrackAppletProcess(const std::shared_ptr<Applet>& applet);
     void RequestUpdate();
 
 private:
@@ -40,29 +42,22 @@ private:
     void OnProcessEvent(ProcessHolder* holder);
     void DestroyAppletProcessHolderLocked(ProcessHolder* holder);
 
-    // System reference and context.
     Core::System& m_system;
     KernelHelpers::ServiceContext m_context;
 
-    // Window manager.
     WindowSystem& m_window_system;
 
-    // Guest event handle to wake up the event loop processor.
     Event m_wakeup_event;
     MultiWaitHolder m_wakeup_holder;
 
-    // Mutex to protect remaining members.
     std::mutex m_lock{};
 
-    // List of owned process holders.
     Common::IntrusiveListBaseTraits<ProcessHolder>::ListType m_process_holder_list;
 
-    // Multi-wait objects for new tasks.
     MultiWait m_multi_wait;
     MultiWait m_deferred_wait_list;
 
-    // Processing thread.
     std::jthread m_thread{};
 };
 
-} // namespace Service::AM
+}

@@ -20,7 +20,7 @@ namespace Tegra {
 
 namespace Host1x {
 class Host1x;
-} // namespace Host1x
+}
 
 namespace Decoders {
 enum class Vp8SurfaceIndex : u32 {
@@ -41,7 +41,7 @@ public:
     VP8(VP8&&) = delete;
     VP8& operator=(VP8&&) = delete;
 
-    [[nodiscard]] std::span<const u8> ComposeFrame() override;
+    [[nodiscard]] std::optional<std::span<const u8>> ComposeFrame() override;
 
     std::tuple<u64, u64> GetProgressiveOffsets() override;
     std::tuple<u64, u64, u64, u64> GetInterlacedOffsets() override;
@@ -59,5 +59,5 @@ private:
     Common::ScratchBuffer<u8> frame_scratch;
 };
 
-} // namespace Decoders
-} // namespace Tegra
+}
+}

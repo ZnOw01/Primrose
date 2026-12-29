@@ -40,7 +40,6 @@ void AddRegisterIndexedLdc(Info& info) {
     for (u32 i = 0; i < Info::MAX_INDIRECT_CBUFS; i++) {
         AddConstantBufferDescriptor(info, i, 1);
 
-        // The shader can use any possible access size
         info.constant_buffer_used_sizes[i] = 0x10'000;
     }
 }
@@ -70,10 +69,15 @@ u32 GetElementSize(IR::Type& used_type, Shader::IR::Opcode opcode) {
 }
 
 void GetPatch(Info& info, IR::Patch patch) {
-    if (!IR::IsGeneric(patch)) {
-        throw NotImplementedException("Reading non-generic patch {}", patch);
+    if (IR::IsGeneric(patch)) {
+        info.uses_patches.at(IR::GenericPatchIndex(patch)) = true;
+    } else if (patch <= IR::Patch::TessellationLodBottom) {
+        info.loads_tess_level_outer = true;
+    } else if (patch <= IR::Patch::TessellationLodInteriorV) {
+        info.loads_tess_level_inner = true;
+    } else {
+        throw NotImplementedException("Read patch {}", patch);
     }
-    info.uses_patches.at(IR::GenericPatchIndex(patch)) = true;
 }
 
 void SetPatch(Info& info, IR::Patch patch) {
@@ -441,9 +445,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
         info.used_constant_buffer_types |= IR::Type::U32 | IR::Type::U32x2;
         info.used_storage_buffer_types |= IR::Type::U32 | IR::Type::U32x2 | IR::Type::U32x4;
         if (info.nvn_raw_global_memory) {
-            // VTX-HLE: every global access left after the storage buffer pass is raw: it reads
-            // the guest -> device address table (a storage buffer of the program, or the driver
-            // bank (c0) without raw_global_table_ssbo).
+            info.raw_global_last_hit |= info.uses_raw_global_memory;
             info.uses_raw_global_memory = true;
             if (!info.raw_global_table_ssbo) {
                 AddConstantBufferDescriptor(info, 0, 1);
@@ -653,6 +655,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::LoadStorageS16:
     case IR::Opcode::WriteStorageU16:
     case IR::Opcode::WriteStorageS16:
+    case IR::Opcode::WriteGlobalU16:
         info.used_storage_buffer_types |= IR::Type::U16;
         break;
     case IR::Opcode::LoadStorage32:
@@ -951,7 +954,6 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
                        header.vtg.tessellation_eval_point_v != 0);
         info.loads.Set(IR::Attribute::InstanceId, header.vtg.instance_id != 0);
         info.loads.Set(IR::Attribute::VertexId, header.vtg.vertex_id != 0);
-        // TODO: Legacy varyings
     }
     if (info.stores_indexed_attributes) {
         for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
@@ -987,22 +989,19 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
                         header.vtg.omap_systemc.tessellation_eval_point_v != 0);
         info.stores.Set(IR::Attribute::InstanceId, header.vtg.omap_systemc.instance_id != 0);
         info.stores.Set(IR::Attribute::VertexId, header.vtg.omap_systemc.vertex_id != 0);
-        // TODO: Legacy varyings
     }
 }
-} // Anonymous namespace
+}
 
 void ApplyNvnBufferWindow(Environment& env, IR::Program& program) {
     const NvnBufferWindow window{env.NvnComputeBufferWindow()};
     if (!window.active) {
         return;
     }
-    // NVN2 compute: the per-shader driver bank table replaces the fixed per-stage base.
     if (program.stage != Stage::Compute) {
         throw NotImplementedException("NVN buffer window on a {} program", program.stage);
     }
     if (window.count > Info::MAX_NVN_BUFFERS) {
-        // Surfaces as a rejected shader with this reason (never silent).
         throw NotImplementedException(
             "NVN compute driver bank has {} buffer entries, more than the {} the recompiler tracks",
             window.count, Info::MAX_NVN_BUFFERS);
@@ -1016,21 +1015,19 @@ void ApplyNvnBufferWindow(Environment& env, IR::Program& program) {
 void CollectShaderInfoPass(Environment& env, IR::Program& program) {
     Info& info{program.info};
     ApplyNvnBufferWindow(env, program);
-    // VTX-HLE lays out the driver bank itself: NVN2's task and mesh stages have their own tables
-    // after the fragment one (video_core/nvn/shader/nvn_driver_layout.h StorageBufferBase).
     const bool hle{env.IsNvnHleProgram()};
     const u32 base{[&] {
         switch (program.stage) {
         case Stage::VertexA:
         case Stage::VertexB:
             return 0x110u;
-        case Stage::Task: // bound in the vertex slot
+        case Stage::Task:
             return hle ? 0x670u : 0x110u;
         case Stage::TessellationControl:
             return 0x210u;
         case Stage::TessellationEval:
             return 0x310u;
-        case Stage::Mesh: // bound in the tessellation slot
+        case Stage::Mesh:
             return hle ? 0x770u : 0x310u;
         case Stage::Geometry:
             return 0x410u;
@@ -1045,7 +1042,6 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
         info.nvn_buffer_base = base;
     }
     if (program.stage == Stage::Task || program.stage == Stage::Mesh) {
-        // The stage buffer reads the workgroup index; the epilogue splits work by invocation.
         info.uses_workgroup_id = true;
         info.uses_local_invocation_id = true;
     }
@@ -1058,4 +1054,4 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
     GatherInfoFromHeader(env, info);
 }
 
-} // namespace Shader::Optimization
+}

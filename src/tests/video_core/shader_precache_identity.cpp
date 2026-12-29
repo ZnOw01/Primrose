@@ -4,13 +4,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Whether the shader precache builds the SPIR-V the game's dispatches build. Hidden:
-//   EGLANTINE_WARM_IDENTITY=<shader dir>/<title id> ./tests "[.warm_identity]"
-// Pairs the compute entries of warm-compute.bin with those of vulkan.bin (what the game ran) by
-// pipeline key, translates both with one profile, the precache entry with the guesses the
-// precache uses, and compares the SPIR-V. A pair that differs gave the driver a program the
-// dispatch won't ask for, so the dispatch still compiles. EGLANTINE_WARM_IDENTITY_OUT=<file>
-// writes one line per pair.
 
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +20,7 @@
 
 #include "common/cityhash.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/frontend/ampere/translate_program.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
@@ -68,6 +62,14 @@ std::string Translate(Shader::Environment& env) try {
     profile.support_vote = true;
     profile.warp_size_potentially_larger_than_guest = false;
 
+    if (const auto native = env.NativeAmpereProgram()) {
+        Shader::IR::Program program{Shader::Ampere::TranslateProgram(
+            inst_pool, block_pool, flow_pool, env, native->code, native->options,
+            native->uses_async_copy, native->branch_targets, host)};
+        const std::vector<u32> spirv{Shader::Backend::SPIRV::EmitSPIRV(profile, program)};
+        return fmt::format("{:016x}", Common::CityHash64(reinterpret_cast<const char*>(spirv.data()),
+                                                         spirv.size() * sizeof(u32)));
+    }
     Shader::Maxwell::Flow::CFG cfg{env, flow_pool, env.StartAddress()};
     Shader::IR::Program program{
         Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host)};
@@ -78,9 +80,6 @@ std::string Translate(Shader::Environment& env) try {
     return fmt::format("error {}", std::string{exception.what()}.substr(0, 100));
 }
 
-/// The reads a game translation made that the precache answers differently, by kind (the
-/// stage cache's read kinds). Only the first differing read counts: later ones may sit on a path
-/// the precache never takes.
 std::string FirstGuessDifference(std::span<const VideoCommon::StageCache::Translation::Read> reads,
                                  Shader::Environment& warm, std::string& detail) {
     for (const auto& read : reads) {
@@ -124,8 +123,6 @@ std::string FirstGuessDifference(std::span<const VideoCommon::StageCache::Transl
     return {};
 }
 
-/// Reads the compute entries of a pipeline cache file (vulkan.bin or warm-compute.bin) without
-/// the loader, which deletes a file it rejects.
 ComputeEntries ReadCompute(const std::filesystem::path& path) {
     ComputeEntries out;
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -146,7 +143,6 @@ ComputeEntries ReadCompute(const std::filesystem::path& path) {
             if (envs.size() == 1 && envs.front().ShaderStage() == Shader::Stage::Compute) {
                 Key key;
                 file.read(reinterpret_cast<char*>(&key), sizeof(key));
-                // A program rebuilt for a filled pointer slot has a later record: keep the last.
                 out.insert_or_assign(key, std::move(envs.front()));
             } else {
                 Vulkan::GraphicsPipelineCacheKey key;
@@ -159,7 +155,7 @@ ComputeEntries ReadCompute(const std::filesystem::path& path) {
     return out;
 }
 
-} // Anonymous namespace
+}
 
 TEST_CASE("Shader precache builds the game's SPIR-V", "[.warm_identity]") {
     const char* const directory = std::getenv("EGLANTINE_WARM_IDENTITY");

@@ -15,6 +15,7 @@
 #include "common/logging.h"
 #include "core/core.h"
 #include "qt_common/config/uisettings.h"
+#include "qt_common/icons.h"
 #include "yuzu/game/game_list.h"
 #include "yuzu/multiplayer/client_room.h"
 #include "yuzu/multiplayer/direct_connect.h"
@@ -29,7 +30,6 @@ MultiplayerState::MultiplayerState(QWidget* parent, QStandardItemModel* game_lis
     : QWidget(parent), game_list_model(game_list_model_), leave_room(leave_room_),
       show_room(show_room_), system{system_} {
     if (auto member = Network::GetRoomMember().lock()) {
-        // register the network structs to use in slots and signals
         state_callback_handle = member->BindOnStateChanged(
             [this](const Network::RoomMember::State& state) { emit NetworkStateChanged(state); });
         connect(this, &MultiplayerState::NetworkStateChanged, this,
@@ -54,7 +54,7 @@ MultiplayerState::MultiplayerState(QWidget* parent, QStandardItemModel* game_lis
     connect(status_icon, &ClickableLabel::clicked, this, &MultiplayerState::OnOpenNetworkRoom);
 
     connect(static_cast<QApplication*>(QApplication::instance()), &QApplication::focusChanged, this,
-            [this](QWidget* /*old*/, QWidget* now) {
+            [this](QWidget* , QWidget* now) {
                 if (client_room && client_room->isAncestorOf(now)) {
                     HideNotification();
                 }
@@ -118,33 +118,32 @@ void MultiplayerState::SetNotificationStatus(NotificationStatus status) {
 void MultiplayerState::UpdateNotificationStatus() {
     switch (notification_status) {
     case NotificationStatus::Uninitialized:
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("disconnected")).pixmap(16));
+        status_icon->setPixmap(QtCommon::Icons::Pixmap(QStringLiteral("disconnected"), 16));
         status_text->setText(tr("Not Connected. Click here to find a room!"));
         leave_room->setEnabled(false);
         show_room->setEnabled(false);
         break;
     case NotificationStatus::Disconnected:
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("disconnected")).pixmap(16));
+        status_icon->setPixmap(QtCommon::Icons::Pixmap(QStringLiteral("disconnected"), 16));
         status_text->setText(tr("Not Connected"));
         leave_room->setEnabled(false);
         show_room->setEnabled(false);
         break;
     case NotificationStatus::Connected:
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("connected")).pixmap(16));
+        status_icon->setPixmap(QtCommon::Icons::Pixmap(QStringLiteral("connected"), 16));
         status_text->setText(tr("Connected"));
         leave_room->setEnabled(true);
         show_room->setEnabled(true);
         break;
     case NotificationStatus::Notification:
         status_icon->setPixmap(
-            QIcon::fromTheme(QStringLiteral("connected_notification")).pixmap(16));
+            QtCommon::Icons::Pixmap(QStringLiteral("connected_notification"), 16));
         status_text->setText(tr("New Messages Received"));
         leave_room->setEnabled(true);
         show_room->setEnabled(true);
         break;
     }
 
-    // Clean up status bar if game is running
     if (system.IsPoweredOn()) {
         status_text->clear();
     }
@@ -223,13 +222,13 @@ void MultiplayerState::OnSaveConfig() {
 void MultiplayerState::UpdateThemedIcons() {
     if (show_notification) {
         status_icon->setPixmap(
-            QIcon::fromTheme(QStringLiteral("connected_notification")).pixmap(16));
+            QtCommon::Icons::Pixmap(QStringLiteral("connected_notification"), 16));
     } else if (current_state == Network::RoomMember::State::Joined ||
                current_state == Network::RoomMember::State::Moderator) {
 
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("connected")).pixmap(16));
+        status_icon->setPixmap(QtCommon::Icons::Pixmap(QStringLiteral("connected"), 16));
     } else {
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("disconnected")).pixmap(16));
+        status_icon->setPixmap(QtCommon::Icons::Pixmap(QStringLiteral("disconnected"), 16));
     }
     if (client_room)
         client_room->UpdateIconDisplay();
@@ -266,17 +265,14 @@ bool MultiplayerState::OnCloseRoom() {
     if (!NetworkMessage::WarnCloseRoom())
         return false;
     if (auto room = Network::GetRoom().lock()) {
-        // if you are in a room, leave it
         if (auto member = Network::GetRoomMember().lock()) {
             member->Leave();
             LOG_DEBUG(Frontend, "Left the room (as a client)");
         }
 
-        // if you are hosting a room, also stop hosting
         if (room->GetState() != Network::Room::State::Open) {
             return true;
         }
-        // Save ban list
         UISettings::values.multiplayer_ban_list = room->GetBanList();
 
         room->Destroy();
@@ -288,7 +284,7 @@ bool MultiplayerState::OnCloseRoom() {
 
 void MultiplayerState::ShowNotification() {
     if (client_room && client_room->isAncestorOf(QApplication::focusWidget()))
-        return; // Do not show notification if the chat window currently has focus
+        return;
     show_notification = true;
     QApplication::alert(nullptr);
     QApplication::beep();
@@ -312,8 +308,6 @@ void MultiplayerState::OnOpenNetworkRoom() {
             return;
         }
     }
-    // If the user is not a member of a room, show the lobby instead.
-    // This is currently only used on the clickable label in the status bar
     OnViewLobby();
 }
 

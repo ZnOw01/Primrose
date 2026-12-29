@@ -23,6 +23,7 @@ constexpr Result ResultAllocationMemoryFailedInAesCtrCounterExtendedStorageA{Err
 constexpr Result ResultAllocationMemoryFailedInIntegrityRomFsStorageA{ErrorModule::FS, 3412};
 constexpr Result ResultAllocationMemoryFailedMakeUnique{ErrorModule::FS, 3422};
 constexpr Result ResultAllocationMemoryFailedAllocateShared{ErrorModule::FS, 3423};
+constexpr Result ResultDataCorrupted{ErrorModule::FS, 4000};
 constexpr Result ResultInvalidAesCtrCounterExtendedEntryOffset{ErrorModule::FS, 4012};
 constexpr Result ResultIndirectStorageCorrupted{ErrorModule::FS, 4021};
 constexpr Result ResultInvalidIndirectEntryOffset{ErrorModule::FS, 4022};
@@ -94,4 +95,4 @@ constexpr Result ResultUnsupportedOperateRangeForCompressedStorage{ErrorModule::
 constexpr Result ResultPermissionDenied{ErrorModule::FS, 6400};
 constexpr Result ResultBufferAllocationFailed{ErrorModule::FS, 6705};
 
-} // namespace FileSys
+}

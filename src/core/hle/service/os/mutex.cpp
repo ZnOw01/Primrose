@@ -7,16 +7,16 @@
 #include "core/core.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_synchronization_object.h"
+#include "core/hle/kernel/k_thread.h"
+#include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/os/mutex.h"
 
 namespace Service {
 
 Mutex::Mutex(Core::System& system) : m_system(system) {
-    m_event = Kernel::KEvent::Create(system.Kernel());
-    m_event->Initialize(system.Kernel(), nullptr);
-
-    // Register the event.
-    Kernel::KEvent::Register(system.Kernel(), m_event);
+    m_event = KernelHelpers::CreateOwnedEvent(system.Kernel(),
+                                              Kernel::GetCurrentProcess(system.Kernel()));
+    ASSERT(m_event != nullptr);
 
     ASSERT(R_SUCCEEDED(m_event->Signal(system.Kernel())));
 }
@@ -27,23 +27,18 @@ Mutex::~Mutex() {
 }
 
 void Mutex::lock() {
-    // Infinitely retry until we successfully clear the event.
     while (R_FAILED(m_event->GetReadableEvent().Reset(m_system.Kernel()))) {
         s32 index;
         Kernel::KSynchronizationObject* obj = &m_event->GetReadableEvent();
 
-        // The event was already cleared!
-        // Wait for it to become signaled again.
         ASSERT(R_SUCCEEDED(
             Kernel::KSynchronizationObject::Wait(m_system.Kernel(), &index, &obj, 1, -1)));
     }
 
-    // We successfully cleared the event, and now have exclusive ownership.
 }
 
 void Mutex::unlock() {
-    // Unlock.
     ASSERT(R_SUCCEEDED(m_event->Signal(m_system.Kernel())));
 }
 
-} // namespace Service
+}

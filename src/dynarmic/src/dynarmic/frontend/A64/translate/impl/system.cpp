@@ -13,26 +13,16 @@
 
 namespace Dynarmic::A64 {
 
-// Register encodings used by MRS and MSR.
-// Order of fields: op0, CRn, op1, op2, CRm.
 enum class SystemRegisterEncoding : u32 {
-    // Counter-timer Frequency register
     CNTFRQ_EL0 = 0b11'1110'011'000'0000,
-    // Counter-timer Physical Count register
     CNTPCT_EL0 = 0b11'1110'011'001'0000,
-    // Cache Type Register
+    CNTVCT_EL0 = 0b11'1110'011'010'0000,
     CTR_EL0 = 0b11'0000'011'001'0000,
-    // Data Cache Zero ID register
     DCZID_EL0 = 0b11'0000'011'111'0000,
-    // Floating-point Control Register
     FPCR = 0b11'0100'011'000'0100,
-    // Floating-point Status Register
     FPSR = 0b11'0100'011'001'0100,
-    // NZCV, Condition Flags
     NZCV = 0b11'0100'011'000'0010,
-    // Read/Write Software Thread ID Register
     TPIDR_EL0 = 0b11'1101'011'010'0000,
-    // Read-Only Software Thread ID Register
     TPIDRRO_EL0 = 0b11'1101'011'011'0000,
 };
 
@@ -79,12 +69,12 @@ bool TranslatorVisitor::SEVL() {
     return RaiseException(Exception::SendEventLocal);
 }
 
-bool TranslatorVisitor::CLREX(Imm<4> /*CRm*/) {
+bool TranslatorVisitor::CLREX(Imm<4> ) {
     ir.ClearExclusive();
     return true;
 }
 
-bool TranslatorVisitor::DSB(Imm<4> /*CRm*/) {
+bool TranslatorVisitor::DSB(Imm<4> ) {
     ir.DataSynchronizationBarrier();
     return true;
 }
@@ -102,7 +92,7 @@ bool TranslatorVisitor::DMB(Imm<4> CRm) {
     return true;
 }
 
-bool TranslatorVisitor::ISB(Imm<4> /*CRm*/) {
+bool TranslatorVisitor::ISB(Imm<4> ) {
     ir.InstructionSynchronizationBarrier();
     ir.SetPC(ir.Imm64(ir.current_location->PC() + 4));
     ir.SetTerm(IR::Term::ReturnToDispatch{});
@@ -121,7 +111,7 @@ bool TranslatorVisitor::MSR_reg(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, I
         ir.SetFPSR(X(32, Rt));
         return true;
     case SystemRegisterEncoding::NZCV:
-        ir.SetNZCVRaw(X(32, Rt));
+        ir.SetNZCVRaw(ir.And(X(32, Rt), ir.Imm32(0xF0000000)));
         return true;
     case SystemRegisterEncoding::TPIDR_EL0:
         ir.SetTPIDR(X(64, Rt));
@@ -129,7 +119,7 @@ bool TranslatorVisitor::MSR_reg(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, I
     default:
         break;
     }
-    UNREACHABLE();
+    return UnallocatedEncoding();
 }
 
 bool TranslatorVisitor::MRS(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, Imm<3> op2, Reg Rt) {
@@ -139,7 +129,7 @@ bool TranslatorVisitor::MRS(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, Imm<3
         X(32, Rt, ir.GetCNTFRQ());
         return true;
     case SystemRegisterEncoding::CNTPCT_EL0:
-        // HACK: Ensure that this is the first instruction in the block it's emitted in, so the cycle count is most up-to-date.
+    case SystemRegisterEncoding::CNTVCT_EL0:
         if (!ir.block.instructions.empty() && !options.wall_clock_cntpct) {
             ir.block.CycleCount()--;
             ir.SetTerm(IR::Term::LinkBlock{*ir.current_location});
@@ -169,7 +159,7 @@ bool TranslatorVisitor::MRS(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, Imm<3
         X(64, Rt, ir.GetTPIDRRO());
         return true;
     }
-    UNREACHABLE();
+    return UnallocatedEncoding();
 }
 
-}  // namespace Dynarmic::A64
+}

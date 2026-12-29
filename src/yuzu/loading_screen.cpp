@@ -28,8 +28,6 @@
 #include "yuzu/game/home_background.h"
 #include "yuzu/loading_screen.h"
 
-// Mingw seems to not have QMovie at all. If QMovie is missing then use a single frame instead of an
-// showing the full animation
 #if !YUZU_QT_MOVIE_MISSING
 #include <QMovie>
 #endif
@@ -39,7 +37,6 @@ namespace {
 constexpr int IconSize = 128;
 constexpr int BarWidth = 420;
 constexpr int BarHeight = 6;
-// Builds that finish faster than this keep the busy bar, so a warm cache doesn't flash a counter.
 constexpr std::chrono::milliseconds BuildDetailDelay{300};
 constexpr std::chrono::milliseconds TextUpdateInterval{100};
 constexpr std::chrono::milliseconds RateSampleInterval{500};
@@ -68,9 +65,41 @@ QPixmap RoundedIcon(const QImage& image, int size, qreal dpr) {
     return out;
 }
 
-} // namespace
+QPixmap TransparentStartupFrame(const QImage& source) {
+    if (source.isNull()) {
+        return {};
+    }
+    const auto black_corner = [&source](int x, int y) {
+        const QColor color = source.pixelColor(x, y);
+        return color.alpha() == 255 && color.red() <= 4 && color.green() <= 4 &&
+               color.blue() <= 4;
+    };
+    if (!black_corner(0, 0) || !black_corner(source.width() - 1, 0) ||
+        !black_corner(0, source.height() - 1) ||
+        !black_corner(source.width() - 1, source.height() - 1)) {
+        return QPixmap::fromImage(source);
+    }
 
-/// Thin rounded bar in the palette's highlight colour, with a sliding segment when busy.
+    QImage image = source.convertToFormat(QImage::Format_ARGB32);
+    for (int y = 0; y < image.height(); ++y) {
+        auto* pixels = reinterpret_cast<QRgb*>(image.scanLine(y));
+        for (int x = 0; x < image.width(); ++x) {
+            const QRgb pixel = pixels[x];
+            const int brightness = std::max({qRed(pixel), qGreen(pixel), qBlue(pixel)});
+            if (brightness == 0) {
+                pixels[x] = qRgba(0, 0, 0, 0);
+            } else {
+                const int alpha = qAlpha(pixel) * brightness / 255;
+                pixels[x] = qRgba(qRed(pixel) * 255 / brightness, qGreen(pixel) * 255 / brightness,
+                                  qBlue(pixel) * 255 / brightness, alpha);
+            }
+        }
+    }
+    return QPixmap::fromImage(image);
+}
+
+}
+
 class LoadingProgressBar : public QWidget {
 public:
     explicit LoadingProgressBar(QWidget* parent) : QWidget(parent) {
@@ -79,7 +108,7 @@ public:
         busy_animation.setEndValue(1.0);
         busy_animation.setDuration(1400);
         busy_animation.setLoopCount(-1);
-        busy_animation.setEasingCurve(QEasingCurve::InOutSine);
+        busy_animation.setEasingCurve(QEasingCurve::Linear);
         QObject::connect(&busy_animation, &QVariantAnimation::valueChanged, this,
                          [this] { update(); });
     }
@@ -113,6 +142,11 @@ protected:
         const QPalette& pal = palette();
         const QRectF track = rect();
         const qreal radius = track.height() / 2.0;
+
+        QPainterPath clip;
+        clip.addRoundedRect(track, radius, radius);
+        painter.setClipPath(clip);
+
         painter.setBrush(Mix(pal.color(QPalette::Window), pal.color(QPalette::WindowText), 0.14));
         painter.drawRoundedRect(track, radius, radius);
 
@@ -120,7 +154,7 @@ protected:
         if (busy_animation.state() == QAbstractAnimation::Running) {
             const qreal segment = track.width() * 0.3;
             const qreal phase = busy_animation.currentValue().toReal();
-            fill.setLeft((track.width() - segment) * phase);
+            fill.setLeft(-segment + (track.width() + segment) * phase);
             fill.setWidth(segment);
         } else {
             fill.setWidth(std::max(track.height(), track.width() * fraction));
@@ -137,7 +171,6 @@ private:
     qreal fraction = 0.0;
 };
 
-/// Holds the faded content and paints the game's custom banner, if it has one, behind it.
 class LoadingBackdrop : public QWidget {
 public:
     using QWidget::QWidget;
@@ -157,20 +190,20 @@ protected:
         if (cached.isNull() || cached.size() != size() * dpr) {
             cached = QPixmap(size() * dpr);
             cached.setDevicePixelRatio(dpr);
+            cached.fill(palette().color(QPalette::Window));
             QPainter p(&cached);
             p.setRenderHint(QPainter::SmoothPixmapTransform);
             HomeBackground::PaintCover(p, rect(), image);
-            // Keep the title and progress text readable on any artwork.
             const QColor window = palette().color(QPalette::Window);
             QColor scrim = window;
             scrim.setAlpha(150);
             p.fillRect(rect(), scrim);
-            QLinearGradient fade(0, 0, 0, height());
+            QLinearGradient fade(0, height() * 0.6, 0, height());
             QColor clear = window;
             clear.setAlpha(0);
             fade.setColorAt(0.0, clear);
             fade.setColorAt(1.0, window);
-            p.fillRect(rect(), fade);
+            p.fillRect(QRectF(0, height() * 0.6, width(), height() * 0.4), fade);
         }
         QPainter p(this);
         p.drawPixmap(0, 0, cached);
@@ -192,8 +225,6 @@ LoadingScreen::LoadingScreen(QWidget* parent)
     : QWidget(parent), previous_stage(VideoCore::LoadCallbackStage::Complete) {
     setMinimumSize(Layout::MinimumSize::Width, Layout::MinimumSize::Height);
 
-    // The opacity effect sits on an inner widget so the fade reveals this widget's own
-    // background instead of the parent's.
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     fade_parent = new LoadingBackdrop(this);
@@ -249,7 +280,6 @@ LoadingScreen::LoadingScreen(QWidget* parent)
     fadeout_animation->setEndValue(0);
     fadeout_animation->setEasingCurve(QEasingCurve::OutCubic);
 
-    // After the fade completes, hide the widget and reset the opacity
     connect(fadeout_animation.get(), &QPropertyAnimation::finished, [this] {
         hide();
         opacity_effect->setOpacity(1);
@@ -296,17 +326,19 @@ void LoadingScreen::Prepare(Loader::AppLoader& loader) {
 
     if (loader.ReadBanner(buffer) == Loader::ResultStatus::Success) {
 #ifdef YUZU_QT_MOVIE_MISSING
-        QPixmap map;
-        map.loadFromData(buffer.data(), buffer.size());
-        banner->setPixmap(map);
+        QImage image;
+        image.loadFromData(buffer.data(), buffer.size());
+        banner->setPixmap(TransparentStartupFrame(image));
 #else
         backing_mem = std::make_unique<QByteArray>(reinterpret_cast<char*>(buffer.data()),
                                                    static_cast<int>(buffer.size()));
         backing_buf = std::make_unique<QBuffer>(backing_mem.get());
         backing_buf->open(QIODevice::ReadOnly);
         animation = std::make_unique<QMovie>(backing_buf.get(), QByteArray());
+        connect(animation.get(), &QMovie::frameChanged, this, [this] {
+            banner->setPixmap(TransparentStartupFrame(animation->currentImage()));
+        });
         animation->start();
-        banner->setMovie(animation.get());
 #endif
         buffer.clear();
     }
@@ -347,7 +379,6 @@ void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size
         last_text_update = {};
         pipelines_per_second = 0.0;
     }
-    // Nothing cached, or a build quick enough that a counter would only flash.
     if (total == 0 || now - build_start < BuildDetailDelay) {
         ShowBusy(tr("Loading…"));
         return;
@@ -365,7 +396,6 @@ void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size
     }
 
     progress_bar->SetProgress(value, total);
-    // Pipelines report from worker threads, often thousands per second.
     if (value < total && now - last_text_update < TextUpdateInterval) {
         return;
     }
@@ -398,7 +428,6 @@ QString LoadingScreen::FormatRemaining(std::chrono::seconds remaining) const {
         return tr("a few seconds left");
     }
     if (secs < 60) {
-        // Round to 5 s so the label doesn't tick every update.
         return tr("about %1 s left").arg((secs + 4) / 5 * 5);
     }
     const auto minutes = (secs + 30) / 60;

@@ -1,0 +1,35 @@
+---
+title: "ADR 0014: Kernel compatibility deviations"
+sidebar_label: "0014 Kernel deviations"
+---
+
+# ADR 0014: Kernel compatibility deviations
+
+- Status: Accepted
+- Date: 2026-12-17
+
+## Context
+
+A few kernel values and address-key behaviours intentionally differ from the
+official kernel or are kept for compatibility while applets are not debugged.
+
+## Decision
+
+The 8 GB memory arrangement reports 562 MiB for applet development memory even
+though the real kernel reports 2193 MiB, because applet debugging is not
+supported here.
+
+`IsKernelAddressKey` is deleted; kernel address-key checks use
+`KThread::GetAddressKeyIsKernel()` instead of the deviation noted in the old
+address-key helper.
+
+`KThread::SetUserAddressKey` intentionally deviates from the official kernel
+implementation as part of the emulator's address-key handling.
+
+`KSharedMemory` always allocates one contiguous physical range from the secure
+(sysmodule) pool. The official kernel can build it from separate blocks. Our HID,
+IRS, time, font and hidbus services write the whole object through the single host
+pointer from `KSharedMemory::GetPointer`, and guest physical memory is linear in host
+memory, so only a contiguous range is contiguous for them too. Guest processes still
+map it page by page like any other page group. A non-contiguous allocation would first
+need every `GetPointer` user to work block by block.

@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The block-linear swizzle copies whole 16-byte runs when the pixel size allows it. This checks
-// that against a pixel-at-a-time reference, in both directions and with the native GOB twist.
 
+#include <array>
 #include <cstring>
 #include <random>
 #include <span>
@@ -16,6 +15,109 @@
 #include "common/bit_util.h"
 #include "common/div_ceil.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/engines/maxwell_dma_copy.h"
+
+TEST_CASE("Tiled subrect copies honor reversed pitched rows", "[video_core][texture_swizzle]") {
+    using namespace Tegra::Texture;
+    constexpr u32 width = 4;
+    constexpr u32 height = 3;
+    constexpr u32 pitch = 6;
+    constexpr u8 padding = 0xaa;
+    constexpr std::array<u8, 12> linear{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    constexpr std::array<u8, 16> flipped{9, 10, 11, 12, padding, padding,
+                                         5, 6, 7, 8, padding, padding, 1, 2, 3, 4};
+    std::vector<u8> tiled(CalculateSize(true, 1, width, height, 1, 0, 0));
+    SwizzleSubrect(tiled, linear, 1, width, height, 1, 0, 0, width, height, 0, 0, width);
+    std::array<u8, flipped.size()> output;
+    output.fill(padding);
+    UnswizzleSubrect(output, tiled, 1, width, height, 1, 0, 0, width, height, 0, 0, pitch,
+                     false, 0, true);
+    CHECK(output == flipped);
+
+    SwizzleSubrect(tiled, flipped, 1, width, height, 1, 0, 0, width, height, 0, 0, pitch,
+                   false, 0, true);
+    std::array<u8, linear.size()> reloaded{};
+    UnswizzleSubrect(reloaded, tiled, 1, width, height, 1, 0, 0, width, height, 0, 0, width);
+    CHECK(reloaded == linear);
+}
+
+TEST_CASE("Tiled subrect copies start at the requested volume slice", "[video_core][texture_swizzle]") {
+    using namespace Tegra::Texture;
+    constexpr u32 width = 8;
+    constexpr u32 height = 8;
+    constexpr u32 depth = 4;
+    constexpr u32 block_depth = 1;
+    std::array<u8, width * height * depth> volume{};
+    std::array<u8, width * height> slice;
+    slice.fill(0x9a);
+    std::vector<u8> tiled(CalculateSize(true, 1, width, height, depth, 0, block_depth));
+
+    SwizzleSubrect(tiled, slice, 1, width, height, depth, 0, 0, width, height, 0, block_depth,
+                   width, false, 0, false, 3);
+    SwizzleSubrect(tiled, slice, 1, width, height, depth, 0, 0, width, height, 0, block_depth,
+                   width, false, 0, false, 1);
+    UnswizzleTexture(volume, tiled, 1, width, height, depth, 0, block_depth);
+    CHECK(std::ranges::equal(std::span{volume}.subspan(width * height, slice.size()), slice));
+    CHECK(std::ranges::equal(std::span{volume}.subspan(3 * width * height, slice.size()), slice));
+    CHECK(volume[0] == 0);
+    CHECK(volume[2 * width * height] == 0);
+
+    slice.fill(0);
+    UnswizzleSubrect(slice, tiled, 1, width, height, depth, 0, 0, width, height, 0, block_depth,
+                     width, false, 0, false, 3);
+    CHECK(std::ranges::all_of(slice, [](u8 value) { return value == 0x9a; }));
+}
+
+TEST_CASE("Tiled subrect runs match full texture copies", "[video_core][texture_swizzle]") {
+    using namespace Tegra::Texture;
+    constexpr u32 width = 64;
+    constexpr u32 height = 17;
+    constexpr u32 start_y = 5;
+    constexpr u32 rows = 9;
+    constexpr u32 columns = 49;
+    constexpr u32 block_height = 1;
+    constexpr u8 padding = 0xaa;
+
+    for (const u32 bpp : {1U, 2U, 4U, 8U, 16U}) {
+        const u32 pitch = columns * bpp + 5;
+        const size_t tiled_size = CalculateSize(true, bpp, width, height, 1, block_height, 0);
+        for (const bool native_tiling : {false, true}) {
+            std::vector<u8> full_linear(width * height * bpp);
+            for (size_t byte = 0; byte < full_linear.size(); ++byte) {
+                full_linear[byte] = static_cast<u8>(byte * 73 + byte / 256);
+            }
+            std::vector<u8> full_tiled(tiled_size, padding);
+            SwizzleTexture(full_tiled, full_linear, bpp, width, height, 1, block_height, 0, 0,
+                           native_tiling);
+
+            for (const u32 start_x : {0U, 3U}) {
+                CAPTURE(bpp, native_tiling, start_x);
+                std::vector<u8> expected_region(pitch * rows, padding);
+                std::vector<u8> expected_linear(full_linear.size(), padding);
+                for (u32 row = 0; row < rows; ++row) {
+                    const u32 full_offset = ((start_y + row) * width + start_x) * bpp;
+                    std::memcpy(expected_region.data() + row * pitch,
+                                full_linear.data() + full_offset, columns * bpp);
+                    std::memcpy(expected_linear.data() + full_offset,
+                                full_linear.data() + full_offset, columns * bpp);
+                }
+
+                std::vector<u8> region(pitch * rows, padding);
+                UnswizzleSubrect(region, full_tiled, bpp, width, height, 1, start_x, start_y,
+                                 columns, rows, block_height, 0, pitch, native_tiling);
+                CHECK(region == expected_region);
+
+                std::vector<u8> tiled(tiled_size, padding);
+                std::vector<u8> expected_tiled(tiled_size, padding);
+                SwizzleSubrect(tiled, region, bpp, width, height, 1, start_x, start_y, columns, rows,
+                               block_height, 0, pitch, native_tiling);
+                SwizzleTexture(expected_tiled, expected_linear, bpp, width, height, 1, block_height,
+                               0, 0, native_tiling);
+                CHECK(tiled == expected_tiled);
+            }
+        }
+    }
+}
 
 namespace {
 
@@ -52,7 +154,6 @@ void IncrPdep(u32& value) {
     value = ((value | ~mask) + swizzled_incr) & mask;
 }
 
-/// The original one-pixel-at-a-time loop: the reference the chunked path must match exactly.
 template <bool TO_LINEAR, u32 BYTES_PER_PIXEL>
 void ReferenceImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32 height,
                    u32 depth, u32 block_height, u32 block_depth, u32 stride,
@@ -93,7 +194,6 @@ void ReferenceImpl(std::span<u8> output, std::span<const u8> input, u32 width, u
     }
 }
 
-/// Mirrors the public wrapper: normalise the pixel size, then run the reference loop.
 template <bool TO_LINEAR>
 void ReferenceSwizzle(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
                       u32 width, u32 height, u32 depth, u32 block_height, u32 block_depth,
@@ -151,8 +251,6 @@ void CheckShape(const Shape& shape, u32 seed) {
                           shape.bytes_per_pixel;
     const size_t tiled = CalculateSize(true, shape.bytes_per_pixel, shape.width, shape.height,
                                        shape.depth, shape.block_height, shape.block_depth);
-    // CalculateSize does not know about stride_alignment, so a padded row can reach past it, and
-    // the extra room also catches a copy that runs one byte over the end.
     constexpr size_t Slack = size_t{1} << 20;
     const std::vector<u8> tiled_in = RandomBytes(tiled + Slack, seed);
 
@@ -178,7 +276,7 @@ void CheckShape(const Shape& shape, u32 seed) {
     REQUIRE(memcmp(got_tiled.data(), want_tiled.data(), want_tiled.size()) == 0);
 }
 
-} // Anonymous namespace
+}
 
 TEST_CASE("Texture swizzle matches the per-pixel reference", "[video_core][textures]") {
     u32 seed = 0;
@@ -215,6 +313,46 @@ TEST_CASE("Texture swizzle round-trips", "[video_core][textures]") {
             UnswizzleTexture(linear_bytes, tiled_bytes, bpp, width, height, 1, 4, 0, 1, false);
 
             REQUIRE(memcmp(linear_bytes.data(), original.data(), linear) == 0);
+        }
+    }
+}
+
+
+TEST_CASE("Single-line DMA copies exactly the requested pitch and tiled bytes",
+          "[video_core][texture_swizzle]") {
+    constexpr auto gob_byte = [](GPUVAddr linear) {
+        const auto byte = linear % 512;
+        return linear / 512 * 512 + (byte % 16) + ((byte / 16) % 2) * 32 +
+               ((byte / 32) % 2) * 256 + ((byte / 64) % 2) * 16 +
+               ((byte / 128) % 4) * 64;
+    };
+    std::array<u8, 1536> source{};
+    for (size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<u8>(i * 17 + i / 16);
+    }
+    for (bool source_pitch : {false, true}) {
+        for (u32 source_offset : {0, 1, 7, 15, 16, 31, 499, 503, 511}) {
+            for (u32 destination_offset : {0, 1, 7, 15, 16, 31, 499, 503, 511}) {
+                for (u32 length : {0, 1, 5, 16, 17, 33, 511, 515}) {
+                    std::array<u8, 1536> actual{}, expected{};
+                    actual.fill(0xaa);
+                    expected.fill(0xaa);
+                    for (u32 i = 0; i < length; ++i) {
+                        const auto from = source_pitch ? source_offset + i
+                                                       : gob_byte(source_offset + i);
+                        const auto to = source_pitch ? gob_byte(destination_offset + i)
+                                                     : destination_offset + i;
+                        expected[to] = source[from];
+                    }
+                    Tegra::DMA::CopyLinearTiledRange(
+                        source_offset, destination_offset, length, source_pitch,
+                        [&](GPUVAddr from, GPUVAddr to, u32 count) {
+                            std::memcpy(actual.data() + to, source.data() + from, count);
+                        });
+                    CAPTURE(source_pitch, source_offset, destination_offset, length);
+                    REQUIRE(actual == expected);
+                }
+            }
         }
     }
 }

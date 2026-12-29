@@ -8,20 +8,36 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <thread>
 
+#include <openssl/evp.h>
+
+#include "common/frame_stats.h"
+#include "common/hex_util.h"
 #include "core/core.h"
+#include "core/det_mode.h"
 #include "core/file_sys/errors.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/fsp/fs_i_storage.h"
+#include "core/hle/service/filesystem/fsp/fs_read_timing.h"
 
 namespace Service::FileSystem {
 
+namespace {
+
+constexpr auto SlowReadThreshold = std::chrono::milliseconds{50};
+constexpr u32 SlowReadReports = 200;
+
+}
+
 IStorage::IStorage(Core::System& system_, FileSys::VirtualFile backend_)
-    : ServiceFramework{system_, "IStorage"}, backend(std::move(backend_)) {
+    : ServiceFramework{system_, "IStorage"}, backend(std::move(backend_)),
+      concurrent_reads{backend && backend->SupportsConcurrentReads()} {
     static const FunctionInfo functions[] = {
         {0, D<&IStorage::Read>, "Read"},
         {1, nullptr, "Write"},
@@ -41,36 +57,78 @@ Result IStorage::Read(
     R_UNLESS(length >= 0, FileSys::ResultInvalidSize);
     R_UNLESS(offset >= 0, FileSys::ResultInvalidOffset);
 
-    // Custom (EDEN_NX2_FS_READ_MBPS=<n>): the emulated storage speed in MB/s for this read
-    // throttle. 0 turns it off. Default: 40 MB/s (a Switch 1 card), 100 MB/s for Switch 2 titles.
-    // Ocarina of Time streams its opening video with hundreds of 64 KiB reads a second on the
-    // thread that also returns decoder images, so at 40 MB/s that thread sleeps most of the time
-    // and the video falls seconds behind its audio (at 100 MB/s it drops about as many late frames
-    // as with no throttle). Reads that complete with no delay at all break Hyrule Warriors: Age of
-    // Imprisonment at boot: it follows null and wild pointers from ~8 s on and never leaves its
-    // first loading screen (it boots at 100 and 200 MB/s, not at 300 or 400).
-    static const s64 forced_bytes_per_second = [] {
+    const Common::FrameStats::Scope read_stall{Common::FrameStats::Cause::FileRead};
+    static const s64 override_mbps = [] {
         const char* value = std::getenv("EDEN_NX2_FS_READ_MBPS");
-        return value != nullptr ? std::strtoll(value, nullptr, 10) * 1'000'000 : s64{-1};
+        return value ? static_cast<s64>(std::strtoll(value, nullptr, 10)) : s64{-1};
     }();
     const Kernel::KProcess* const process = system.ApplicationProcess();
-    const s64 bytes_per_second =
-        forced_bytes_per_second >= 0 ? forced_bytes_per_second
-        : process != nullptr && process->IsSwitch2() ? Switch2ReadBytesPerSecond
-                                                     : ReadBytesPerSecond;
-    if (bytes_per_second > 0) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now < next_read_tick) {
-            std::this_thread::sleep_for(next_read_tick - now);
+    const auto timing = StorageReadTiming::For(process && process->IsSwitch2(),
+                                               process ? process->GetProgramId() : 0, override_mbps);
+    if (timing.megabytes_per_second > 0) {
+        std::scoped_lock pacing_lock{pacing_mutex};
+        const s64 requested = (std::min)(length, static_cast<s64>(out_bytes.size()));
+        const auto delay = timing.Delay(requested);
+        if (!Core::Det::ModeActive() ||
+            !Core::Det::PaceCurrentReply(det_next_free_ns, delay.count())) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next_read_tick) {
+                std::this_thread::sleep_until(next_read_tick);
+            }
+            next_read_tick = std::chrono::steady_clock::now() + delay;
         }
-        next_read_tick = std::chrono::steady_clock::now() +
-                         std::chrono::nanoseconds{std::min(length, MaxChargedReadSize) *
-                                                  1'000'000'000 / bytes_per_second};
     }
 
-    // Read the data from the Storage backend
-    backend->Read(out_bytes.data(), length, offset);
+    const auto read_start = std::chrono::steady_clock::now();
+    const auto returned = backend->Read(out_bytes.data(), length, offset);
+    const auto read_time = std::chrono::steady_clock::now() - read_start;
+    if (read_time >= SlowReadThreshold) {
+        static std::atomic<u32> slow_reads{};
+        if (slow_reads.fetch_add(1, std::memory_order_relaxed) < SlowReadReports) {
+            LOG_INFO(Service_FS, "slow game file read: {} KiB in {} ms at offset {:#x}",
+                     returned >> 10,
+                     std::chrono::duration_cast<std::chrono::milliseconds>(read_time).count(),
+                     offset);
+        }
+    }
+    const u64 available = backend->GetSize();
+    const u64 expected = static_cast<u64>(offset) < available
+                             ? (std::min)(static_cast<u64>(length), available - offset)
+                             : 0;
+    if (returned < expected) {
+        LOG_ERROR(Service_FS, "reading {} bytes at offset {:#x} gave only {} bytes", expected,
+                  offset, returned);
+    }
+    static const s64 trace_size = [] {
+        const char* value = std::getenv("EDEN_FS_TRACE_READ_SIZE");
+        return value != nullptr ? std::strtoll(value, nullptr, 10) : s64{0};
+    }();
+    if (trace_size > 0) {
+        if (returned != static_cast<u64>(length)) {
+            static std::atomic<u32> short_reads{};
+            if (short_reads.fetch_add(1, std::memory_order_relaxed) < 64) {
+                LOG_INFO(Service_FS,
+                         "IStorage short read: offset={:#x} requested={} returned={} buffer={} storage={}",
+                         offset, length, returned, out_bytes.size(), backend->GetSize());
+            }
+        }
+        if (length == trace_size) {
+            static std::atomic<u32> matching_reads{};
+            if (matching_reads.fetch_add(1, std::memory_order_relaxed) < 128) {
+                std::array<u8, 32> digest{};
+                unsigned int digest_size = 0;
+                const auto bytes = std::min(returned, out_bytes.size());
+                const bool hashed = EVP_Digest(out_bytes.data(), bytes, digest.data(), &digest_size,
+                                               EVP_sha256(), nullptr) == 1;
+                LOG_INFO(Service_FS,
+                         "IStorage read trace: offset={:#x} requested={} returned={} buffer={} storage={} sha256={}",
+                         offset, length, returned, out_bytes.size(), backend->GetSize(),
+                         hashed ? Common::HexToString(digest, false) : "unavailable");
+            }
+        }
+    }
 
+    R_UNLESS(returned >= expected, FileSys::ResultDataCorrupted);
     R_SUCCEED();
 }
 
@@ -82,4 +140,4 @@ Result IStorage::GetSize(Out<u64> out_size) {
     R_SUCCEED();
 }
 
-} // namespace Service::FileSystem
+}

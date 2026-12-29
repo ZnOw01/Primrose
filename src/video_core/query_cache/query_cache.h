@@ -254,6 +254,12 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                  static_cast<u32>(counter_type), static_cast<u32>(flags), payload, gpu_memory->GetID(),
                  gpu_memory->GpuToCpuAddress(addr).value_or(0));
     }
+    if (!Tegra::g_nx2_writing_mirror &&
+        Tegra::Nx2NoteSemaphoreRelease(
+            addr, True(flags & QueryPropertiesFlags::HasTimeout) ? 16 : sizeof(u32))) {
+        LOG_INFO(HW_GPU, "Switch 2 semaphore {:#x} has releases of its own: no mirror copies into it",
+                 addr);
+    }
     size_t streamer_id = static_cast<size_t>(counter_type);
     auto* streamer = impl->streamers[streamer_id];
     if (streamer == nullptr) [[unlikely]] {
@@ -301,11 +307,9 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
              ? !Settings::IsGPULevelHigh()
              : !Settings::IsGPUFenceBehaviorBalanced() && !Settings::IsGPUFenceBehaviorAccurate()) &&
         is_fence;
-    // Fits beside query_location and is_synced: the capture stays within the SBO limit below.
     const u16 settle_slot = static_cast<u16>(Tegra::Nx2AsyncReportSlot(cpu_addr));
     auto operation_fn = [this, query_base = query, pointer, query_location, is_synced,
                          settle_slot] {
-        // Whatever path this takes, the slot's result write is done when it returns.
         struct Settle {
             u16 slot;
             ~Settle() {
@@ -313,10 +317,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                                                                      std::memory_order_release);
             }
         } const settle{settle_slot};
-        std::unique_lock result_lock{cache_mutex, std::defer_lock};
-        if (HostQueryReadbackEnabled()) {
-            result_lock.lock();
-        }
+        std::unique_lock result_lock{cache_mutex};
         if (True(query_base->flags & QueryFlagBits::IsInvalidated)) {
             Tegra::Nx2SemaphoreWaiters::Get().Note(
                 query_base->guest_address, static_cast<u32>(query_base->value),
@@ -352,6 +353,11 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         } else if (write_result) {
             const u32 value = static_cast<u32>(query_base->value);
             std::memcpy(pointer, &value, sizeof(value));
+        }
+        if (write_result ||
+            (HostQueryReadbackEnabled() &&
+             True(query_base->flags & QueryFlagBits::IsHostReadPublished))) {
+            query_base->flags |= QueryFlagBits::IsGuestSynced;
         }
         if (!HostQueryReadbackEnabled() ||
             False(query_base->flags & QueryFlagBits::IsRewritten)) {
@@ -540,10 +546,8 @@ bool QueryCacheBase<Traits>::AccelerateHostConditionalRendering() {
     }
 }
 
-// Async downloads
 template <typename Traits>
 void QueryCacheBase<Traits>::CommitAsyncFlushes() {
-    // Make sure to have the results synced in Host.
     NotifyWFI();
 
     u64 mask{};
@@ -633,7 +637,6 @@ void QueryCacheBase<Traits>::PopAsyncFlushes() {
     }
 }
 
-// Invalidation
 
 template <typename Traits>
 void QueryCacheBase<Traits>::InvalidateQuery(QueryCacheBase<Traits>::QueryLocation location) {
@@ -776,4 +779,4 @@ void QueryCacheBase<Traits>::RequestGuestHostSync() {
     impl->rasterizer.ReleaseFences();
 }
 
-} // namespace VideoCommon
+}

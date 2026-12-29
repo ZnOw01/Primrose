@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
-#include <stdexcept>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -23,8 +23,6 @@ constexpr char KEY_VALUE_SEPARATOR_ESCAPE[] = "$0";
 constexpr char PARAM_SEPARATOR_ESCAPE[] = "$1";
 constexpr char ESCAPE_CHARACTER_ESCAPE[] = "$2";
 
-/// A placeholder for empty param packages to avoid empty strings
-/// (they may be recognized as "not set" by some frontend libraries like qt)
 constexpr char EMPTY_PLACEHOLDER[] = "[empty]";
 
 ParamPackage::ParamPackage(const std::string& serialized) {
@@ -71,7 +69,7 @@ std::string ParamPackage::Serialize() const {
         result += key_value[0] + KEY_VALUE_SEPARATOR + key_value[1] + PARAM_SEPARATOR;
     }
 
-    result.pop_back(); // discard the trailing PARAM_SEPARATOR
+    result.pop_back();
     return result;
 }
 
@@ -92,12 +90,13 @@ int ParamPackage::Get(const std::string& key, int default_value) const {
         return default_value;
     }
 
-    try {
-        return std::stoi(pair->second);
-    } catch (const std::logic_error&) {
+    long value{};
+    if (ParseNumberPrefix(pair->second.c_str(), value, std::strtol, 10) != std::errc{} ||
+        !std::in_range<int>(value)) {
         LOG_ERROR(Common, "failed to convert {} to int", pair->second);
         return default_value;
     }
+    return static_cast<int>(value);
 }
 
 float ParamPackage::Get(const std::string& key, float default_value) const {
@@ -107,12 +106,12 @@ float ParamPackage::Get(const std::string& key, float default_value) const {
         return default_value;
     }
 
-    try {
-        return std::stof(pair->second);
-    } catch (const std::logic_error&) {
+    float value{};
+    if (ParseNumberPrefix(pair->second.c_str(), value, std::strtof) != std::errc{}) {
         LOG_ERROR(Common, "failed to convert {} to float", pair->second);
         return default_value;
     }
+    return value;
 }
 
 void ParamPackage::Set(const std::string& key, std::string value) {
@@ -139,4 +138,4 @@ void ParamPackage::Clear() {
     data.clear();
 }
 
-} // namespace Common
+}

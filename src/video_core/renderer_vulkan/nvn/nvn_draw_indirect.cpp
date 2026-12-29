@@ -2,11 +2,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-License-Identifier: GPL-3.0-or-later AND MIT
 
-// Indirect and multi-draw-indirect(-count) draws of the NVN replay (NvnIndirect): the arguments are
-// read by the GPU, so the host never knows how many primitives a draw has. Everything the draw
-// path does for a direct draw (pipeline, dynamic state, descriptors, vertex and index buffers,
-// render conditions) is reused through `DrawContext::PrepareDraw`. The indirect mesh-task draws
-// (vkCmdDrawMeshTasksIndirect[Count]EXT) are here too.
 
 #include <cstring>
 #include <algorithm>
@@ -20,17 +15,10 @@
 namespace Vulkan::Nvn {
 namespace {
 
-/// NVNdrawArraysIndirectData: { count, instanceCount, first, baseInstance } (VkDrawIndirectCommand).
 constexpr u32 ARRAYS_COMMAND_SIZE = 16;
-/// NVNdrawElementsIndirectData: { count, instanceCount, firstIndex, baseVertex, baseInstance }
-/// (VkDrawIndexedIndirectCommand).
 constexpr u32 ELEMENTS_COMMAND_SIZE = 20;
-/// The draw count is a 32-bit word.
 constexpr u32 COUNT_SIZE = 4;
 
-/// QUADS, QUAD_STRIP and LINE_LOOP have no Vulkan topology: a direct draw converts them with
-/// generated indices, which need the count that an indirect draw's GPU-written arguments hold.
-/// Non-indexed QUADS are drawn all the same: the GPU rewrites their arguments (QuadIndirectGpu).
 bool NeedsGeneratedIndices(u32 mode) {
     return mode == 7 || mode == 8 || mode == 2;
 }
@@ -43,12 +31,9 @@ struct IndirectCall {
     u32 stride;
     u64 indirect;
     u64 count_address;
-    /// QUADS whose arguments the GPU rewrites as indexed triangle draws (QuadIndirectGpu).
     bool quads_converted{};
 };
 
-/// Resolves the argument and count buffers and checks what the device can do. False = the draw is
-/// dropped (counted, logged). Nothing is recorded.
 bool ResolveArguments(DrawContext& context, DrawHost& host, const IndirectCall& call,
                       BufferRef& args, BufferRef& count, u64& args_size) {
     Context::Impl& impl = context.GetImpl();
@@ -96,18 +81,14 @@ bool ResolveArguments(DrawContext& context, DrawHost& host, const IndirectCall& 
     return true;
 }
 
-} // Anonymous namespace
+}
 
-/// Everything an indirect draw needs recorded OUTSIDE a render pass, before conditional rendering
-/// and the draw's own pass: a refresh of mirrored argument/count/index ranges, and the end of a
-/// pass whose draws wrote a storage buffer (the culling that builds the draw records is a shader
-/// writing one; inside the same pass that write is not visible to the indirect read). Without such
-/// writes the barrier in front of the pass already orders the arguments.
 void DrawContext::OrderIndirectArguments(const BufferRef& args, u64 args_size,
                                          const BufferRef& count, bool has_count,
                                          BufferRef* index) {
     const auto refresh = [&](const BufferRef& ref, u64 size) {
-        if (ref.pool != nullptr && ref.pool->backing == Pool::Backing::Mirror &&
+        if (ref.pool != nullptr && !ref.direct_imported &&
+            ref.pool->backing == Pool::Backing::Mirror &&
             host->HostMirrorNeedsUpload(*ref.pool, ref.pool_offset, size)) {
             EndPass(BreakCause::IndirectUpload);
             host->HostUploadRange(*ref.pool, ref.pool_offset, size);
@@ -124,15 +105,26 @@ void DrawContext::OrderIndirectArguments(const BufferRef& args, u64 args_size,
         EndPass(BreakCause::PassBufferWrites);
         host->HostMarkWritten();
     }
-    // Arguments, counts or indices a counter report of the open pass writes (when the pass ends).
     const auto reported = [&](const BufferRef& ref, u64 size) {
         return ref.pool != nullptr && host->HostReportPending(*ref.pool, ref.pool_offset, size);
     };
-    if (pass_open && host->HostReportsPending() &&
+    if (host->HostReportsPending() &&
         (reported(args, args_size) || (has_count && reported(count, COUNT_SIZE)) ||
          (index != nullptr && reported(*index, index->range)))) {
-        EndPass(BreakCause::ReportRead);
-        host->HostMarkWritten();
+        if (pass_open) {
+            EndPass(BreakCause::ReportRead);
+        }
+        host->HostResolveCounterBatch();
+    }
+}
+
+void DrawContext::NoteIndirectReads(const BufferRef* args, u64 args_size,
+                                    const BufferRef* count) {
+    if (args != nullptr && args->pool != nullptr) {
+        pass_reads.NoteRead(args->pool, args->pool_offset, args->pool_offset + args_size);
+    }
+    if (count != nullptr && count->pool != nullptr) {
+        pass_reads.NoteRead(count->pool, count->pool_offset, count->pool_offset + COUNT_SIZE);
     }
 }
 
@@ -169,13 +161,19 @@ void DrawContext::DrawIndirect(const VC::DrawPayload& p) {
         dbg_call.instances = dbg_call.args[1];
         dbg_call.first = dbg_call.args[2];
     }
-    // The pass changes happen before conditional rendering begins: a conditional region cannot
-    // straddle the end of a render pass.
     OrderIndirectArguments(args, args_size, count, counted, nullptr);
+    if (impl.debug_capture) [[unlikely]] {
+        capture_call = {.mode = p.mode,
+                        .indirect = p.indirect,
+                        .count_address = p.count_address,
+                        .max_draws = call.max_draws,
+                        .stride = call.stride,
+                        .args = args,
+                        .args_size = args_size,
+                        .count_ref = count,
+                        .quads_converted = quads != nullptr};
+    }
     if (quads != nullptr) {
-        // {count, instances, first, base} become VkDrawIndexedIndirectCommand records over the
-        // fixed quad index buffer on the GPU, outside the pass and before conditional rendering
-        // begins (nvn_quad_indirect.comp).
         if (args.offset % sizeof(u32) != 0 || call.stride % sizeof(u32) != 0) {
             impl.stats.indirect_unsupported.fetch_add(1, std::memory_order_relaxed);
             host->HostUnsupported(call.op, "quad arguments not aligned to 4 bytes");
@@ -205,7 +203,6 @@ void DrawContext::DrawIndirect(const VC::DrawPayload& p) {
         host->HostFlushBarrier();
         quads->Convert(host->HostCmd(), args.buffer, args.offset, call.stride, call.max_draws,
                        converted.buffer, converted.offset);
-        // The pass the draw opens starts with the barrier that makes the records visible.
         host->HostMarkWritten();
         if (!host->HostBeginRenderCondition()) {
             return;
@@ -225,6 +222,7 @@ void DrawContext::DrawIndirect(const VC::DrawPayload& p) {
                 cmd.DrawIndexedIndirect(converted.buffer, converted.offset, 1,
                                         QUAD_INDEXED_COMMAND_SIZE);
             }
+            NoteIndirectReads(nullptr, 0, counted ? &count : nullptr);
             impl.stats.indirect_draws.fetch_add(1, std::memory_order_relaxed);
         }
         host->HostEndRenderCondition();
@@ -244,6 +242,7 @@ void DrawContext::DrawIndirect(const VC::DrawPayload& p) {
         } else {
             cmd.DrawIndirect(args.buffer, args.offset, 1, call.stride);
         }
+        NoteIndirectReads(&args, args_size, counted ? &count : nullptr);
         impl.stats.indirect_draws.fetch_add(1, std::memory_order_relaxed);
     }
     host->HostEndRenderCondition();
@@ -275,9 +274,6 @@ void DrawContext::DrawIndexedIndirect(const VC::DrawIndexedPayload& p) {
                                        "draw cannot widen them on the CPU)");
         return;
     }
-    // The index range an indirect draw can reach is not known: everything from the base address
-    // to the end of the game's buffer object (p.count), or of its pool when no object holds it.
-    // Bounding it matters for a mirror pool, whose whole range is hashed and uploaded before use.
     BufferRef index;
     if (!ResolveBuffer(p.index_address, 1, false, index) || index.pool == nullptr) {
         host->HostFailed(call.op, fmt::format("index buffer {:#x} is not in a pool",
@@ -287,6 +283,12 @@ void DrawContext::DrawIndexedIndirect(const VC::DrawIndexedPayload& p) {
     index.range = index.pool->size - index.pool_offset;
     if (p.count != 0) {
         index.range = (std::min<u64>)(index.range, p.count);
+    }
+    if (index.direct_imported &&
+        index.pool->FindSplitRun(index.pool_offset, index.range) == nullptr) {
+        index.buffer = index.pool->Handle();
+        index.offset = index.pool_offset;
+        index.direct_imported = false;
     }
     if (Debug::Tracing()) {
         dbg_call = {};
@@ -306,14 +308,26 @@ void DrawContext::DrawIndexedIndirect(const VC::DrawIndexedPayload& p) {
         dbg_call.instances = dbg_call.args[1];
         dbg_call.first = static_cast<s32>(dbg_call.args[3]);
         if (dbg_call.args[0] != 0 && watch_indirect_hint == 0) {
-            watch_indirect_hint = p.indirect; // a chunk that drew last frame: the first one
+            watch_indirect_hint = p.indirect;
         }
     }
     OrderIndirectArguments(args, args_size, count, counted, &index);
+    if (impl.debug_capture) [[unlikely]] {
+        capture_call = {.mode = p.mode,
+                        .indexed = true,
+                        .index_type = p.index_type,
+                        .index_address = p.index_address,
+                        .indirect = p.indirect,
+                        .count_address = p.count_address,
+                        .max_draws = call.max_draws,
+                        .stride = call.stride,
+                        .args = args,
+                        .args_size = args_size,
+                        .count_ref = count};
+    }
     if (!host->HostBeginRenderCondition()) {
         return;
     }
-    // Mirrored index ranges were refreshed above, once per submission.
     IndexRange range{p.index_address, index.range, p.index_type, true};
     PreparedDraw prepared;
     HostIndex host_index;
@@ -326,6 +340,7 @@ void DrawContext::DrawIndexedIndirect(const VC::DrawIndexedPayload& p) {
         } else {
             cmd.DrawIndexedIndirect(args.buffer, args.offset, 1, call.stride);
         }
+        NoteIndirectReads(&args, args_size, counted ? &count : nullptr);
         impl.stats.indirect_draws.fetch_add(1, std::memory_order_relaxed);
     }
     host->HostEndRenderCondition();
@@ -333,27 +348,24 @@ void DrawContext::DrawIndexedIndirect(const VC::DrawIndexedPayload& p) {
 
 void DrawContext::DrawMeshTasksIndirect(const VC::DrawMeshTasksPayload& p) {
     const bool counted = p.count_address != 0;
-    if (p.dims == 3) {
-        // The 3D macros launch x*y*z workgroups and leave {x, y, z} in the driver bank for the
-        // task program; GPU-written dims cannot reach the bank this replay builds on the CPU.
-        ++counters.draws;
-        ++counters.draws_skipped;
-        impl.stats.indirect_unsupported.fetch_add(1, std::memory_order_relaxed);
-        host->HostUnsupported("DrawMeshTasks3DIndirect",
-                              "3D indirect mesh-task draws: the task program reads the GPU-written "
-                              "workgroup counts from the driver bank");
-        return;
-    }
+    const u32 command_size = p.dims == 3 ? MESH_TASKS_3D_COMMAND_SIZE : MESH_TASKS_1D_COMMAND_SIZE;
     const IndirectCall call{
-        .op = "DrawMeshTasksIndirect",
+        .op = p.dims == 3 ? "DrawMeshTasks3DIndirect" : "DrawMeshTasksIndirect",
         .mode = MESH_DRAW_MODE,
-        .command_size = MESH_TASKS_1D_COMMAND_SIZE,
+        .command_size = command_size,
         .max_draws = p.max_draws,
-        .stride = p.stride != 0 ? p.stride : MESH_TASKS_1D_COMMAND_SIZE,
+        .stride = p.stride != 0 ? p.stride : command_size,
         .indirect = p.indirect,
         .count_address = p.count_address,
     };
     if (call.max_draws == 0) {
+        return;
+    }
+    const u64 bank_size =
+        VC::DriverMeshIndirectTable + u64{call.max_draws} * VC::DriverMeshIndirectStride;
+    if (bank_size > impl.device.GetMaxUniformBufferRange()) {
+        impl.stats.indirect_unsupported.fetch_add(1, std::memory_order_relaxed);
+        host->HostUnsupported(call.op, "draw parameters exceed maxUniformBufferRange");
         return;
     }
     BufferRef args;
@@ -372,9 +384,13 @@ void DrawContext::DrawMeshTasksIndirect(const VC::DrawMeshTasksPayload& p) {
                                            : "arguments not aligned to 4 bytes");
         return;
     }
+    const u64 storage_alignment = (std::max<u64>)(impl.device.GetStorageBufferAlignment(), 4);
+    if (args.offset % storage_alignment + args_size > impl.device.GetMaxStorageBufferRange()) {
+        impl.stats.indirect_unsupported.fetch_add(1, std::memory_order_relaxed);
+        host->HostUnsupported(call.op, "draw arguments exceed maxStorageBufferRange");
+        return;
+    }
     if (Debug::Tracing()) {
-        // The log line and EDEN_NX2_NVN_WATCH=ind: the first record's {count, first} as guest
-        // memory holds it now (what the GPU wrote there the last time the record was produced).
         dbg_call = {};
         dbg_call.indirect = p.indirect;
         dbg_call.count_address = p.count_address;
@@ -382,42 +398,102 @@ void DrawContext::DrawMeshTasksIndirect(const VC::DrawMeshTasksPayload& p) {
         dbg_call.stride = call.stride;
         dbg_call.args_backing = args.pool ? static_cast<s32>(args.pool->backing) : -1;
         dbg_call.args_flags = args.pool ? args.pool->flags : 0;
-        if (const u8* bytes = impl.GuestPointer(p.indirect, MESH_TASKS_1D_COMMAND_SIZE)) {
-            std::memcpy(dbg_call.args, bytes, MESH_TASKS_1D_COMMAND_SIZE);
+        if (const u8* bytes = impl.GuestPointer(p.indirect, command_size)) {
+            std::memcpy(dbg_call.args, bytes, command_size);
             dbg_call.args_read = true;
         }
         dbg_call.count = dbg_call.args[0];
         dbg_call.instances = 1;
-        dbg_call.first = dbg_call.args[1];
+        dbg_call.first = p.dims == 3 ? 0 : dbg_call.args[1];
         if (watch_indirect_hint == 0) {
             watch_indirect_hint = p.indirect;
         }
     }
     OrderIndirectArguments(args, args_size, count, counted, nullptr);
-    // NVN's {count, first} records become VkDrawMeshTasksIndirectCommandEXT {count, 1, 1} on the
-    // GPU, outside the pass and before conditional rendering begins (nvn_mesh_indirect.comp).
-    EndPass(BreakCause::MeshIndirectConvert);
-    u8* unused = nullptr;
+    if (impl.debug_capture) [[unlikely]] {
+        capture_call = {.mode = MESH_DRAW_MODE,
+                        .mesh = true,
+                        .indirect = p.indirect,
+                        .count_address = p.count_address,
+                        .max_draws = call.max_draws,
+                        .stride = call.stride,
+                        .args = args,
+                        .args_size = args_size,
+                        .count_ref = count,
+                        .mesh_dims = p.dims};
+    }
     const BufferRef converted =
         AllocArena(static_cast<u64>(call.max_draws) * MESH_TASKS_3D_COMMAND_SIZE,
-                   impl.device.GetStorageBufferAlignment(), &unused);
+                   impl.device.GetStorageBufferAlignment(), nullptr);
+    u8* bank_cpu = nullptr;
+    const u64 alignment = (std::max)(impl.device.GetUniformBufferAlignment(), storage_alignment);
+    const BufferRef bank = AllocArena(bank_size, alignment, &bank_cpu);
     if (!converted.buffer) {
+        EndPass(BreakCause::MeshIndirectConvert);
         host->HostFailed(call.op, "no arena space for the converted arguments");
         return;
     }
-    host->HostMarkWritten();
-    host->HostFlushBarrier();
-    if (Debug::Tracing()) {
-        DebugReadbackIndirect(p.indirect, args, MESH_TASKS_1D_COMMAND_SIZE,
-                              counted ? &count : nullptr);
+    if (!bank.buffer) {
+        EndPass(BreakCause::MeshIndirectConvert);
+        host->HostFailed(call.op, "no arena space for the mesh indirect bank");
+        return;
     }
-    converter->Convert(host->HostCmd(), args.buffer, args.offset, call.stride, call.max_draws,
-                       converted.buffer, converted.offset);
-    // The pass the draw opens starts with the barrier that makes the records visible.
-    host->HostMarkWritten();
+    const auto& limits = impl.device.MeshShaderProperties();
+    const auto program = impl.programs.find(stages[STAGE_TASK].program_serial);
+    const bool task = program != impl.programs.end() &&
+                      ((program->second->stage_mask >> STAGE_TASK) & 1);
+    const u32 largest_group_count =
+        task ? (std::min)(limits.maxTaskWorkGroupCount[0], limits.maxTaskWorkGroupTotalCount)
+             : (std::min)(limits.maxMeshWorkGroupCount[0], limits.maxMeshWorkGroupTotalCount);
+    bool converted_in_pass = false;
+    if (pass_open && pass_render_pass != VK_NULL_HANDLE && !Debug::Tracing()) {
+        converted_in_pass = converter->RecordGraphicsConvert(
+            host->HostCmd(), pass_render_pass, pass_color_attachments, pass_samples, args.buffer,
+            args.offset, call.stride, call.max_draws, p.dims, largest_group_count,
+            converted.buffer, converted.offset, bank.buffer,
+            bank.offset + VC::DriverMeshIndirectTable);
+    }
+    if (converted_in_pass) {
+        NoteIndirectReads(&args, args_size, nullptr);
+        const VkMemoryBarrier barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                             VK_ACCESS_UNIFORM_READ_BIT,
+        };
+        host->HostCmd().PipelineBarrier(
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT |
+                VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT,
+            0, barrier);
+        bound_pipeline = VK_NULL_HANDLE;
+        bound_state.Reset();
+        dynamic_dirty = ~0u;
+        vertex_input_set = false;
+        fixed_state_set = false;
+        patch_control_points_set = false;
+        blend_state_set = false;
+        alpha_to_coverage_set = false;
+        vertex_dirty = true;
+    } else {
+        EndPass(BreakCause::MeshIndirectConvert);
+        host->HostMarkWritten();
+        host->HostFlushBarrier();
+        if (Debug::Tracing()) {
+            DebugReadbackIndirect(p.indirect, args, command_size, counted ? &count : nullptr);
+        }
+        converter->Convert(host->HostCmd(), args.buffer, args.offset, call.stride, call.max_draws,
+                           p.dims, largest_group_count, converted.buffer, converted.offset,
+                           bank.buffer, bank.offset + VC::DriverMeshIndirectTable);
+        host->HostMarkWritten();
+    }
     if (!host->HostBeginRenderCondition()) {
         return;
     }
+    mesh_indirect_bank = bank;
+    mesh_indirect_bank_cpu = bank_cpu;
+    mesh_indirect_dimensions = p.dims;
     PreparedDraw prepared;
     HostIndex host_index;
     if (PrepareDraw(MESH_DRAW_MODE, 0, nullptr, prepared, host_index)) {
@@ -431,10 +507,14 @@ void DrawContext::DrawMeshTasksIndirect(const VC::DrawMeshTasksPayload& p) {
             cmd.DrawMeshTasksIndirectEXT(converted.buffer, converted.offset, call.max_draws,
                                          MESH_TASKS_3D_COMMAND_SIZE);
         }
+        NoteIndirectReads(nullptr, 0, counted ? &count : nullptr);
         impl.stats.indirect_draws.fetch_add(1, std::memory_order_relaxed);
         impl.stats.mesh_task_draws.fetch_add(1, std::memory_order_relaxed);
     }
+    mesh_indirect_bank = {};
+    mesh_indirect_bank_cpu = nullptr;
+    mesh_indirect_dimensions = 0;
     host->HostEndRenderCondition();
 }
 
-} // namespace Vulkan::Nvn
+}

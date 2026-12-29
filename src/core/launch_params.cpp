@@ -6,6 +6,11 @@
 
 #include <regex>
 #include <cctype>
+#include <cstring>
+#include <string_view>
+#include <utility>
+
+#include <fmt/format.h>
 
 #include "common/assert.h"
 #include "common/logging.h"
@@ -24,7 +29,20 @@
 
 namespace Core {
 
-/// Parses a whole decimal TCP port (1-65535); nullopt for anything else.
+const char* LaunchShortcutLongOption(const char* arg) noexcept {
+    static constexpr std::pair<std::string_view, const char*> legacy_shortcuts[] = {
+        {"-hlaunch", "--hlaunch"},
+        {"-qlaunch", "--qlaunch"},
+        {"-setup", "--setup"},
+    };
+    for (const auto& [legacy, option] : legacy_shortcuts) {
+        if (legacy == arg) {
+            return option;
+        }
+    }
+    return nullptr;
+}
+
 static std::optional<u16> ParsePort(const char* text) {
     char* end = nullptr;
     const unsigned long port = std::strtoul(text, &end, 10);
@@ -34,9 +52,11 @@ static std::optional<u16> ParsePort(const char* text) {
     return static_cast<u16>(port);
 }
 
-/// Parses the command line options into a LaunchParams.
-LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wchar_t *argv_w[]) noexcept {
+namespace {
+LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w[]) noexcept {
     LaunchParams p{};
+
+    optind = 0;
 
     int option_index = 0;
     static struct option long_options[] = {
@@ -69,17 +89,28 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
         {"clear-nup-icon", no_argument, 0, 0x105},
         {"clear-nup-version", no_argument, 0, 0x106},
         {"clear-nup-publisher", no_argument, 0, 0x107},
+        {"hlaunch", no_argument, 0, 0x108},
+        {"qlaunch", no_argument, 0, 0x109},
+        {"setup", no_argument, 0, 0x10a},
+        {"mcp-address", required_argument, 0, 0x10b},
+        {"quickstart", no_argument, 0, 0x10c},
         {0, 0, 0, 0},
         // clang-format on
     };
 
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--") == 0) {
+            break;
+        }
+        if (const char* option = LaunchShortcutLongOption(argv[i])) {
+            argv[i] = const_cast<char*>(option);
+        }
+    }
+
     while (optind < argc) {
-        // -d takes an optional port (-d1234); -i takes the input profile. Both read optarg but
-        // were declared without arguments, so optarg was null and they crashed.
         if (int arg = getopt_long(argc, argv, "d::c:fhg:m:p:u:vi:nsx", long_options, &option_index); arg != -1) {
             switch (arg) {
             case 'd':
-                // Without a port, the configured one is used (the config is not loaded yet).
                 p.enable_gdbstub = true;
                 if (optarg != nullptr) {
                     if (const auto port = ParsePort(optarg)) {
@@ -115,8 +146,14 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
                               optarg);
                 }
                 break;
+            case 0x10b:
+                p.mcp_enable = true;
+                p.mcp_address = std::string(optarg);
+                break;
+            case 0x10c:
+                p.quickstart = true;
+                break;
             case 'R':
-                // Read by the tester build launcher, nothing to do here.
                 break;
             case 'W':
                 p.mcp_allow_writes = true;
@@ -154,6 +191,15 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
             case 0x107:
                 p.edit_nup_publisher = std::string{};
                 break;
+            case 0x108:
+                p.launch_hlaunch = true;
+                break;
+            case 0x109:
+                p.launch_qlaunch = true;
+                break;
+            case 0x10a:
+                p.launch_setup = true;
+                break;
             case 'i': {
                 p.input_profile = std::string(optarg);
                 break;
@@ -161,8 +207,6 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
             case 'm': {
                 p.use_multiplayer = true;
                 const std::string str_arg(optarg);
-                // regex to check if the format is nickname:password@ip:port
-                // with optional :password
                 const std::regex re("^([^:]+)(?::(.+))?@([^:]+)(?::([0-9]+))?$");
                 if (std::regex_match(str_arg, re)) {
                     std::smatch match;
@@ -181,24 +225,30 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
                 break;
             }
             case 'p':
-                p.program_args = argv[optind];
-                ++optind;
+                if (optind < argc) {
+                    p.program_args = argv[optind];
+                    ++optind;
+                }
                 break;
             case 'u': {
-                // Launch game with a specific user
                 bool argument_ok = isdigit(optarg[0]) != 0;
                 p.selected_user = atoi(optarg);
                 if (!argument_ok) {
-                    // try to look it up by username, only finds the first username that matches.
-                    auto const user_idx = system.GetProfileManager().GetUserIndex(optarg);
+                    if (system == nullptr) {
+                        break;
+                    }
+                    auto const user_idx = system->GetProfileManager().GetUserIndex(optarg);
                     if (user_idx != std::nullopt) {
-                        p.selected_user = user_idx.value();
+                        p.selected_user = static_cast<int>(user_idx.value());
                     } else {
                         LOG_ERROR(Frontend, "Invalid user argument '{}'", optarg);
                         break;
                     }
                 }
-                if (system.GetProfileManager().UserExistsIndex(*p.selected_user)) {
+                if (system == nullptr) {
+                    break;
+                }
+                if (system->GetProfileManager().UserExistsIndex(*p.selected_user)) {
                     Settings::values.current_user = s32(*p.selected_user);
                 } else {
                     LOG_ERROR(Frontend, "Selected user {} doesn't exist", *p.selected_user);
@@ -215,12 +265,16 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
                 p.force_single_core = true;
                 break;
             case 'x':
-                p.log_filter = argv[optind];
-                ++optind;
+                if (optind < argc) {
+                    p.log_filter = argv[optind];
+                    ++optind;
+                }
                 break;
             }
         } else {
-            // only kept due to shortcuts made by Qt frontend which use "-qlaunch"
+            if (optind >= argc) {
+                break;
+            }
             if (strcmp(argv[optind], "-hlaunch") == 0) {
                 p.launch_hlaunch = true;
             } else if (strcmp(argv[optind], "-qlaunch") == 0) {
@@ -228,7 +282,6 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
             } else if (strcmp(argv[optind], "-setup") == 0) {
                 p.launch_setup = true;
             } else {
-                // qt feeds utf8 data, sdl frontend feeds raw utf16 data
 #ifdef _WIN32
                 p.filepath = argv_w != nullptr
                     ? Common::UTF16ToUTF8(argv_w[optind])
@@ -241,13 +294,81 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
         }
     }
     p.argv0 = argv[0];
+
+    if (p.launch_hlaunch) {
+        LOG_INFO(Frontend, "Launch shortcut: homebrew menu (hbl.nsp)");
+    }
+    if (p.launch_qlaunch) {
+        LOG_INFO(Frontend, "Launch shortcut: Home Menu (QLaunch)");
+    }
+    if (p.launch_setup) {
+        LOG_INFO(Frontend, "Launch shortcut: initial setup");
+    }
     return p;
 }
 
-/// Applies the parsed command line options to the log filter and settings.
+std::string HelpText(std::string_view argv0) {
+    return fmt::format(
+        "Usage: {}"
+        " [options] <filename>\n"
+        "-c, --config          Load the specified configuration file\n"
+        "-f, --fullscreen      Start in fullscreen mode\n"
+        "-g, --game            File path of the game to load\n"
+        "-h, --help            Display this help and exit\n"
+        "-m, --multiplayer=nick:password@address:port"
+        " Nickname, password, address and port for multiplayer\n"
+        "-p, --program         Pass following string as arguments to executable\n"
+        "-u, --user            Select a specific user profile from 0 to 7\n"
+        "-d, --debug           Run the GDB stub on a port from 1 to 65535\n"
+        "-v, --version         Output version information and exit\n"
+        "--qlaunch             Qt frontend: open the Home Menu (QLaunch)\n"
+        "--hlaunch             Qt frontend: open the homebrew menu (hbl.nsp)\n"
+        "--setup               Qt frontend: open the initial setup applet\n"
+        "--quickstart          Qt frontend: open the Quick Start guide\n"
+        "--mcp                 Start the built-in MCP server\n"
+        "--mcp-port <port>     MCP server port (default 6544), implies --mcp\n"
+        "--mcp-address <addr>  MCP listening address (default 127.0.0.1), implies --mcp;\n"
+        "                      0.0.0.0 accepts other computers and needs a saved token\n"
+        "--mcp-allow-writes    Let MCP clients send input and write memory\n"
+        "--pack-nup <dump> [<out.nup>]"
+        " Pack a loose dump with all its updates and DLC into a NUP file and exit\n"
+        "--unpack-nup <file.nup> [<out_dir>]"
+        " Extract a NUP back into a loose dump and exit\n"
+        "--edit-nup <file.nup> [--nup-name NAME --nup-icon PATH --nup-version VER"
+        " --nup-publisher NAME --clear-nup-name --clear-nup-icon --clear-nup-version"
+        " --clear-nup-publisher]"
+        " Rewrite default-language NUP metadata in place and exit\n",
+        argv0);
+}
+
+std::string VersionText() {
+    return fmt::format("Eglantine {}-{}", Common::g_scm_branch, Common::g_scm_desc);
+}
+}
+
+LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wchar_t *argv_w[]) noexcept {
+    return Parse(&system, argc, argv, argv_w);
+}
+
+std::optional<std::string> LaunchInformationText(int argc, char *argv[]) {
+    const int saved_opterr = opterr;
+    opterr = 0;
+    const auto params = Parse(nullptr, argc, argv, nullptr);
+    opterr = saved_opterr;
+    if (!params.print_help && !params.print_version) {
+        return std::nullopt;
+    }
+    std::string text;
+    if (params.print_version) {
+        text += VersionText() + "\n";
+    }
+    if (params.print_help) {
+        text += HelpText(params.argv0);
+    }
+    return text;
+}
+
 void ApplyLaunchParams(LaunchParams const& lp) noexcept {
-    // apply the log_filter setting
-    // the logger was initialized before and doesn't pick up the filter on its own
     Common::Log::Filter filter{};
     filter.ParseFilterString(lp.log_filter.value_or(Settings::values.log_filter.GetValue()));
     Common::Log::SetGlobalFilter(filter);
@@ -276,35 +397,10 @@ void ApplyLaunchParams(LaunchParams const& lp) noexcept {
     }
 
     if (lp.print_version) {
-        LOG_INFO(Frontend, "Eden {} {}", Common::g_scm_branch, Common::g_scm_desc);
+        LOG_INFO(Frontend, "{}", VersionText());
     }
     if (lp.print_help) {
-        LOG_INFO(Frontend,
-            "Usage: {}"
-            " [options] <filename>\n"
-            "-c, --config          Load the specified configuration file\n"
-            "-f, --fullscreen      Start in fullscreen mode\n"
-            "-g, --game            File path of the game to load\n"
-            "-h, --help            Display this help and exit\n"
-            "-m, --multiplayer=nick:password@address:port"
-            " Nickname, password, address and port for multiplayer\n"
-            "-p, --program         Pass following string as arguments to executable\n"
-            "-u, --user            Select a specific user profile from 0 to 7\n"
-            "-d, --debug           Run the GDB stub on a port from 1 to 65535\n"
-            "-v, --version         Output version information and exit\n"
-            "--mcp                 Start the built-in MCP server (loopback only)\n"
-            "--mcp-port <port>     MCP server port (default 6544), implies --mcp\n"
-            "--mcp-allow-writes    Let MCP clients send input and write memory\n"
-            "--pack-nup <dump> [<out.nup>]"
-            " Pack a loose dump with all its updates and DLC into a NUP file and exit\n"
-            "--unpack-nup <file.nup> [<out_dir>]"
-            " Extract a NUP back into a loose dump and exit\n"
-            "--edit-nup <file.nup> [--nup-name NAME --nup-icon PATH --nup-version VER"
-            " --nup-publisher NAME --clear-nup-name --clear-nup-icon --clear-nup-version"
-            " --clear-nup-publisher]"
-            " Rewrite default-language NUP metadata in place and exit\n",
-            lp.argv0
-        );
+        LOG_INFO(Frontend, "{}", HelpText(lp.argv0));
     }
 }
 

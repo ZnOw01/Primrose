@@ -16,9 +16,21 @@ The build determines which engines are available, so this list may be shorter in
 some builds. Android defaults to SDL3; other platforms default to Auto.
 
 :::note[Auto is not a latency control]
-Auto's backend choice uses the backend's reported latency. There is no user-facing
-latency slider in the current audio settings.
+Auto's backend choice uses the backend's reported latency. To ask for shorter buffers, see
+[Low audio latency](#low-audio-latency).
 :::
+
+## Low audio latency
+
+**Low audio latency (SDL3)** is a desktop option, off by default. When a game opens its audio
+output through the **SDL3** engine, it asks the system for 256-frame buffers (about 5 ms at 48 kHz)
+instead of the system default. Cubeb ignores it, so with **Auto** it applies only when Auto selects
+SDL3. It takes effect the next time a game starts.
+
+The system decides the final size. On PipeWire the request can lower the period for every program
+that shares the output. On one Windows 11 PC the default device kept 480 frames (10 ms) with or
+without the request. The log line `Opening SDL stream` shows the buffer that was granted. Turn the
+option off if audio crackles.
 
 ## Devices and sound mode
 
@@ -45,6 +57,27 @@ sound output mode.
 
 Android's **Volume** control also uses percent units. Adjusting emulator volume
 does not replace the operating system's device-volume controls.
+
+## Audio renderer accuracy
+
+The default-quality resampler uses a filter matched to the conversion ratio.
+The renderer also preserves left and right channels in stereo circular-buffer
+recordings and applies the light limiter's selected processing mode.
+
+The legacy and Switch 2 Opus services share a decoder worker. Their requests
+are processed one at a time, and invalid decoder setup is reported as an
+audio error.
+
+## Playback during short stalls
+
+Switch 2 sound mixer playback collects up to four 5 ms chunks before starting.
+This adds 15 ms after the first chunk at the regular audio schedule and gives
+playback some room to absorb brief delays in game audio production.
+
+If the output runs out of game audio, Cubeb and SDL3 use recent samples to cover
+the gap and fade to silence over 30 ms. Playback blends back into fresh audio as
+soon as it arrives. This can soften brief crackles during frame stalls. Longer
+stalls become silent until the game supplies more audio.
 
 ## Troubleshooting
 

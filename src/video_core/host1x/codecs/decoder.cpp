@@ -34,6 +34,9 @@ void Decoder::Decode() {
     }
 
     const auto packet_data = ComposeFrame();
+    if (!packet_data) {
+        return;
+    }
     FFmpeg::FrameOffsets offsets{};
     offsets.hidden = vp9_hidden_frame;
     offsets.interlaced = IsInterlaced();
@@ -44,8 +47,7 @@ void Decoder::Decode() {
         std::tie(offsets.luma, std::ignore) = GetProgressiveOffsets();
     }
 
-    // Send assembled bitstream to decoder.
-    if (!decode_api.SendPacket(packet_data, offsets, GetFrameDimensions())) {
+    if (!decode_api.SendPacket(*packet_data, offsets, GetFrameDimensions())) {
         return;
     }
 
@@ -72,4 +74,4 @@ void Decoder::Decode() {
     }
 }
 
-} // namespace Tegra
+}

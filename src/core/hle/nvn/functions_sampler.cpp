@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later AND MIT
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <optional>
@@ -10,15 +11,13 @@
 #include "core/hle/nvn/hle_call.h"
 #include "video_core/nvn/sink.h"
 
-// Sampler family: NVNsamplerBuilder (kept in place, nxnative `samp_builder_t`) and NVNsampler
-// (host state in the Recorder, tagged at +0).
 namespace Core::NvnHle::Hle {
 namespace {
 
 using ::VideoCommon::Nvn::SamplerDesc;
 
-/// nxnative `samp_par`: the sampler parameters, shared by the builder and the sampler object. All
-/// enum values are below 256; `reduction` takes the padding byte.
+enum class BorderType : u32 { Float, Signed, Unsigned };
+
 struct GuestSamplerParams {
     u8 min_filter;
     u8 mag_filter;
@@ -32,35 +31,38 @@ struct GuestSamplerParams {
     f32 lod_max;
     f32 lod_bias;
     f32 max_anisotropy;
-    f32 border[4];
+    std::array<u32, 4> border;
 };
 static_assert(sizeof(GuestSamplerParams) == 40);
 
-/// `samp_builder_t` (0x30 bytes; the SDK's builder is larger).
 struct GuestSamplerBuilder {
     u64 device;
     GuestSamplerParams params;
+    f32 lod_snap;
+    BorderType border_type;
 };
-static_assert(sizeof(GuestSamplerBuilder) == 0x30);
+static_assert(sizeof(GuestSamplerBuilder) == 0x38);
 
 constexpr u64 SbDevice = offsetof(GuestSamplerBuilder, device);
 constexpr u64 SbParams = offsetof(GuestSamplerBuilder, params);
-constexpr u64 SbFilters = SbParams + offsetof(GuestSamplerParams, min_filter); // min, mag
-constexpr u64 SbWrap = SbParams + offsetof(GuestSamplerParams, wrap_s);        // s, t, r
-constexpr u64 SbCompare = SbParams + offsetof(GuestSamplerParams, compare_mode); // mode, func
+constexpr u64 SbFilters = SbParams + offsetof(GuestSamplerParams, min_filter);
+constexpr u64 SbWrap = SbParams + offsetof(GuestSamplerParams, wrap_s);
+constexpr u64 SbCompare = SbParams + offsetof(GuestSamplerParams, compare_mode);
 constexpr u64 SbReduction = SbParams + offsetof(GuestSamplerParams, reduction);
-constexpr u64 SbLodClamp = SbParams + offsetof(GuestSamplerParams, lod_min); // min, max
+constexpr u64 SbLodClamp = SbParams + offsetof(GuestSamplerParams, lod_min);
 constexpr u64 SbLodBias = SbParams + offsetof(GuestSamplerParams, lod_bias);
 constexpr u64 SbAnisotropy = SbParams + offsetof(GuestSamplerParams, max_anisotropy);
 constexpr u64 SbBorder = SbParams + offsetof(GuestSamplerParams, border);
+constexpr u64 SbLodSnap = offsetof(GuestSamplerBuilder, lod_snap);
+constexpr u64 SbBorderType = offsetof(GuestSamplerBuilder, border_type);
 
-// NVN enum values the defaults use (nvn.h).
 constexpr u8 MIN_FILTER_LINEAR = 1;
 constexpr u8 MAG_FILTER_LINEAR = 1;
 constexpr u8 WRAP_MODE_REPEAT = 1;
 constexpr u8 COMPARE_FUNC_LESS = 2;
 
-SamplerDesc ToDesc(const GuestSamplerParams& p) {
+SamplerDesc ToDesc(const GuestSamplerBuilder& builder) {
+    const GuestSamplerParams& p = builder.params;
     SamplerDesc desc{};
     desc.min_filter = p.min_filter;
     desc.mag_filter = p.mag_filter;
@@ -74,16 +76,25 @@ SamplerDesc ToDesc(const GuestSamplerParams& p) {
     desc.lod_max = p.lod_max;
     desc.lod_bias = p.lod_bias;
     desc.max_anisotropy = p.max_anisotropy;
-    std::memcpy(desc.border, p.border, sizeof(desc.border));
+    desc.lod_snap = builder.lod_snap;
+    desc.border_words = p.border;
+    for (size_t i = 0; i < p.border.size(); ++i) {
+        switch (builder.border_type) {
+        case BorderType::Signed:
+            desc.border[i] = static_cast<f32>(std::bit_cast<s32>(p.border[i]));
+            break;
+        case BorderType::Unsigned:
+            desc.border[i] = static_cast<f32>(p.border[i]);
+            break;
+        default:
+            desc.border[i] = std::bit_cast<f32>(p.border[i]);
+            break;
+        }
+    }
     return desc;
 }
 
-// ---- Builder: setters -----------------------------------------------------------------------------
 
-/// SDK (3.2.0 sdk+0x5ea460, 1.0.0 sdk+0x5c6220, identical; read back through the SDK builder
-/// getters sdk+0x5ea5e0..0x5ea730): min and mag LINEAR (no mipmapping), wrap REPEAT on s/t/r,
-/// compare mode NONE with func LESS, reduction AVERAGE, LOD clamp [0, 1000], LOD bias 0, max
-/// anisotropy 1, border color 0, LOD snap 0; the device is kept.
 void nvnSamplerBuilderSetDefaults(Call& c) {
     const u64 builder = c.args.NextPointer();
     GuestSamplerBuilder defaults;
@@ -140,38 +151,26 @@ void nvnSamplerBuilderSetCompare(Call& c) {
     c.Store(builder + SbCompare, std::array<u8, 2>{static_cast<u8>(mode), static_cast<u8>(func)});
 }
 
-void nvnSamplerBuilderSetBorderColor(Call& c) {
+void SetBorderColor(Call& c, BorderType type) {
     const u64 builder = c.args.NextPointer();
     const u64 color = c.args.NextPointer();
-    std::array<f32, 4> values{};
+    std::array<u32, 4> values{};
     if (c.mem.Read(color, values.data(), sizeof(values))) {
         c.Store(builder + SbBorder, values);
+        c.Store(builder + SbBorderType, type);
     }
 }
 
-/// Integer border colors are stored as the float with the same numeric value, not bit-cast: the
-/// replay selects its fixed border colors numerically (nxnative), and bit-casting integer 1 would
-/// select transparent black instead of opaque black / white.
+void nvnSamplerBuilderSetBorderColor(Call& c) {
+    SetBorderColor(c, BorderType::Float);
+}
+
 void nvnSamplerBuilderSetBorderColori(Call& c) {
-    const u64 builder = c.args.NextPointer();
-    const u64 color = c.args.NextPointer();
-    std::array<s32, 4> source{};
-    if (c.mem.Read(color, source.data(), sizeof(source))) {
-        c.Store(builder + SbBorder,
-                std::array<f32, 4>{static_cast<f32>(source[0]), static_cast<f32>(source[1]),
-                                   static_cast<f32>(source[2]), static_cast<f32>(source[3])});
-    }
+    SetBorderColor(c, BorderType::Signed);
 }
 
 void nvnSamplerBuilderSetBorderColorui(Call& c) {
-    const u64 builder = c.args.NextPointer();
-    const u64 color = c.args.NextPointer();
-    std::array<u32, 4> source{};
-    if (c.mem.Read(color, source.data(), sizeof(source))) {
-        c.Store(builder + SbBorder,
-                std::array<f32, 4>{static_cast<f32>(source[0]), static_cast<f32>(source[1]),
-                                   static_cast<f32>(source[2]), static_cast<f32>(source[3])});
-    }
+    SetBorderColor(c, BorderType::Unsigned);
 }
 
 void nvnSamplerBuilderSetMaxAnisotropy(Call& c) {
@@ -184,16 +183,13 @@ void nvnSamplerBuilderSetReductionFilter(Call& c) {
     c.Store<u8>(builder + SbReduction, static_cast<u8>(c.args.NextS32()));
 }
 
-/// No Metal / Vulkan equivalent: nxnative ignores it. The builder has no room for it either.
 void nvnSamplerBuilderSetLodSnap(Call& c) {
-    static_cast<void>(c.args.NextPointer());
-    static_cast<void>(c.args.NextF32());
+    const u64 builder = c.args.NextPointer();
+    c.Store<f32>(builder + SbLodSnap, c.args.NextF32());
 }
 
-// ---- Builder: getters -----------------------------------------------------------------------------
 
 void nvnSamplerBuilderGetDevice(Call& c) {
-    // No prototype in the nxnative header: the device pointer set with SetDevice.
     c.ret.SetU64(c.Load<u64>(c.args.NextPointer() + SbDevice));
 }
 
@@ -220,7 +216,6 @@ void nvnSamplerBuilderGetWrapMode(Call& c) {
     }
 }
 
-/// Bayonetta 3 reads the clamp back while building its samplers.
 void nvnSamplerBuilderGetLodClamp(Call& c) {
     const u64 builder = c.args.NextPointer();
     const u64 lo = c.args.NextPointer();
@@ -254,23 +249,7 @@ void nvnSamplerBuilderGetCompare(Call& c) {
 void nvnSamplerBuilderGetBorderColor(Call& c) {
     const u64 builder = c.args.NextPointer();
     const u64 out = c.args.NextPointer();
-    c.Store(out, c.Load<std::array<f32, 4>>(builder + SbBorder));
-}
-
-void nvnSamplerBuilderGetBorderColori(Call& c) {
-    const u64 builder = c.args.NextPointer();
-    const u64 out = c.args.NextPointer();
-    const auto border = c.Load<std::array<f32, 4>>(builder + SbBorder);
-    c.Store(out, std::array<s32, 4>{static_cast<s32>(border[0]), static_cast<s32>(border[1]),
-                                    static_cast<s32>(border[2]), static_cast<s32>(border[3])});
-}
-
-void nvnSamplerBuilderGetBorderColorui(Call& c) {
-    const u64 builder = c.args.NextPointer();
-    const u64 out = c.args.NextPointer();
-    const auto border = c.Load<std::array<f32, 4>>(builder + SbBorder);
-    c.Store(out, std::array<u32, 4>{static_cast<u32>(border[0]), static_cast<u32>(border[1]),
-                                    static_cast<u32>(border[2]), static_cast<u32>(border[3])});
+    c.Store(out, c.Load<std::array<u32, 4>>(builder + SbBorder));
 }
 
 void nvnSamplerBuilderGetMaxAnisotropy(Call& c) {
@@ -281,19 +260,25 @@ void nvnSamplerBuilderGetReductionFilter(Call& c) {
     c.ret.SetU32(c.Load<u8>(c.args.NextPointer() + SbReduction));
 }
 
-/// The snap is not kept (see SetLodSnap): 0, the NVN default.
 void nvnSamplerBuilderGetLodSnap(Call& c) {
-    static_cast<void>(c.args.NextPointer());
-    c.ret.SetF32(0.0f);
+    c.ret.SetF32(c.Load<f32>(c.args.NextPointer() + SbLodSnap));
 }
 
-// ---- Sampler objects ------------------------------------------------------------------------------
 
 void nvnSamplerInitialize(Call& c) {
     const u64 sampler = c.args.NextPointer();
     const u64 builder = c.args.NextPointer();
-    const auto params = c.Load<GuestSamplerParams>(builder + SbParams);
-    c.ret.SetBool(c.rec.SamplerInitialize(sampler, ToDesc(params)));
+    c.ret.SetBool(c.rec.SamplerInitialize(sampler, ToDesc(c.Load<GuestSamplerBuilder>(builder))));
+}
+
+void nvnSamplerPoolRegisterSamplerBuilder(Call& c) {
+    const u64 pool = c.args.NextPointer();
+    const s32 id = c.args.NextS32();
+    const u64 builder = c.args.NextPointer();
+    GuestSamplerBuilder params{};
+    if (c.mem.Read(builder, &params, sizeof(params))) {
+        c.rec.RegisterSamplerParams(pool, id, ToDesc(params));
+    }
 }
 
 void nvnSamplerFinalize(Call& c) {
@@ -305,8 +290,6 @@ void nvnSamplerSetDebugLabel(Call& c) {
     static_cast<void>(c.args.NextPointer());
 }
 
-// The getters read the Recorder's copy; a sampler that was never initialized, or was finalized,
-// answers zeros.
 
 void nvnSamplerGetMinMagFilter(Call& c) {
     const auto desc = c.rec.GetSampler(c.args.NextPointer());
@@ -363,35 +346,7 @@ void nvnSamplerGetCompare(Call& c) {
 void nvnSamplerGetBorderColor(Call& c) {
     const auto desc = c.rec.GetSampler(c.args.NextPointer());
     const u64 out = c.args.NextPointer();
-    std::array<f32, 4> border{};
-    if (desc) {
-        std::memcpy(border.data(), desc->border, sizeof(border));
-    }
-    c.Store(out, border);
-}
-
-void nvnSamplerGetBorderColori(Call& c) {
-    const auto desc = c.rec.GetSampler(c.args.NextPointer());
-    const u64 out = c.args.NextPointer();
-    std::array<s32, 4> border{};
-    if (desc) {
-        for (size_t i = 0; i < border.size(); ++i) {
-            border[i] = static_cast<s32>(desc->border[i]);
-        }
-    }
-    c.Store(out, border);
-}
-
-void nvnSamplerGetBorderColorui(Call& c) {
-    const auto desc = c.rec.GetSampler(c.args.NextPointer());
-    const u64 out = c.args.NextPointer();
-    std::array<u32, 4> border{};
-    if (desc) {
-        for (size_t i = 0; i < border.size(); ++i) {
-            border[i] = static_cast<u32>(desc->border[i]);
-        }
-    }
-    c.Store(out, border);
+    c.Store(out, desc ? desc->border_words : std::array<u32, 4>{});
 }
 
 void nvnSamplerGetMaxAnisotropy(Call& c) {
@@ -404,13 +359,10 @@ void nvnSamplerGetReductionFilter(Call& c) {
     c.ret.SetU32(desc ? desc->reduction : 0);
 }
 
-/// The unique id of the host object (not in nxnative; the NVN debug id only has to be unique).
 void nvnSamplerGetDebugID(Call& c) {
-    const auto desc = c.rec.GetSampler(c.args.NextPointer());
-    c.ret.SetU64(desc ? desc->serial : 0);
+    c.ret.SetU64(0);
 }
 
-/// Whether two samplers have the same state (games use it to deduplicate sampler pool entries).
 void nvnSamplerCompare(Call& c) {
     const auto a = c.rec.GetSampler(c.args.NextPointer());
     const auto b = c.rec.GetSampler(c.args.NextPointer());
@@ -423,11 +375,12 @@ void nvnSamplerCompare(Call& c) {
                   a->compare_mode == b->compare_mode && a->compare_func == b->compare_func &&
                   a->reduction == b->reduction && a->lod_min == b->lod_min &&
                   a->lod_max == b->lod_max && a->lod_bias == b->lod_bias &&
-                  a->max_anisotropy == b->max_anisotropy &&
+                  a->max_anisotropy == b->max_anisotropy && a->lod_snap == b->lod_snap &&
+                  a->border_words == b->border_words &&
                   std::memcmp(a->border, b->border, sizeof(a->border)) == 0);
 }
 
-} // namespace
+}
 
 void RegisterSamplerFunctions(Registry& registry) {
     NVN_HLE(registry, nvnSamplerBuilderSetDevice);
@@ -450,12 +403,13 @@ void RegisterSamplerFunctions(Registry& registry) {
     NVN_HLE(registry, nvnSamplerBuilderGetLodBias);
     NVN_HLE(registry, nvnSamplerBuilderGetCompare);
     NVN_HLE(registry, nvnSamplerBuilderGetBorderColor);
-    NVN_HLE(registry, nvnSamplerBuilderGetBorderColori);
-    NVN_HLE(registry, nvnSamplerBuilderGetBorderColorui);
+    registry.Add<&nvnSamplerBuilderGetBorderColor>("nvnSamplerBuilderGetBorderColori");
+    registry.Add<&nvnSamplerBuilderGetBorderColor>("nvnSamplerBuilderGetBorderColorui");
     NVN_HLE(registry, nvnSamplerBuilderGetMaxAnisotropy);
     NVN_HLE(registry, nvnSamplerBuilderGetReductionFilter);
     NVN_HLE(registry, nvnSamplerBuilderGetLodSnap);
     NVN_HLE(registry, nvnSamplerInitialize);
+    NVN_HLE(registry, nvnSamplerPoolRegisterSamplerBuilder);
     NVN_HLE(registry, nvnSamplerFinalize);
     NVN_HLE(registry, nvnSamplerSetDebugLabel);
     NVN_HLE(registry, nvnSamplerGetMinMagFilter);
@@ -464,12 +418,12 @@ void RegisterSamplerFunctions(Registry& registry) {
     NVN_HLE(registry, nvnSamplerGetLodBias);
     NVN_HLE(registry, nvnSamplerGetCompare);
     NVN_HLE(registry, nvnSamplerGetBorderColor);
-    NVN_HLE(registry, nvnSamplerGetBorderColori);
-    NVN_HLE(registry, nvnSamplerGetBorderColorui);
+    registry.Add<&nvnSamplerGetBorderColor>("nvnSamplerGetBorderColori");
+    registry.Add<&nvnSamplerGetBorderColor>("nvnSamplerGetBorderColorui");
     NVN_HLE(registry, nvnSamplerGetMaxAnisotropy);
     NVN_HLE(registry, nvnSamplerGetReductionFilter);
     NVN_HLE(registry, nvnSamplerCompare);
     NVN_HLE(registry, nvnSamplerGetDebugID);
 }
 
-} // namespace Core::NvnHle::Hle
+}

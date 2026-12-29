@@ -6,6 +6,7 @@
 
 #include "core/core.h"
 #include "core/hle/kernel/k_event.h"
+#include "core/hle/kernel/k_process.h"
 #include "core/hle/service/am/applet.h"
 #include "core/hle/service/am/event_observer.h"
 #include "core/hle/service/am/window_system.h"
@@ -38,46 +39,37 @@ EventObserver::EventObserver(Core::System& system, WindowSystem& window_system)
 }
 
 EventObserver::~EventObserver() {
-    // Signal thread and wait for processing to finish.
     if (m_thread.joinable()) {
-        // Signal thread and wait for processing to finish.
         m_thread.request_stop();
         m_wakeup_event.Signal(m_system.Kernel());
         m_thread.join();
     }
 
-    // Free remaining owned sessions.
     auto it = m_process_holder_list.begin();
     while (it != m_process_holder_list.end()) {
-        // Get the holder.
         auto* const holder = std::addressof(*it);
 
-        // Remove from the list.
         it = m_process_holder_list.erase(it);
 
-        // Free the holder.
         delete holder;
     }
 }
 
-void EventObserver::TrackAppletProcess(Applet& applet) {
-    // Don't observe dummy processes.
-    if (!applet.process->IsInitialized()) {
+void EventObserver::TrackAppletProcess(const std::shared_ptr<Applet>& applet) {
+    auto* const process = applet->process->GetHandle();
+    if (!process) {
         return;
     }
 
-    // Allocate new holder.
-    auto* holder = new ProcessHolder(applet, *applet.process);
+    auto* holder = new ProcessHolder(m_system.Kernel(), applet, process);
     holder->SetUserData(static_cast<uintptr_t>(UserDataTag::AppletProcess));
 
-    // Insert into list.
     {
         std::scoped_lock lk{m_lock};
         m_process_holder_list.push_back(*holder);
         holder->LinkToMultiWait(std::addressof(m_deferred_wait_list));
     }
 
-    // Signal wakeup.
     m_wakeup_event.Signal(m_system.Kernel());
 }
 
@@ -94,14 +86,12 @@ MultiWaitHolder* EventObserver::WaitSignaled(std::stop_token stop_token) {
     while (true) {
         this->LinkDeferred();
 
-        // If we're done, return before we start waiting.
         if (stop_token.stop_requested()) {
             return nullptr;
         }
 
         auto* selected = m_multi_wait.WaitAny(m_system.Kernel());
         if (selected != std::addressof(m_wakeup_holder)) {
-            // Unlink the process.
             selected->UnlinkFromMultiWait();
         }
 
@@ -125,40 +115,35 @@ void EventObserver::Process(MultiWaitHolder* holder) {
 void EventObserver::OnWakeupEvent(MultiWaitHolder* holder) {
     m_wakeup_event.Clear(m_system.Kernel());
 
-    // Perform recalculation.
     m_window_system.Update();
 }
 
 void EventObserver::OnProcessEvent(ProcessHolder* holder) {
-    // Check process state.
-    auto& applet = holder->GetApplet();
-    auto& process = holder->GetProcess();
+    const auto applet = holder->GetApplet();
     {
-        std::scoped_lock lk{m_lock, applet.lock};
+        std::scoped_lock lk{m_lock, applet->lock};
+        auto& process = *applet->process;
+        if (holder->GetNativeHandle() != process.GetHandle()) {
+            this->DestroyAppletProcessHolderLocked(holder);
+            return;
+        }
         if (process.IsTerminated()) {
-            // Destroy the holder.
             this->DestroyAppletProcessHolderLocked(holder);
         } else {
-            // Reset signaled state.
             process.ResetSignal();
 
-            // Relink wakeup event.
             holder->LinkToMultiWait(std::addressof(m_deferred_wait_list));
         }
 
-        // Set running.
-        applet.is_process_running = process.IsRunning();
+        applet->is_process_running = process.IsRunning();
     }
 
-    // Perform recalculation.
     m_window_system.Update();
 }
 
 void EventObserver::DestroyAppletProcessHolderLocked(ProcessHolder* holder) {
-    // Remove from owned list.
     m_process_holder_list.erase(m_process_holder_list.iterator_to(*holder));
-    // Destroy and free.
     delete holder;
 }
 
-} // namespace Service::AM
+}

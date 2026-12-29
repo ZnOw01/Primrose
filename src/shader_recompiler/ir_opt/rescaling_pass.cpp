@@ -105,24 +105,34 @@ void PatchPointSize(IR::Block& block, IR::Inst& inst) {
     if (const u32 down_shift = Settings::values.resolution_info.down_shift; down_shift != 0) {
         scaled_value = ir.ShiftRightArithmetic(scaled_value, ir.Imm32(down_shift));
     }
+    if (const u32 divisor = Settings::values.resolution_info.down_divisor; divisor != 1) {
+        const IR::U32 quotient{ir.IDiv(scaled_value, ir.Imm32(divisor), true)};
+        const IR::U1 negative{ir.ILessThan(scaled_value, ir.Imm32(0), true)};
+        const IR::U1 exact{ir.IEqual(ir.IMul(quotient, ir.Imm32(divisor)), scaled_value)};
+        const IR::U32 floor{ir.ISub(quotient, ir.Imm32(1))};
+        scaled_value = IR::U32{ir.Select(negative, ir.Select(exact, quotient, floor), quotient)};
+    }
     return IR::U32{ir.Select(is_scaled, scaled_value, value)};
 }
 
 [[nodiscard]] IR::U32 SubScale(IR::IREmitter& ir, const IR::U1& is_scaled, const IR::U32& value,
                                const IR::Attribute attrib) {
     const IR::F32 up_factor{ir.Imm32(Settings::values.resolution_info.up_factor)};
-    const IR::F32 base{ir.FPMul(ir.ConvertUToF(32, 32, value), up_factor)};
+    const IR::F32 base{ir.FPMul(ir.ConvertSToF(32, 32, value), up_factor)};
     const IR::F32 frag_coord{ir.GetAttribute(attrib)};
     const IR::F32 down_factor{ir.Imm32(Settings::values.resolution_info.down_factor)};
     const IR::F32 floor{ir.FPMul(up_factor, ir.FPFloor(ir.FPMul(frag_coord, down_factor)))};
     const IR::F16F32F64 deviation{ir.FPAdd(base, ir.FPAdd(frag_coord, ir.FPNeg(floor)))};
-    return IR::U32{ir.Select(is_scaled, ir.ConvertFToU(32, deviation), value)};
+    return IR::U32{ir.Select(is_scaled, ir.ConvertFToS(32, deviation), value)};
 }
 
 [[nodiscard]] IR::U32 DownScale(IR::IREmitter& ir, const IR::U1& is_scaled, const IR::U32& value) {
     IR::U32 scaled_value{value};
     if (const u32 down_shift = Settings::values.resolution_info.down_shift; down_shift != 0) {
         scaled_value = ir.ShiftLeftLogical(scaled_value, ir.Imm32(down_shift));
+    }
+    if (const u32 divisor = Settings::values.resolution_info.down_divisor; divisor != 1) {
+        scaled_value = ir.IMul(scaled_value, ir.Imm32(divisor));
     }
     if (const u32 up_scale = Settings::values.resolution_info.up_scale; up_scale != 1) {
         scaled_value = ir.IDiv(scaled_value, ir.Imm32(up_scale));
@@ -153,7 +163,6 @@ void PatchImageQueryDimensions(IR::Block& block, IR::Inst& inst) {
     case TextureType::ColorCube:
     case TextureType::ColorArrayCube:
     case TextureType::Buffer:
-        // Nothing to patch here
         break;
     }
 }
@@ -183,25 +192,30 @@ void ScaleIntegerComposite(IR::IREmitter& ir, IR::Inst& inst, const IR::U1& is_s
     case TextureType::ColorCube:
     case TextureType::ColorArrayCube:
     case TextureType::Buffer:
-        // Nothing to patch here
         break;
     }
 }
 
-void ScaleIntegerOffsetComposite(IR::IREmitter& ir, IR::Inst& inst, const IR::U1& is_scaled,
-                                 size_t index) {
-    const IR::Value composite{inst.Arg(index)};
-    if (composite.IsEmpty()) {
+void AddFetchOffsetToCoord(IR::IREmitter& ir, IR::Inst& inst) {
+    const IR::Value offset{inst.Arg(2)};
+    if (offset.IsEmpty()) {
         return;
     }
     const auto info{inst.Flags<IR::TextureInstInfo>()};
-    const IR::U32 x{Scale(ir, is_scaled, IR::U32{ir.CompositeExtract(composite, 0)})};
-    const IR::U32 y{Scale(ir, is_scaled, IR::U32{ir.CompositeExtract(composite, 1)})};
+    const IR::Value coord{inst.Arg(1)};
+    const IR::U32 x{ir.IAdd(IR::U32{ir.CompositeExtract(coord, 0)},
+                            IR::U32{ir.CompositeExtract(offset, 0)})};
+    const IR::U32 y{ir.IAdd(IR::U32{ir.CompositeExtract(coord, 1)},
+                            IR::U32{ir.CompositeExtract(offset, 1)})};
     switch (info.type) {
-    case TextureType::ColorArray2D:
     case TextureType::Color2D:
     case TextureType::Color2DRect:
-        inst.SetArg(index, ir.CompositeConstruct(x, y));
+        inst.SetArg(1, ir.CompositeConstruct(x, y));
+        inst.SetArg(2, IR::Value{});
+        break;
+    case TextureType::ColorArray2D:
+        inst.SetArg(1, ir.CompositeConstruct(x, y, IR::U32{ir.CompositeExtract(coord, 2)}));
+        inst.SetArg(2, IR::Value{});
         break;
     case TextureType::Color1D:
     case TextureType::ColorArray1D:
@@ -209,7 +223,6 @@ void ScaleIntegerOffsetComposite(IR::IREmitter& ir, IR::Inst& inst, const IR::U1
     case TextureType::ColorCube:
     case TextureType::ColorArrayCube:
     case TextureType::Buffer:
-        // Nothing to patch here
         break;
     }
 }
@@ -238,7 +251,6 @@ void SubScaleCoord(IR::IREmitter& ir, IR::Inst& inst, const IR::U1& is_scaled) {
     case TextureType::ColorCube:
     case TextureType::ColorArrayCube:
     case TextureType::Buffer:
-        // Nothing to patch here
         break;
     }
 }
@@ -250,9 +262,8 @@ void SubScaleImageFetch(IR::Block& block, IR::Inst& inst) {
         return;
     }
     const IR::U1 is_scaled{ir.IsTextureScaled(ir.Imm32(info.descriptor_index))};
+    AddFetchOffsetToCoord(ir, inst);
     SubScaleCoord(ir, inst, is_scaled);
-    // Scale ImageFetch offset
-    ScaleIntegerOffsetComposite(ir, inst, is_scaled, 2);
 }
 
 void SubScaleImageRead(IR::Block& block, IR::Inst& inst) {
@@ -272,9 +283,8 @@ void PatchImageFetch(IR::Block& block, IR::Inst& inst) {
         return;
     }
     const IR::U1 is_scaled{ir.IsTextureScaled(ir.Imm32(info.descriptor_index))};
+    AddFetchOffsetToCoord(ir, inst);
     ScaleIntegerComposite(ir, inst, is_scaled, 1);
-    // Scale ImageFetch offset
-    ScaleIntegerOffsetComposite(ir, inst, is_scaled, 2);
 }
 
 void PatchImageRead(IR::Block& block, IR::Inst& inst) {
@@ -338,7 +348,7 @@ void Visit(const IR::Program& program, IR::Block& block, IR::Inst& inst) {
         break;
     }
 }
-} // Anonymous namespace
+}
 
 void RescalingPass(IR::Program& program) {
     const bool is_fragment_shader{program.stage == Stage::Fragment};
@@ -356,4 +366,4 @@ void RescalingPass(IR::Program& program) {
     }
 }
 
-} // namespace Shader::Optimization
+}

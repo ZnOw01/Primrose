@@ -36,17 +36,32 @@ public:
 
     explicit Socket(const std::string& host, u16 port, SocketCallback callback_)
         : callback(std::move(callback_)), timer(io_context)
-        , socket(io_context, udp::endpoint(udp::v4(), 0))
+        , socket(io_context)
         , client_id(Common::Random::Random32(0))
     {
         boost::system::error_code ec{};
-        auto ipv4 = boost::asio::ip::make_address_v4(host, ec);
-        if (ec.value() != boost::system::errc::success) {
+        const auto ipv4 = boost::asio::ip::make_address_v4(host, ec);
+        if (ec) {
             LOG_ERROR(Input, "Invalid IPv4 address \"{}\" provided to socket", host);
-            ipv4 = boost::asio::ip::address_v4{};
+            return;
         }
 
         send_endpoint = {udp::endpoint(ipv4, port)};
+        socket.open(udp::v4(), ec);
+        if (!ec) {
+            const auto local = ipv4.is_loopback() ? ipv4 : boost::asio::ip::address_v4::any();
+            socket.bind(udp::endpoint(local, 0), ec);
+        }
+        if (ec) {
+            LOG_ERROR(Input, "Could not open UDP input socket for {}:{}: {}", host, port,
+                      ec.message());
+        } else {
+            ready = true;
+        }
+    }
+
+    bool IsReady() const {
+        return ready;
     }
 
     void Stop() {
@@ -100,13 +115,11 @@ private:
 
     void HandleSend(const boost::system::error_code&) {
         boost::system::error_code _ignored{};
-        // Send a request for getting port info for the pad
         const Request::PortInfo port_info{4, {0, 1, 2, 3}};
         const auto port_message = Request::Create(port_info, client_id);
         std::memcpy(&send_buffer1, &port_message, PORT_INFO_SIZE);
         socket.send_to(boost::asio::buffer(send_buffer1), send_endpoint, {}, _ignored);
 
-        // Send a request for getting pad data for the pad
         const Request::PadData pad_data{
             Request::RegisterFlags::AllPads,
             0,
@@ -122,6 +135,7 @@ private:
     boost::asio::io_context io_context;
     boost::asio::basic_waitable_timer<clock> timer;
     udp::socket socket;
+    bool ready{};
 
 
     const u32 client_id;
@@ -183,7 +197,9 @@ void UDPClient::ReloadSockets() {
             LOG_ERROR(Input, "Duplicated UDP servers found");
             continue;
         }
-        StartCommunication(client++, udp_input_address, udp_input_port);
+        if (StartCommunication(client, udp_input_address, udp_input_port)) {
+            ++client;
+        }
     }
 }
 
@@ -254,9 +270,6 @@ void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
             .count());
     pads[pad_index].last_update = now;
 
-    // Gyroscope values are not it the correct scale from better joy.
-    // Dividing by 312 allows us to make one full turn = 1 turn
-    // This must be a configurable valued called sensitivity
     const float gyro_scale = 1.0f / 312.0f;
 
     const BasicMotion motion{
@@ -280,7 +293,6 @@ void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
         const auto touch_button_id =
             static_cast<int>(id == 0 ? PadButton::Touch1 : PadButton::Touch2);
 
-        // TODO: Use custom calibration per device
         const Common::ParamPackage touch_param(Settings::values.touch_device.GetValue());
         const u16 min_x = static_cast<u16>(touch_param.Get("min_x", 100));
         const u16 min_y = static_cast<u16>(touch_param.Get("min_y", 50));
@@ -332,24 +344,29 @@ void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
     SetBattery(identifier, GetBatteryLevel(data.info.battery));
 }
 
-void UDPClient::StartCommunication(std::size_t client, const std::string& host, u16 port) {
+bool UDPClient::StartCommunication(std::size_t client, const std::string& host, u16 port) {
     SocketCallback callback{
         [this](Response::Version version) { OnVersion(version); },
         [this](Response::PortInfo info) { OnPortInfo(info); },
         [this, client](Response::PadData data) { OnPadData(data, client); }
     };
+    auto socket = std::make_unique<Socket>(host, port, std::move(callback));
+    if (!socket->IsReady()) {
+        return false;
+    }
     LOG_INFO(Input, "Starting communication with UDP input server on {}:{}", host, port);
     clients[client].uuid = GetHostUUID(host);
     clients[client].host = host;
     clients[client].port = port;
     clients[client].active = 0;
-    clients[client].socket = std::make_unique<Socket>(host, port, callback);
-    clients[client].thread = std::thread{SocketLoop, clients[client].socket.get()};
+    clients[client].socket = std::move(socket);
     for (std::size_t index = 0; index < PADS_PER_CLIENT; ++index) {
         const PadIdentifier identifier = GetPadIdentifier(client * PADS_PER_CLIENT + index);
         PreSetController(identifier);
         PreSetMotion(identifier, 0);
     }
+    clients[client].thread = std::thread{SocketLoop, clients[client].socket.get()};
+    return true;
 }
 
 PadIdentifier UDPClient::GetPadIdentifier(std::size_t pad_index) const {
@@ -378,6 +395,7 @@ void UDPClient::Reset() {
             client.active = -1;
             client.socket->Stop();
             client.thread.join();
+            client.socket.reset();
         }
     }
 }
@@ -410,7 +428,6 @@ std::vector<Common::ParamPackage> UDPClient::GetInputDevices() const {
 }
 
 ButtonMapping UDPClient::GetButtonMappingForDevice(const Common::ParamPackage& params) {
-    // This list excludes any button that can't be really mapped
     static constexpr std::array<std::pair<Settings::NativeButton::Values, PadButton>, 22>
         switch_to_dsu_button = {
             std::pair{Settings::NativeButton::A, PadButton::Circle},
@@ -589,6 +606,10 @@ void TestCommunication(const std::string& host, u16 port, const std::function<vo
             .pad_data = [&](Response::PadData) { success_event.Set(); },
         };
         Socket socket{host, port, std::move(callback)};
+        if (!socket.IsReady()) {
+            failure_callback();
+            return;
+        }
         std::thread worker_thread{SocketLoop, &socket};
         const bool result =
             success_event.WaitUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10));
@@ -617,7 +638,6 @@ CalibrationConfigurationJob::CalibrationConfigurationJob(
             constexpr u16 CALIBRATION_THRESHOLD = 100;
 
             if (current_status == Status::Initialized) {
-                // Receiving data means the communication is ready now
                 current_status = Status::Ready;
                 status_callback(current_status);
             }
@@ -628,14 +648,11 @@ CalibrationConfigurationJob::CalibrationConfigurationJob(
             min_x = (std::min)(min_x, u16(data.touch[0].x));
             min_y = (std::min)(min_y, u16(data.touch[0].y));
             if (current_status == Status::Ready) {
-                // First touch - min data (min_x/min_y)
                 current_status = Status::Stage1Completed;
                 status_callback(current_status);
             }
             if (data.touch[0].x - min_x > CALIBRATION_THRESHOLD &&
                 data.touch[0].y - min_y > CALIBRATION_THRESHOLD) {
-                // Set the current position as max value and finishes
-                // configuration
                 max_x = data.touch[0].x;
                 max_y = data.touch[0].y;
                 current_status = Status::Completed;
@@ -646,6 +663,10 @@ CalibrationConfigurationJob::CalibrationConfigurationJob(
             }
         }};
         Socket socket{host, port, std::move(callback)};
+        if (!socket.IsReady()) {
+            status_callback(Status::Failed);
+            return;
+        }
         std::thread worker_thread{SocketLoop, &socket};
         complete_event.Wait();
         socket.Stop();
@@ -661,4 +682,4 @@ void CalibrationConfigurationJob::Stop() {
     complete_event.Set();
 }
 
-} // namespace InputCommon::CemuhookUDP
+}

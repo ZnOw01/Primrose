@@ -7,34 +7,48 @@
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <regex>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
 #ifdef _WIN32
-#include <windows.h> // For OutputDebugStringW
+#include <windows.h>
 #else
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
 #include <boost/algorithm/string/replace.hpp>
 #include <fmt/ranges.h>
 
+#include "common/exception_boundary.h"
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
 #include "common/literals.h"
 #include "common/log_ring.h"
+#include "common/log_shm.h"
 #include "common/polyfill_thread.h"
 #include "common/terminate_handler.h"
 #include "common/thread.h"
@@ -46,8 +60,6 @@
 
 namespace Common::Log {
 
-/// @brief A log entry. Log entries are store in a structured format to permit more varied output
-/// formatting on different frontends, as well as facilitating filtering and aggregation.
 struct Entry {
     char const* message = nullptr;
     size_t message_len = 0;
@@ -61,9 +73,6 @@ struct Entry {
 
 namespace {
 
-/// @brief Returns the name of the passed log class as a C-string. Subclasses are separated by periods
-/// instead of underscores as in the enumeration.
-/// @note GetClassName is a macro defined by Windows.h, grrr...
 const char* GetLogClassName(Class log_class) {
     switch (log_class) {
 #define CLS(x) case Class::x: return #x;
@@ -75,7 +84,6 @@ const char* GetLogClassName(Class log_class) {
     }
 }
 
-/// @brief Returns the name of the passed log level as a C-string.
 const char* GetLevelName(Level log_level) {
     switch (log_level) {
 #define LVL(x) case Level::x: return #x;
@@ -90,14 +98,32 @@ const char* GetLevelName(Level log_level) {
     }
 }
 
-// Some IDEs prefer <file>:<line> instead, so let's just do that :)
-std::string FormatLogMessage(const Entry& entry) noexcept {
+constexpr char LogLineFormat[] = "[{:4d}.{:06d}] {} <{}> {}:{}:{}: {}\n";
+
+std::string FormatLogMessage(const Entry& entry) {
     if (!entry.filename) return "";
     auto const time_seconds = uint32_t(entry.timestamp.count() / 1000000);
     auto const time_fractional = uint32_t(entry.timestamp.count() % 1000000);
     auto const class_name = GetLogClassName(entry.log_class);
     auto const level_name = GetLevelName(entry.log_level);
-    return fmt::format("[{:4d}.{:06d}] {} <{}> {}:{}:{}: {}\n", time_seconds, time_fractional, class_name, level_name, entry.filename, entry.line_num, entry.function, entry.message);
+    return fmt::format(LogLineFormat, time_seconds, time_fractional, class_name, level_name, entry.filename, entry.line_num, entry.function, entry.message);
+}
+
+const std::string& CensorUsername() {
+#ifdef __ANDROID__
+    static const std::string empty;
+    return empty;
+#else
+    static const std::string username = []() -> std::string {
+        for (const auto var : {"LOGNAME", "USERNAME", "USER"}) {
+            if (const char* const value = ::getenv(var); value != nullptr && value[0] != '\0') {
+                return std::string{value};
+            }
+        }
+        return {};
+    }();
+    return username;
+#endif
 }
 
 template <typename It>
@@ -145,8 +171,6 @@ bool ParseFilterRule(Filter& instance, Iterator begin, Iterator end) {
     return true;
 }
 
-/// @brief Trims up to and including the last of ../, ..\, src/, src\ in a string
-/// do not be fooled this isn't generating new strings on .rodata :)
 constexpr const char* TrimSourcePath(std::string_view source) noexcept {
     const auto rfind = [source](const std::string_view match) {
         return source.rfind(match) == source.npos ? 0 : (source.rfind(match) + match.size());
@@ -155,14 +179,12 @@ constexpr const char* TrimSourcePath(std::string_view source) noexcept {
     return source.data() + idx;
 }
 
-/// @brief Interface for logging backends.
 struct Backend {
     virtual ~Backend() noexcept = default;
     virtual void Write(const Entry& entry) noexcept = 0;
     virtual void Flush() noexcept = 0;
 };
 
-/// @brief Instead of using fmt::format() just use the system's formatting capabilities directly
 struct DirectFormatArgs {
     const char *class_name;
     const char *level_name;
@@ -178,33 +200,31 @@ struct DirectFormatArgs {
     };
 }
 
-/// @brief Backend that writes to stdout and with color
 struct ColorConsoleBackend final : public Backend {
 #ifdef _WIN32
     explicit ColorConsoleBackend() noexcept {
         console_handle = GetStdHandle(STD_ERROR_HANDLE);
         GetConsoleScreenBufferInfo(console_handle, &original_info);
     }
-    ~ColorConsoleBackend() noexcept override {
+    ~ColorConsoleBackend() noexcept override = default;
+    void Restore() noexcept {
         SetConsoleTextAttribute(console_handle, original_info.wAttributes);
     }
     void Write(const Entry& entry) noexcept override {
         if (enabled && console_handle != INVALID_HANDLE_VALUE) {
             WORD color = WORD([&entry]() {
                 switch (entry.log_level) {
-                case Level::Debug: return FOREGROUND_GREEN | FOREGROUND_BLUE; // Cyan
-                case Level::Info: return FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE; // Bright gray
+                case Level::Debug: return FOREGROUND_GREEN | FOREGROUND_BLUE;
+                case Level::Info: return FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
                 case Level::Warning: return FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY;
                 case Level::Error: return FOREGROUND_RED | FOREGROUND_INTENSITY;
                 case Level::Critical: return FOREGROUND_RED | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
                 default: break;
                 }
-                return FOREGROUND_INTENSITY; // Grey
+                return FOREGROUND_INTENSITY;
             }());
             SetConsoleTextAttribute(console_handle, color);
             auto const df = GetDirectFormatArgs(entry);
-            // One write per line: MinGW's fprintf emits each character separately, and stdout is
-            // unbuffered here, so every character became a WriteFile on the thread that logs.
             fmt::memory_buffer line;
             fmt::format_to(fmt::appender(line), "[{:4d}.{:06d}] {} <{}> {}:{}:{}: ", df.time_seconds, df.time_fractional, df.class_name, df.level_name, entry.filename, entry.line_num, entry.function);
             line.append(entry.message, entry.message + entry.message_len);
@@ -216,24 +236,23 @@ struct ColorConsoleBackend final : public Backend {
     CONSOLE_SCREEN_BUFFER_INFO original_info = {};
     HANDLE console_handle = INVALID_HANDLE_VALUE;
     std::atomic_bool enabled = false;
-#else // ^^^ Windows vvv POSIX
+#else
     explicit ColorConsoleBackend() noexcept {}
-    ~ColorConsoleBackend() noexcept override {}
+    ~ColorConsoleBackend() noexcept override = default;
+    void Restore() noexcept {}
     void Write(const Entry& entry) noexcept override {
         if (enabled) {
             auto const color_str = [&entry]() -> const char* {
                 switch (entry.log_level) {
-                case Level::Debug: return "[0;36m"; // Cyan
-                case Level::Info: return "[0;37m"; // Bright gray
-                case Level::Warning: return "[1;33m"; // Bright yellow
-                case Level::Error: return "[1;31m"; // Bright red
-                case Level::Critical: return "[1;35m"; // Bright magenta
-                default: return "[1;30m"; // Grey
+                case Level::Debug: return "[0;36m";
+                case Level::Info: return "[0;37m";
+                case Level::Warning: return "[1;33m";
+                case Level::Error: return "[1;31m";
+                case Level::Critical: return "[1;35m";
+                default: return "[1;30m";
                 }
             }();
             auto const df = GetDirectFormatArgs(entry);
-            // more restrictive, because take for example this simple prelude:
-            // [  50.872256] Config <Info> common/settings.cpp:142:LogSettings:
             char buffer[256];
             auto result = fmt::format_to_n(buffer, sizeof(buffer) - 1, "\x1b{}[{:4d}.{:06d}] {} <{}> {}:{}:{}: ", color_str, df.time_seconds, df.time_fractional, df.class_name, df.level_name, entry.filename, entry.line_num, entry.function, entry.message);
             std::fwrite(buffer, 1, (std::min)(sizeof(buffer) - 1, result.size), stdout);
@@ -247,88 +266,372 @@ struct ColorConsoleBackend final : public Backend {
 };
 
 #ifndef __OPENORBIS__
-/// @brief Backend that writes to a file passed into the constructor
-struct FileBackend final : public Backend {
-    explicit FileBackend(const std::filesystem::path filename) noexcept {
-        auto old_filename = filename;
-        old_filename += ".old.txt";
-        // Existence checks are done within the functions themselves.
-        // We don't particularly care if these succeed or not.
-        void(FS::RemoveFile(old_filename));
-        void(FS::RenameFile(filename, old_filename));
-        file.emplace(filename, FS::FileAccessMode::Write, FS::FileType::TextFile);
+constexpr std::string_view SharedLogMetadataPrefix = "eglantine_log_";
+constexpr std::string_view SharedLogMetadataSuffix = ".meta";
+
+std::filesystem::path SharedLogMetadataPath(const std::filesystem::path& log_dir, u64 pid) {
+    return log_dir / (std::string{SharedLogMetadataPrefix} + std::to_string(pid) +
+                      std::string{SharedLogMetadataSuffix});
+}
+
+std::string SharedLogObjectName(const std::filesystem::path& log_dir, u64 pid) {
+#ifdef _WIN32
+    (void)log_dir;
+    return "Local\\EglantineLog_" + std::to_string(pid);
+#elif defined(__ANDROID__)
+    return Common::FS::PathToUTF8String(log_dir /
+                                         ("eglantine_log_" + std::to_string(pid) + ".shm"));
+#else
+    (void)log_dir;
+    return "/eglantine_log_" + std::to_string(pid);
+#endif
+}
+
+u64 CurrentProcessId() {
+#ifdef _WIN32
+    return static_cast<u64>(GetCurrentProcessId());
+#else
+    return static_cast<u64>(getpid());
+#endif
+}
+
+bool ProcessAlive(u64 pid) {
+    if (pid == 0) {
+        return false;
     }
-    ~FileBackend() noexcept override = default;
+#ifdef _WIN32
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (handle != nullptr) {
+        CloseHandle(handle);
+        return true;
+    }
+    return GetLastError() == ERROR_ACCESS_DENIED;
+#else
+    return kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+#endif
+}
 
-    void Write(const Entry& entry) noexcept override {
-        if (!enabled)
-            return;
-
-        auto message = FormatLogMessage(entry);
-#ifndef __ANDROID__
-        if (Settings::values.censor_username.GetValue()) {
-            // This must be a static otherwise it would get checked on EVERY
-            // instance of logging an entry...
-            static std::string username = []() -> std::string {
-                // in order of precedence
-                // LOGNAME usually works on UNIX, USERNAME on Windows
-                // Some UNIX systems suck and don't use LOGNAME so we also need USER :(
-                for (auto const var : { "LOGNAME", "USERNAME", "USER", })
-                    if (auto const s = ::getenv(var); s != nullptr)
-                        return std::string{s};
-                return std::string{};
-            }();
-            if (!username.empty())
-                boost::replace_all(message, username, "user");
+void CleanupStaleSharedLogs(const std::filesystem::path& log_dir, u64 current_pid) {
+    std::error_code error;
+    for (std::filesystem::directory_iterator it{log_dir, error}, end; !error && it != end;
+         it.increment(error)) {
+        std::error_code entry_error;
+        if (!it->is_regular_file(entry_error)) {
+            continue;
+        }
+        const std::string filename = it->path().filename().string();
+        if (!filename.starts_with(SharedLogMetadataPrefix) ||
+            !filename.ends_with(SharedLogMetadataSuffix)) {
+            continue;
+        }
+        std::ifstream input{it->path(), std::ios::binary};
+        if (!input) {
+            continue;
+        }
+        std::string tag;
+        std::string object_name;
+        u64 old_pid = 0;
+        u64 old_size = 0;
+        if (!(input >> tag >> object_name >> old_pid >> old_size) || tag != "v1") {
+            continue;
+        }
+        if (old_pid != current_pid && old_pid != 0 && ProcessAlive(old_pid)) {
+            continue;
+        }
+#ifndef _WIN32
+#ifdef __ANDROID__
+        const std::string log_prefix = Common::FS::PathToUTF8String(log_dir);
+        if (!object_name.empty() && object_name.starts_with(log_prefix)) {
+            ::unlink(object_name.c_str());
+        }
+#else
+        if (object_name.starts_with("/eglantine_log_")) {
+            shm_unlink(object_name.c_str());
         }
 #endif
-        bytes_written += file->WriteSpan(std::span<const char>{message.begin(), message.end()});
+#endif
+        std::error_code remove_error;
+        std::filesystem::remove(it->path(), remove_error);
+    }
+}
 
-        // Option to log each line rather than 4k buffers
-        if (Settings::values.log_flush_line.GetValue())
-            file->Flush();
+void WriteSharedLogMetadata(const std::filesystem::path& metadata_path, const SharedLogWriter& writer,
+                            u64 pid) {
+    if (!writer.IsShared()) {
+        return;
+    }
+    std::ofstream output{metadata_path, std::ios::binary | std::ios::trunc};
+    if (!output) {
+        return;
+    }
+    output << "v1 " << writer.Name() << ' ' << pid << ' ' << SharedLogTotalSize << '\n';
+}
 
-        using namespace Common::Literals;
-        // Prevent logs from exceeding a set maximum size in the event that log entries are spammed.
-        const auto write_limit = Settings::values.extended_logging.GetValue() ? 1_GiB : 100_MiB;
-        const bool write_limit_exceeded = bytes_written > write_limit;
-        if (entry.log_level >= Level::Error || write_limit_exceeded) {
-            // Stop writing after the write limit is exceeded.
-            // Don't close the file so we can print a stacktrace if necessary
-            if (write_limit_exceeded)
-                enabled = false;
-            file->Flush();
+void RemoveSharedLogMetadata(const std::filesystem::path& metadata_path,
+                             const SharedLogWriter& writer) {
+    if (!writer.IsShared()) {
+        return;
+    }
+    std::ifstream input{metadata_path, std::ios::binary};
+    if (!input) {
+        return;
+    }
+    std::string tag;
+    std::string name;
+    u64 pid = 0;
+    u64 size = 0;
+    if (!(input >> tag >> name >> pid >> size) || tag != "v1" || name != writer.Name()) {
+        return;
+    }
+    input.close();
+    std::error_code error;
+    std::filesystem::remove(metadata_path, error);
+}
+
+struct SharedLogBackend final : public Backend {
+    SharedLogWriter* writer = nullptr;
+
+    void Write(const Entry& entry) noexcept override {
+        if (writer == nullptr || !writer->IsOpen() || !entry.filename) {
+            return;
         }
+        auto const df = GetDirectFormatArgs(entry);
+        const char* const class_name = df.class_name;
+        const char* const level_name = df.level_name;
+        const char* const filename = entry.filename;
+        const char* const function = entry.function != nullptr ? entry.function : "";
+        const char* const message = entry.message != nullptr ? entry.message : "";
+        unsigned int line_num = entry.line_num;
+        auto args = fmt::make_format_args(df.time_seconds, df.time_fractional, class_name,
+                                          level_name, filename, line_num, function, message);
+        const std::string& username = CensorUsername();
+        if (!username.empty() && Settings::values.censor_username.GetValue()) {
+            std::string line = fmt::vformat(
+                fmt::string_view{LogLineFormat, sizeof(LogLineFormat) - 1}, args);
+            boost::replace_all(line, username, "user");
+            (void)writer->WriteLine(fmt::string_view{"{}", 2}, fmt::make_format_args(line));
+            return;
+        }
+        (void)writer->WriteLine(fmt::string_view{LogLineFormat, sizeof(LogLineFormat) - 1}, args);
+    }
+
+    void Flush() noexcept override {}
+};
+
+struct FileBackend final : public Backend {
+    FileBackend(const std::filesystem::path& filename,
+                std::chrono::steady_clock::time_point origin, SharedLogWriter& ring_writer) noexcept
+        : time_origin{origin}, ring{&ring_writer} {
+        auto old_filename = filename;
+        old_filename += ".old.txt";
+        void(FS::RemoveFile(old_filename));
+        std::error_code error;
+        if (std::filesystem::exists(filename, error)) {
+            void(FS::RenameFile(filename, old_filename));
+        }
+        file.emplace(filename, FS::FileAccessMode::Write, FS::FileType::TextFile);
+        enabled.store(file->IsOpen(), std::memory_order_relaxed);
+        if (!enabled.load(std::memory_order_relaxed)) {
+            std::fprintf(stderr, "Failed to open log file %s\n",
+                         Common::FS::PathToUTF8String(filename).c_str());
+        }
+        using namespace Common::Literals;
+        write_limit.store(Settings::values.extended_logging.GetValue() ? 1_GiB : 100_MiB,
+                          std::memory_order_relaxed);
+    }
+
+    ~FileBackend() noexcept override {
+        Finish();
+    }
+
+    void Write(const Entry& entry) noexcept override {
+        static_cast<void>(entry);
+        using namespace Common::Literals;
+        write_limit.store(Settings::values.extended_logging.GetValue() ? 1_GiB : 100_MiB,
+                          std::memory_order_relaxed);
+    }
+
+    void Start() {
+        if (thread.joinable() || finished.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (!enabled.load(std::memory_order_relaxed)) {
+            ring->SetConsumerActive(false);
+            return;
+        }
+        stop_requested.store(false, std::memory_order_release);
+        running.store(true, std::memory_order_release);
+        ring->SetConsumerActive(true);
+        thread = std::thread([this] { ThreadMain(); });
     }
 
     void Flush() noexcept override {
-        file->Flush();
+        if (!running.load(std::memory_order_acquire)) {
+            return;
+        }
+        const u64 target = ring->NewestSequence();
+        if (target == 0) {
+            return;
+        }
+        Notify();
+        (void)ring->WaitReleased(target, FlushLimit);
     }
+
+    void Finish() noexcept {
+        if (finished.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        const u64 target = ring->StopAccepting();
+        if (thread.joinable()) {
+            stop_boundary.store(target, std::memory_order_release);
+            stop_requested.store(true, std::memory_order_release);
+            {
+                std::scoped_lock lock{wake_mutex};
+                ++wake_generation;
+            }
+            wake_cv.notify_all();
+            thread.join();
+        }
+        running.store(false, std::memory_order_release);
+        ring->SetConsumerActive(false);
+        if (file) {
+            void(file->Flush());
+            file.reset();
+        }
+    }
+
+    void Notify() noexcept {
+        if (!running.load(std::memory_order_acquire)) {
+            return;
+        }
+        {
+            std::scoped_lock lock{wake_mutex};
+            ++wake_generation;
+        }
+        wake_cv.notify_one();
+    }
+
 private:
+    static constexpr std::chrono::milliseconds FlushLimit{2000};
+    static constexpr std::chrono::milliseconds SlowWrite{100};
+
+    void Disable() noexcept {
+        if (enabled.exchange(false, std::memory_order_acq_rel)) {
+            running.store(false, std::memory_order_release);
+            ring->SetConsumerActive(false);
+        }
+    }
+
+    void WriteBatch(const SharedLogBatch& batch) noexcept {
+        if (!enabled.load(std::memory_order_relaxed)) {
+            return;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        std::size_t batch_bytes = 0;
+        const auto limit = write_limit.load(std::memory_order_relaxed);
+        for (const SharedLogLineView& line : batch.lines) {
+            if (!enabled.load(std::memory_order_relaxed)) {
+                break;
+            }
+            void(file->WriteSpan(std::span<const char>{line.slot->data, line.length}));
+            batch_bytes += line.length;
+            bytes_written += line.length;
+            if (bytes_written > limit) {
+                Disable();
+                break;
+            }
+        }
+        void(file->Flush());
+        const auto end = std::chrono::steady_clock::now();
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
+        if (took < SlowWrite) {
+            return;
+        }
+        const std::string note = fmt::format(
+            "the disk held a log write of {} bytes for {} ms", batch_bytes, took.count());
+        const std::string line = FormatLogMessage(Entry{
+            .message = note.c_str(),
+            .message_len = note.size(),
+            .timestamp =
+                std::chrono::duration_cast<std::chrono::microseconds>(end - time_origin),
+            .log_class = Class::Log,
+            .log_level = Level::Warning,
+            .filename = "common/logging.cpp",
+            .function = __func__,
+            .line_num = __LINE__,
+        });
+        void(file->WriteSpan(std::span<const char>{line.data(), line.size()}));
+        void(file->Flush());
+    }
+
+    void ThreadMain() noexcept {
+        u64 last = 0;
+        for (;;) {
+            if (enabled.load(std::memory_order_acquire)) {
+                for (;;) {
+                    SharedLogBatch batch;
+                    if (!ring->BeginBatch(last, batch)) {
+                        break;
+                    }
+                    WriteBatch(batch);
+                    last = batch.newest_sequence;
+                    ring->Release(last);
+                    if (!enabled.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    if (stop_requested.load(std::memory_order_acquire) &&
+                        last >= stop_boundary.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                }
+            }
+            if (stop_requested.load(std::memory_order_acquire) &&
+                (!enabled.load(std::memory_order_acquire) ||
+                 last >= stop_boundary.load(std::memory_order_acquire))) {
+                break;
+            }
+            std::unique_lock lock{wake_mutex};
+            const u64 seen = wake_generation;
+            wake_cv.wait(lock, [this, seen, last] {
+                return stop_requested.load(std::memory_order_acquire) ||
+                       wake_generation != seen ||
+                       (enabled.load(std::memory_order_relaxed) &&
+                        ring->NewestSequence() > last);
+            });
+        }
+        running.store(false, std::memory_order_release);
+    }
+
+    const std::chrono::steady_clock::time_point time_origin;
+    SharedLogWriter* ring = nullptr;
     std::optional<FS::IOFile> file;
-    std::size_t bytes_written = 0;
-    bool enabled = true;
+    std::atomic<std::size_t> bytes_written{0};
+    std::atomic<std::size_t> write_limit{0};
+    std::atomic_bool enabled{true};
+    std::atomic_bool running{false};
+    std::atomic_bool stop_requested{false};
+    std::atomic_bool finished{false};
+    std::atomic<u64> stop_boundary{0};
+    std::mutex wake_mutex;
+    std::condition_variable wake_cv;
+    u64 wake_generation = 0;
+    std::thread thread;
 };
 #endif
-/// @brief Backend that keeps the last lines in memory, off unless the debug server turns it on
 struct RingBackend final : public Backend {
     void Write(const Entry& entry) noexcept override {
         if (capacity.load(std::memory_order_relaxed) == 0) {
             return;
         }
-        try {
-            std::string text = FormatLogMessage(entry);
-            if (!text.empty() && text.back() == '\n') {
-                text.pop_back();
-            }
-            std::scoped_lock lock{mutex};
-            lines.push_back({next_sequence++, std::move(text)});
-            while (lines.size() > capacity.load(std::memory_order_relaxed)) {
-                lines.pop_front();
-            }
-        } catch (const std::exception&) {
-            // Out of memory: drop the line rather than the process.
+        if (!entry.filename) {
+            TryAppendRingLine(mutex, capacity, lines, next_sequence, "", {});
+            return;
         }
+        const auto format = GetDirectFormatArgs(entry);
+        TryAppendRingLine(mutex, capacity, lines, next_sequence, LogLineFormat,
+                          fmt::make_format_args(format.time_seconds, format.time_fractional,
+                                                format.class_name, format.level_name, entry.filename,
+                                                entry.line_num, entry.function, entry.message));
     }
     void Flush() noexcept override {}
 
@@ -338,18 +641,18 @@ struct RingBackend final : public Backend {
     u64 next_sequence = 1;
 };
 #ifdef _WIN32
-/// @brief Backend that writes to Visual Studio's output window
 struct DebuggerBackend final : public Backend {
     explicit DebuggerBackend() noexcept = default;
     ~DebuggerBackend() noexcept override = default;
     void Write(const Entry& entry) noexcept override {
-        ::OutputDebugStringW(UTF8ToUTF16W(FormatLogMessage(entry)).c_str());
+        if (::IsDebuggerPresent()) {
+            ::OutputDebugStringW(UTF8ToUTF16W(FormatLogMessage(entry)).c_str());
+        }
     }
     void Flush() noexcept override {}
 };
 #endif
 #ifdef __ANDROID__
-/// @brief Backend that writes to the Android logcat
 struct LogcatBackend : public Backend {
     explicit LogcatBackend() noexcept = default;
     ~LogcatBackend() noexcept override = default;
@@ -372,9 +675,9 @@ struct LogcatBackend : public Backend {
 };
 #endif
 
-/// @brief Static state as a singleton.
+std::atomic<SharedLogWriter*> crash_log_writer{nullptr};
+
 struct Impl {
-    // Well, I mean it's the default constructor!
     explicit Impl() noexcept : filter(Level::Trace) {}
 
     template<typename F>
@@ -382,6 +685,7 @@ struct Impl {
         lambda(static_cast<Backend&>(color_console_backend));
         lambda(static_cast<Backend&>(ring_backend));
 #ifndef __OPENORBIS__
+        lambda(static_cast<Backend&>(shared_log_backend));
         if (file_backend)
             lambda(static_cast<Backend&>(*file_backend));
 #endif
@@ -393,10 +697,37 @@ struct Impl {
 #endif
     }
 
+    void NotifyFileWriter() noexcept {
+#ifndef __OPENORBIS__
+        if (file_backend) {
+            file_backend->Notify();
+        }
+#endif
+    }
+
+    void Shutdown() noexcept {
+#ifndef __OPENORBIS__
+        if (file_backend) {
+            file_backend->Finish();
+        }
+        if (shared_log) {
+            crash_log_writer.store(nullptr, std::memory_order_release);
+            if (shared_metadata_path) {
+                RemoveSharedLogMetadata(*shared_metadata_path, *shared_log);
+            }
+            shared_log_backend.writer = nullptr;
+            shared_log->Close();
+        }
+#endif
+    }
+
     Filter filter;
     ColorConsoleBackend color_console_backend{};
     RingBackend ring_backend{};
 #ifndef __OPENORBIS__
+    SharedLogBackend shared_log_backend{};
+    std::optional<SharedLogWriter> shared_log;
+    std::optional<std::filesystem::path> shared_metadata_path;
     std::optional<FileBackend> file_backend;
 #endif
 #ifdef _WIN32
@@ -407,57 +738,100 @@ struct Impl {
 #endif
     std::chrono::steady_clock::time_point time_origin{std::chrono::steady_clock::now()};
 };
-} // Anonymous namespace
+}
 
 void Filter::ParseFilterString(std::string_view filter_view) {
     auto clause_begin = filter_view.cbegin();
     while (clause_begin < filter_view.cend()) {
         auto clause_end = std::find(clause_begin, filter_view.cend(), ' ');
-        // If clause isn't empty
         if (clause_end != clause_begin) {
             ParseFilterRule(*this, clause_begin, clause_end);
         }
         if (clause_end != filter_view.cend()) {
-            // Skip over the whitespace
             ++clause_end;
         }
         clause_begin = clause_end;
     }
 }
 
-// Constructor shall NOT depend upon Settings() or whatever
-// it's ran at global static ctor() time... so BE CAREFUL MFER!
-static std::optional<Common::Log::Impl> logging_instance{};
-/// See SetExternalSink. Loaded once per message that passes the filter; nullptr when unset.
+static Common::Log::Impl* logging_instance{};
 static std::atomic<Common::Log::ExternalSink> external_sink{nullptr};
 
 void SetExternalSink(ExternalSink sink) {
     external_sink.store(sink, std::memory_order_release);
 }
 
+struct ExitGuard {
+    ~ExitGuard() {
+#ifndef __OPENORBIS__
+        logging_instance->Shutdown();
+#endif
+        logging_instance->color_console_backend.Restore();
+    }
+};
+
 void Initialize() {
     if (logging_instance) {
         LOG_WARNING(Log, "Reinitializing logging backend");
     } else {
-        logging_instance.emplace();
+        logging_instance = new Impl;
+        static ExitGuard exit_guard;
         logging_instance->filter.ParseFilterString(Settings::values.log_filter.GetValue());
 #ifndef __OPENORBIS__
         using namespace Common::FS;
         const auto& log_dir = GetEdenPath(EdenPath::LogDir);
         void(CreateDir(log_dir));
-        logging_instance->file_backend.emplace(log_dir / LOG_FILE);
+        const u64 pid = CurrentProcessId();
+        CleanupStaleSharedLogs(log_dir, pid);
+        logging_instance->shared_log.emplace();
+        (void)logging_instance->shared_log->Create(SharedLogObjectName(log_dir, pid));
+        logging_instance->shared_log_backend.writer = &*logging_instance->shared_log;
+        crash_log_writer.store(&*logging_instance->shared_log, std::memory_order_release);
+        logging_instance->shared_metadata_path = SharedLogMetadataPath(log_dir, pid);
+        if (logging_instance->shared_log->IsShared()) {
+            WriteSharedLogMetadata(*logging_instance->shared_metadata_path,
+                                   *logging_instance->shared_log, pid);
+        } else {
+            std::error_code error;
+            std::filesystem::remove(*logging_instance->shared_metadata_path, error);
+        }
+        logging_instance->file_backend.emplace(log_dir / LOG_FILE,
+                                               logging_instance->time_origin,
+                                               *logging_instance->shared_log);
+        logging_instance->file_backend->Start();
 #endif
         InstallTerminateHandler();
     }
 }
 
 void Start() {
+#ifndef __OPENORBIS__
+    if (logging_instance && logging_instance->file_backend) {
+        logging_instance->file_backend->Start();
+    }
+#endif
 }
 
 void Stop() {
     if (logging_instance)
         logging_instance->ForEachBackend([](Backend& backend) { backend.Flush(); });
 }
+
+#ifndef __OPENORBIS__
+#ifndef _WIN32
+void SaveCrashLog(const char* path) {
+    if (SharedLogWriter* const writer = crash_log_writer.load(std::memory_order_acquire)) {
+        (void)writer->SaveSnapshot(path);
+    }
+}
+#else
+void SaveCrashLog(const wchar_t* path) {
+    if (SharedLogWriter* const writer = crash_log_writer.load(std::memory_order_acquire)) {
+        (void)writer->SaveSnapshot(path);
+    }
+}
+#endif
+#endif
 
 void SetGlobalFilter(const Filter& filter) {
     if (logging_instance)
@@ -511,7 +885,6 @@ bool IsLevelEnabled(Class log_class, Level log_level) {
     return logging_instance && logging_instance->filter.CheckMessage(log_class, log_level);
 }
 
-/// Formats a message that passes the filter and writes it to every backend and the external sink.
 void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename, unsigned int line_num, const char* function, fmt::string_view format, const fmt::format_args& args) {
     if (logging_instance && logging_instance->filter.CheckMessage(log_class, log_level)) {
         auto const flush = ::Settings::values.log_flush_line.GetValue();
@@ -536,6 +909,7 @@ void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename, u
                 backend.Write(e);
                 if (flush) backend.Flush();
             });
+            logging_instance->NotifyFileWriter();
             if (sink) sink(GetLogClassName(log_class), log_level, {e.message, e.message_len});
         } else {
             std::string s = fmt::vformat(format, args);
@@ -545,8 +919,9 @@ void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename, u
                 backend.Write(e);
                 if (flush) backend.Flush();
             });
+            logging_instance->NotifyFileWriter();
             if (sink) sink(GetLogClassName(log_class), log_level, s);
         }
     }
 }
-} // namespace Common::Log
+}

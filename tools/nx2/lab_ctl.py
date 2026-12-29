@@ -24,6 +24,9 @@ and the same over the central half (cr, cg, cb). `bisect` finds one program whos
 """
 
 import argparse
+import contextlib
+import csv
+import io
 import json
 import os
 import re
@@ -31,12 +34,24 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 KEY = re.compile(r"^[0-9a-f]{16}$")
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
+EMULATOR_NAMES = ("eglantine", "eden-cli", "eden")
 
 
 def read(path, default=None):
@@ -81,7 +96,6 @@ def wait_frames(diag, count, timeout):
         time.sleep(0.25)
 
 
-# --- ablate.txt -------------------------------------------------------------------------------
 
 def ablated(diag):
     keys = []
@@ -100,7 +114,6 @@ def set_ablated(diag, keys):
     write_atomic(path, "\n".join(kept + [f"key {key}" for key in dict.fromkeys(keys)]) + "\n")
 
 
-# --- images -----------------------------------------------------------------------------------
 
 def load_rgb(path):
     """(width, height, bytes RGB) of a TGA capture (uncompressed 24/32 bit) or any PIL image."""
@@ -115,11 +128,11 @@ def load_rgb(path):
         pixels = data[18 + id_length:18 + id_length + width * height * step]
         rgb = bytearray(width * height * 3)
         rgb[0::3], rgb[1::3], rgb[2::3] = pixels[2::step], pixels[1::step], pixels[0::step]
-        if not descriptor & 0x20:  # rows bottom to top
+        if not descriptor & 0x20:
             stride = width * 3
             rgb = b"".join(rgb[row * stride:(row + 1) * stride] for row in reversed(range(height)))
         return width, height, bytes(rgb)
-    from PIL import Image  # other formats only
+    from PIL import Image
     image = Image.open(path).convert("RGB")
     return image.width, image.height, image.tobytes()
 
@@ -130,7 +143,6 @@ def stats(path):
     result = {}
     for name, offset in (("r", 0), ("g", 1), ("b", 2)):
         result[name] = round(sum(rgb[offset::3]) / (255 * total), 4)
-    # Central half, where the 3D scene is and the UI mostly is not.
     rows = range(height // 4, height * 3 // 4)
     stride = width * 3
     central = b"".join(rgb[row * stride + width // 4 * 3:row * stride + width * 3 // 4 * 3] for row in rows)
@@ -158,7 +170,6 @@ def capture(diag, settle, out, timeout):
     """Waits `settle` frames, asks for a draw-list capture and returns (id, tsv, tga, stats)."""
     if settle:
         wait_frames(diag, settle, timeout)
-    # Capture numbers restart with each run: new files are told apart by when they were written.
     started = time.time() - 0.5
     def fresh(name):
         try:
@@ -180,7 +191,6 @@ def capture(diag, settle, out, timeout):
             sys.exit("timed out waiting for the capture (is the game presenting frames?)")
         time.sleep(0.2)
     tga = os.path.join(diag, shot)
-    # The screenshot is written by a callback: wait until its size settles.
     size = -1
     while size != os.path.getsize(tga):
         size = os.path.getsize(tga)
@@ -190,7 +200,6 @@ def capture(diag, settle, out, timeout):
     return number, tsv, tga, stats(tga)
 
 
-# --- draw lists -------------------------------------------------------------------------------
 
 def drawlist(path):
     with open(path, encoding="utf-8") as file:
@@ -199,9 +208,172 @@ def drawlist(path):
     return [dict(zip(header, line.split("\t"))) for line in lines[1:]]
 
 
-# --- commands ---------------------------------------------------------------------------------
+
+def emulator_names(windows=None):
+    if windows is None:
+        windows = os.name == "nt" or sys.platform == "win32"
+    names = set(EMULATOR_NAMES)
+    if windows:
+        names |= {name + ".exe" for name in EMULATOR_NAMES}
+    return names
+
+
+def proc_state(stat_text):
+    end = stat_text.rfind(")")
+    if end < 0:
+        return ""
+    return stat_text[end + 1:].strip()[:1]
+
+
+def proc_zombie(folder):
+    try:
+        with open(os.path.join(folder, "stat"), encoding="utf-8", errors="replace") as file:
+            if proc_state(file.read()) in ("Z", "X", "x"):
+                return True
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(folder, "status"), encoding="utf-8", errors="replace") as file:
+            for line in file:
+                if line.startswith("State:"):
+                    return line.split(":", 1)[1].strip()[:1] in ("Z", "X", "x")
+    except OSError:
+        pass
+    return False
+
+
+def linux_emulators(proc_root="/proc", names=None):
+    names = emulator_names() if names is None else names
+    found = []
+    entries = sorted(os.listdir(proc_root))
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        folder = os.path.join(proc_root, entry)
+        if proc_zombie(folder):
+            continue
+        try:
+            with open(os.path.join(folder, "cmdline"), "rb") as file:
+                raw = file.read()
+        except OSError:
+            raw = b""
+        parts = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+        try:
+            with open(os.path.join(folder, "comm"), encoding="utf-8", errors="replace") as file:
+                name = file.read().strip()
+        except OSError:
+            name = ""
+        try:
+            executable = os.path.basename(os.readlink(os.path.join(folder, "exe")))
+        except OSError:
+            executable = ""
+        executable = executable.removesuffix(" (deleted)")
+        if name not in names and executable not in names:
+            continue
+        command = " ".join(parts)
+        found.append((int(entry), command or name or executable))
+    return found
+
+
+def parse_ps(text, names=None):
+    names = emulator_names(windows=False) if names is None else names
+    found = []
+    for line in text.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit() or "Z" in parts[1]:
+            continue
+        command = parts[2].strip()
+        name = os.path.basename(command) if command else ""
+        if name in names:
+            found.append((int(parts[0]), command))
+    return found
+
+
+def parse_tasklist(text, names=None):
+    names = emulator_names(windows=True) if names is None else names
+    lowered = {name.lower() for name in names}
+    found = []
+    for row in csv.reader(io.StringIO(text)):
+        if len(row) < 2 or not row[1].strip().isdigit():
+            continue
+        image = row[0].strip()
+        if os.path.basename(image).lower() in lowered:
+            found.append((int(row[1].strip()), image))
+    return found
+
+
+def posix_emulators():
+    result = subprocess.run(["ps", "-axo", "pid=,stat=,comm="],
+                            capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise OSError(f"ps exited with {result.returncode}: {result.stderr.strip()}")
+    return parse_ps(result.stdout)
+
+
+def windows_emulators():
+    result = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
+                            capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise OSError(f"tasklist exited with {result.returncode}: {result.stderr.strip()}")
+    return parse_tasklist(result.stdout)
+
+
+def running_emulators(proc_root="/proc"):
+    if sys.platform.startswith("linux") and os.path.isdir(proc_root):
+        return linux_emulators(proc_root)
+    if os.name == "nt":
+        return windows_emulators()
+    return posix_emulators()
+
+
+def launch_lock_path():
+    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    user = os.getuid() if hasattr(os, "getuid") else os.environ.get("USERNAME", "user")
+    return os.path.join(base, f"eglantine-lab-{user}.lock")
+
+
+@contextlib.contextmanager
+def launch_lock():
+    path = launch_lock_path()
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        yield path
+    finally:
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        os.close(descriptor)
+
 
 def command_launch(args):
+    if args.max_seconds is None or args.max_seconds <= 0:
+        print("--max-seconds must be a positive number of seconds", file=sys.stderr)
+        sys.exit(1)
+    with launch_lock():
+        if not getattr(args, "allow_second", None):
+            try:
+                running = running_emulators()
+            except Exception as error:
+                print(f"warning: could not check for a running emulator: {error}", file=sys.stderr)
+                running = []
+            if running:
+                details = "\n".join(f"  pid {pid}: {command}" for pid, command in running)
+                print("refusing to start a second emulator; one is already running:\n"
+                      f"{details}\n"
+                      'stop it first, or pass --allow-second "<reason>" to override',
+                      file=sys.stderr)
+                sys.exit(1)
+        start_launch(args)
+
+
+def start_launch(args):
     os.makedirs(args.diag_dir, exist_ok=True)
     environment = dict(os.environ)
     environment.update({
@@ -230,8 +402,6 @@ def command_launch(args):
                                stderr=subprocess.STDOUT, start_new_session=True, cwd=REPO)
     write_atomic(os.path.join(args.diag_dir, "emulator.pid"), str(process.pid))
     if args.max_seconds:
-        # A watchdog, so a forgotten run does not keep the GPU busy: kills the process group after
-        # that long unless the emulator is already gone.
         subprocess.Popen(["/bin/sh", "-c", f"sleep {args.max_seconds}; kill -TERM -{process.pid} 2>/dev/null; "
                           f"sleep 10; kill -KILL -{process.pid} 2>/dev/null"], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -299,8 +469,6 @@ def command_capture(args):
     print(json.dumps(result))
 
 
-# Switch buttons as the SDL frontend maps them (sdl2-config.ini, player 0 defaults), and the left
-# stick on the arrow keys.
 BUTTONS = {"a": 4, "b": 22, "x": 29, "y": 27, "l": 9, "r": 11, "zl": 20, "zr": 26, "plus": 16,
            "minus": 17, "dleft": 30, "dup": 31, "dright": 5, "up": 82, "down": 81, "left": 80,
            "right": 79}
@@ -317,7 +485,6 @@ def command_press(args):
         for _ in range(int(count or 1)):
             lines.append(f"{code} {args.hold}")
     path = os.path.join(args.diag_dir, "keys.txt")
-    # Taps of one key in a row need a gap: each is sent as its own file once the last is taken.
     for line in lines:
         deadline = time.time() + 10
         while os.path.exists(path):
@@ -341,7 +508,6 @@ def command_drawlist(args):
             sys.exit("no draw lists")
         args.number = max(numbers)
     rows = drawlist(os.path.join(args.diag_dir, f"draw-list-{args.number}.tsv"))
-    # Consecutive rows with the same programs and target are folded into one line.
     previous, run = None, 0
     def flush():
         if previous:
@@ -401,7 +567,9 @@ def main():
     launch.add_argument("--keys", help="EDEN_NX2_KEY_SCRIPT (\"seconds:code,...\" or \"@file\")")
     launch.add_argument("--env", action="append", help="extra NAME=VALUE")
     launch.add_argument("--max-seconds", type=int, default=900,
-                        help="stop the emulator after this long (0: never)")
+                        help="stop the emulator after this many seconds; must be greater than 0")
+    launch.add_argument("--allow-second", metavar="REASON",
+                        help="start even when another emulator runs, giving the reason")
     launch.add_argument("--binary")
     launch.add_argument("--config", help="eden-cli -c: a configuration file (e.g. a copy of qt-config.ini)")
     launch.set_defaults(func=command_launch)

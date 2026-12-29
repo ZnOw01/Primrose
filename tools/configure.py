@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -31,8 +32,201 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_TYPES = ("Release", "RelWithDebInfo", "Debug", "MinSizeRel")
 CACHE_KINDS = ("ccache", "sccache", "none")
 
-# CI platform slugs, as used by EGLANTINE_RELEASE_PLATFORM.
 ARCH_ALIASES = {"amd64": "x86_64", "x64": "x86_64", "arm64": "arm64", "aarch64": "aarch64"}
+
+QT_MIN_VERSION = (6, 8)
+QT_MIN_VERSION_TEXT = "6.8"
+QT_CI_VERSION = "6.8.3"
+
+
+def version_tuple(text: str) -> tuple[int, ...]:
+    match = re.search(r"\d+(?:\.\d+)+", text)
+    if match is None:
+        raise ValueError(text)
+    return tuple(int(part) for part in match.group(0).split("."))
+
+
+def format_version(version: tuple[int, ...]) -> str:
+    return ".".join(str(part) for part in version)
+
+
+def qt_config_dir(prefix: Path) -> Path | None:
+    if prefix.name == "Qt6" and (prefix / "Qt6ConfigVersionImpl.cmake").is_file():
+        return prefix
+    config_dir = prefix / "lib" / "cmake" / "Qt6"
+    if (config_dir / "Qt6ConfigVersionImpl.cmake").is_file():
+        return config_dir
+    return None
+
+
+def qt_version_at(prefix: Path) -> tuple[int, ...]:
+    config_dir = qt_config_dir(prefix)
+    if config_dir is None:
+        return ()
+    try:
+        text = (config_dir / "Qt6ConfigVersionImpl.cmake").read_text(errors="replace")
+    except OSError:
+        return ()
+    match = re.search(r'set\(PACKAGE_VERSION\s+"([^"]+)"\)', text)
+    if match is None:
+        return ()
+    try:
+        return version_tuple(match.group(1))
+    except ValueError:
+        return ()
+
+
+def qt_prefix_from_path(path: Path) -> Path | None:
+    path = path.expanduser()
+    try:
+        path = path.resolve()
+    except OSError:
+        return None
+    if qt_version_at(path):
+        return path
+    if not path.is_dir():
+        return None
+    found = []
+    try:
+        children = sorted(path.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        if not child.is_dir():
+            continue
+        if qt_version_at(child):
+            found.append(child)
+            continue
+        try:
+            grandchildren = sorted(child.iterdir())
+        except OSError:
+            continue
+        for grandchild in grandchildren:
+            if grandchild.is_dir() and qt_version_at(grandchild):
+                found.append(grandchild)
+    if not found:
+        return None
+    return max(found, key=qt_version_at)
+
+
+def local_qt_prefixes(home: Path) -> list[Path]:
+    prefixes = []
+    for root in (home / "Qt", Path("/opt/Qt")):
+        if not root.is_dir():
+            continue
+        try:
+            versions = sorted(root.iterdir())
+        except OSError:
+            continue
+        for version_dir in versions:
+            if not version_dir.is_dir():
+                continue
+            try:
+                installs = sorted(version_dir.iterdir())
+            except OSError:
+                continue
+            for install_dir in installs:
+                if install_dir.is_dir() and qt_version_at(install_dir):
+                    prefixes.append(install_dir.resolve())
+    return prefixes
+
+
+def detect_system_qt_version() -> tuple[int, ...] | None:
+    for name in ("qmake6", "qmake"):
+        executable = shutil.which(name)
+        if executable is None:
+            continue
+        try:
+            result = subprocess.run([executable, "-query", "QT_VERSION"],
+                                    capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode != 0:
+            continue
+        try:
+            return version_tuple(result.stdout.strip())
+        except ValueError:
+            continue
+    pkg_config = shutil.which("pkg-config")
+    if pkg_config is not None:
+        try:
+            result = subprocess.run([pkg_config, "--modversion", "Qt6Core"],
+                                    capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode == 0:
+            try:
+                return version_tuple(result.stdout.strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _explicit_qt_prefix(label: str, value: str) -> Path:
+    prefix = qt_prefix_from_path(Path(value))
+    if prefix is None:
+        raise SystemExit(f"error: {label} does not point to a Qt 6 installation: {value}")
+    version = qt_version_at(prefix)
+    if version < QT_MIN_VERSION:
+        raise SystemExit(
+            f"error: {label} is Qt {format_version(version)} at {prefix}; "
+            f"Eglantine requires Qt {QT_MIN_VERSION_TEXT} or newer "
+            f"(CI uses {QT_CI_VERSION}).")
+    return prefix
+
+
+def resolve_qt_prefix(qt_prefix: str | None, defines: dict[str, str],
+                      environ: dict[str, str] | None = None,
+                      home: Path | None = None) -> Path | None:
+    environ = os.environ if environ is None else environ
+    home = Path.home() if home is None else home
+
+    if qt_prefix:
+        return _explicit_qt_prefix("--qt-prefix", qt_prefix)
+
+    for key in ("Qt6_DIR", "QT_ROOT_DIR", "QTDIR"):
+        value = defines.get(key) or environ.get(key)
+        if value:
+            return _explicit_qt_prefix(key, value)
+
+    for value in (defines.get("CMAKE_PREFIX_PATH", ""),
+                  environ.get("CMAKE_PREFIX_PATH", "")):
+        for entry in value.split(os.pathsep):
+            if not entry:
+                continue
+            prefix = qt_prefix_from_path(Path(entry))
+            if prefix is not None:
+                if qt_version_at(prefix) < QT_MIN_VERSION:
+                    return _explicit_qt_prefix("CMAKE_PREFIX_PATH", entry)
+                return prefix
+
+    candidates: list[tuple[tuple[int, ...], Path | None]] = [
+        (qt_version_at(prefix), prefix) for prefix in local_qt_prefixes(home)
+    ]
+    system_version = detect_system_qt_version()
+    if system_version:
+        candidates.append((system_version, None))
+
+    usable = [(version, prefix) for version, prefix in candidates
+              if version >= QT_MIN_VERSION]
+    if usable:
+        preferred = [item for item in usable if format_version(item[0]) == QT_CI_VERSION]
+        if preferred:
+            return preferred[0][1]
+        return max(usable, key=lambda item: item[0])[1]
+
+    found = []
+    if system_version:
+        found.append(f"system Qt {format_version(system_version)}")
+    for version, prefix in candidates:
+        if prefix is not None:
+            found.append(f"Qt {format_version(version)} at {prefix}")
+    detail = f" Found {', '.join(found)}." if found else ""
+    raise SystemExit(
+        f"error: Eglantine requires Qt {QT_MIN_VERSION_TEXT} or newer "
+        f"(CI uses {QT_CI_VERSION}).{detail} Install Qt {QT_CI_VERSION} "
+        f"(for example with aqtinstall) or pass "
+        f"--qt-prefix /path/to/Qt/{QT_CI_VERSION}/gcc_64.")
 
 
 @dataclass(frozen=True)
@@ -43,7 +237,6 @@ class Option:
     group: str
     default: bool
     requires: tuple[str, ...] = ()
-    # Options that take the same value as this one.
     linked: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -54,7 +247,7 @@ def detect_preset() -> str:
     if system == "Darwin":
         return "macos"
     if system == "Windows":
-        return "mingw" if os.environ.get("MSYSTEM") else "msvc"
+        return "windows"
     return "linux"
 
 
@@ -86,11 +279,14 @@ def detect_cache() -> str:
 def default_options(preset: str) -> list[Option]:
     linux = preset == "linux"
     macos = preset == "macos"
-    windows = preset in ("msvc", "mingw")
-    msvc = preset == "msvc"
+    windows = preset == "windows"
+    scarletnx_supported = (
+        (linux and host_arch() in ("x86_64", "arm64", "aarch64"))
+        or (windows and host_arch() == "x86_64")
+        or (macos and host_arch() in ("arm64", "aarch64"))
+    )
 
     options = [
-        # Frontends and executables
         Option("ENABLE_QT", "Qt frontend (eglantine)", "Build the main Qt application.",
                "Frontends", True),
         Option("YUZU_CMD", "SDL frontend (eden-cli)", "Build the eden-cli executable.",
@@ -102,7 +298,6 @@ def default_options(preset: str) -> list[Option]:
         Option("YUZU_TESTS", "Tests", "Build the Catch2 test suite.", "Frontends", False,
                linked=("BUILD_TESTING",)),
 
-        # Build behaviour
         Option("ENABLE_WERROR", "Warnings as errors", "Fail the build on compiler warnings.",
                "Build", True),
         Option("ENABLE_LTO", "Link-time optimization", "Enable IPO/LTO for release builds.",
@@ -118,7 +313,6 @@ def default_options(preset: str) -> list[Option]:
         Option("ENABLE_QT_TRANSLATION", "Qt translations", "Build the Qt frontend translations.",
                "Build", True),
 
-        # Features
         Option("USE_DISCORD_PRESENCE", "Discord Rich Presence",
                "Show the current game in Discord.", "Features", True, ("ENABLE_QT",)),
         Option("ENABLE_WEB_SERVICE", "Web services", "Enable telemetry and web services.",
@@ -135,8 +329,10 @@ def default_options(preset: str) -> list[Option]:
                "Features", False),
         Option("YUZU_LEGACY", "Legacy GPU patches",
                "Compatibility patches for older GPUs, at a performance cost.", "Features", False),
+        *([Option("ENABLE_SCARLETNX", "ScarletNX CPU backend",
+                  "Build the experimental ScarletNX AArch64 CPU backend.",
+                  "Features", False)] if scarletnx_supported else []),
 
-        # Graphics and audio
         Option("ENABLE_OPENGL", "OpenGL backend", "Enable the OpenGL graphics backend.",
                "Graphics & audio", not macos),
         Option("ENABLE_CUBEB", "cubeb audio", "Enable the cubeb audio backend.",
@@ -144,7 +340,6 @@ def default_options(preset: str) -> list[Option]:
         Option("ENABLE_LIBUSB", "libusb input", "Enable the libusb input backend.",
                "Graphics & audio", True),
 
-        # Bundled dependencies
         Option("YUZU_USE_BUNDLED_QT", "Bundled Qt", "Download Qt instead of using the system one.",
                "Dependencies", False, ("ENABLE_QT",)),
         Option("YUZU_USE_BUNDLED_SDL3", "Bundled SDL3", "Download SDL3.", "Dependencies",
@@ -155,10 +350,10 @@ def default_options(preset: str) -> list[Option]:
                "Dependencies", not macos),
         Option("VulkanHeaders_FORCE_BUNDLED", "Bundled Vulkan headers",
                "Download Vulkan-Headers instead of using the system copy.",
-               "Dependencies", not msvc),
+               "Dependencies", not windows),
         Option("VulkanUtilityLibraries_FORCE_BUNDLED", "Bundled Vulkan utilities",
                "Download Vulkan-Utility-Libraries instead of using the system copy.",
-               "Dependencies", not msvc),
+               "Dependencies", not windows),
     ]
 
     if linux:
@@ -174,8 +369,6 @@ class Configurator:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.preset = args.preset if args.preset != "auto" else detect_preset()
-        if self.preset == "windows":
-            self.preset = "msvc"
         self.build_dir = args.build_dir
         self.generator = args.generator or detect_generator()
         self.build_type = args.build_type
@@ -236,6 +429,44 @@ class Configurator:
         self.cache = self.args.cache if self.args.cache != "auto" else detect_cache()
         self.status = "Reset to CI defaults"
 
+    def qt_enabled(self) -> bool:
+        override = self.defines.get("ENABLE_QT")
+        if override is not None:
+            return override.strip().upper() in ("ON", "TRUE", "YES", "1", "Y")
+        return bool(self.values.get("ENABLE_QT", False))
+
+    def cached_qt_dir(self) -> str | None:
+        cache_dir = Path(self.build_dir)
+        if not cache_dir.is_absolute():
+            cache_dir = REPO_ROOT / cache_dir
+        try:
+            lines = (cache_dir / "CMakeCache.txt").read_text(errors="replace").splitlines()
+        except OSError:
+            return None
+        for line in lines:
+            if line.startswith("Qt6_DIR:"):
+                return line.split("=", 1)[1].strip()
+        return None
+
+    def qt_cache_reset_args(self, qt_dir: str | None) -> list[str]:
+        cached = self.cached_qt_dir()
+        if not cached:
+            return []
+        reset = ["-U", "Qt6*", "-U", "QT_DIR", "-U", "QT_FEATURE_*"]
+        if qt_dir is not None:
+            try:
+                return [] if Path(cached).resolve() == Path(qt_dir).resolve() else reset
+            except OSError:
+                return reset
+        try:
+            text = (Path(cached) / "Qt6ConfigVersionImpl.cmake").read_text(errors="replace")
+            match = re.search(r'set\(PACKAGE_VERSION\s+"([^"]+)"\)', text)
+            if match and version_tuple(match.group(1)) < QT_MIN_VERSION:
+                return reset
+        except (OSError, ValueError):
+            pass
+        return []
+
     def cmake_command(self) -> list[str]:
         command = [
             "cmake",
@@ -245,19 +476,28 @@ class Configurator:
         if self.generator:
             command += ["-G", self.generator]
         command.append(f"-DCMAKE_BUILD_TYPE={self.build_type}")
+        if self.preset == "windows":
+            command += ["-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_CXX_COMPILER=clang-cl"]
+        else:
+            command += ["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++"]
+
+        qt_dir = None
+        if self.qt_enabled():
+            qt_prefix = resolve_qt_prefix(getattr(self.args, "qt_prefix", None), self.defines)
+            if qt_prefix is not None:
+                config_dir = qt_config_dir(qt_prefix)
+                if config_dir is not None:
+                    qt_dir = str(config_dir)
+        command.extend(self.qt_cache_reset_args(qt_dir))
 
         for option in self.options:
-            # CMake forces dependent options off when their prerequisite is off.
             value = "ON" if self.values[option.key] and self.option_enabled(option) else "OFF"
             command.append(f"-D{option.key}={value}")
             for linked in option.linked:
                 command.append(f"-D{linked}={value}")
 
         if self.cache == "ccache":
-            command += [
-                "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
-                "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
-            ]
+            command.append("-DUSE_CCACHE=ON")
         elif self.cache == "sccache":
             command += [
                 "-DCMAKE_C_COMPILER_LAUNCHER=sccache",
@@ -273,6 +513,8 @@ class Configurator:
 
         for key, value in self.defines.items():
             command.append(f"-D{key}={value}")
+        if qt_dir is not None and "Qt6_DIR" not in self.defines:
+            command.append(f"-DQt6_DIR={qt_dir}")
 
         return command
 
@@ -282,7 +524,6 @@ class Configurator:
             command.append(str(self.args.jobs))
         return command
 
-    # ---- terminal UI -----------------------------------------------------
 
     def draw(self, screen) -> None:
         screen.erase()
@@ -533,12 +774,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("-G", "--generator", default=None,
                         help="CMake generator (default: Ninja when available)")
     parser.add_argument("--preset", default="auto",
-                        choices=("auto", "linux", "macos", "windows", "msvc", "mingw"),
+                        choices=("auto", "linux", "macos", "windows"),
                         help="platform preset for the defaults (default: auto)")
     parser.add_argument("--build-type", default="Release", choices=BUILD_TYPES,
                         help="CMAKE_BUILD_TYPE (default: Release)")
     parser.add_argument("--cache", default="auto", choices=("auto",) + CACHE_KINDS,
                         help="compiler cache to configure (default: auto)")
+    parser.add_argument("--qt-prefix", default=None,
+                        help="Qt 6.8+ installation prefix, for example ~/Qt/6.8.3/gcc_64")
     parser.add_argument("--release-platform", default=None,
                         help="EGLANTINE_RELEASE_PLATFORM (default: detected; empty to omit)")
     parser.add_argument("--update-repo", default=None,

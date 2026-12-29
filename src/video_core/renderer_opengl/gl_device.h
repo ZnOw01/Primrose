@@ -24,6 +24,10 @@ public:
 
     [[nodiscard]] std::string GetVendorName() const;
 
+    [[nodiscard]] const std::string& GetRendererName() const {
+        return renderer_name;
+    }
+
     u64 GetCurrentDedicatedVideoMemory() const;
 
     u32 GetMaxUniformBuffers(Shader::Stage stage) const noexcept {
@@ -38,7 +42,6 @@ public:
         return shader_storage_alignment;
     }
 
-    /// GL_MAX_SHADER_STORAGE_BLOCK_SIZE: the largest range of a storage buffer binding
     u64 GetMaxShaderStorageBlockSize() const {
         return max_shader_storage_block_size;
     }
@@ -252,6 +255,7 @@ private:
     bool has_lmem_perf_bug{};
 
     std::string vendor_name;
+    std::string renderer_name;
 };
 
-} // namespace OpenGL
+}

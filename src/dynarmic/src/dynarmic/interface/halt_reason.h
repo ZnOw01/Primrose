@@ -13,6 +13,7 @@ enum class HaltReason : std::uint32_t {
     Step = 0x00000001,
     CacheInvalidation = 0x00000002,
     MemoryAbort = 0x00000004,
+    CodeGenerationFailure = 0x00000008,
     UserDefined1 = 0x01000000,
     UserDefined2 = 0x02000000,
     UserDefined3 = 0x04000000,
@@ -51,4 +52,4 @@ constexpr bool Has(HaltReason hr1, HaltReason hr2) {
     return (static_cast<std::uint32_t>(hr1) & static_cast<std::uint32_t>(hr2)) != 0;
 }
 
-}  // namespace Dynarmic
+}

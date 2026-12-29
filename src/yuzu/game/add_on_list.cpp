@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <type_traits>
 
+#include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QHBoxLayout>
@@ -19,15 +20,13 @@ namespace {
 constexpr int VersionWidth = 140;
 
 void SetMuted(QWidget* widget) {
-    QPalette pal = widget->palette();
-    QColor color = pal.color(QPalette::WindowText);
+    QColor color = QApplication::palette().color(QPalette::WindowText);
     color.setAlpha(150);
+    QPalette pal = widget->palette();
     pal.setColor(QPalette::WindowText, color);
     widget->setPalette(pal);
 }
 
-/// A check box or radio button whose label elides to the width it gets: by default neither
-/// shrinks below its full label, and add-on names can be very long.
 template <typename Base>
 class ElidedButton : public Base {
 public:
@@ -70,7 +69,7 @@ private:
     QString full_text;
 };
 
-} // namespace
+}
 
 AddOnList::AddOnList(QWidget* parent) : QWidget{parent} {
     layout = new QVBoxLayout(this);
@@ -147,7 +146,6 @@ void AddOnList::SetAddOns(const std::vector<GameAddOn>& add_ons_, bool loaded) {
         base_game->setChecked(!any_enabled);
         connect(update_group, &QButtonGroup::buttonToggled, this,
                 [this](QAbstractButton*, bool checked) {
-                    // Each switch toggles two buttons; the one turning on reports the result.
                     if (checked) {
                         OnChanged();
                     }

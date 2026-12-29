@@ -11,6 +11,7 @@
 #include <QStandardItem>
 #include <QStandardItemModel>
 #include "common/common_types.h"
+#include "qt_common/icons.h"
 
 namespace Column {
 enum List {
@@ -43,7 +44,7 @@ public:
     QVariant data(int role) const override {
         if (role == Qt::DecorationRole) {
             bool has_password = data(PasswordRole).toBool();
-            return has_password ? QIcon::fromTheme(QStringLiteral("lock")).pixmap(16) : QIcon();
+            return has_password ? QtCommon::Icons::Pixmap(QStringLiteral("lock"), 16) : QIcon();
         }
         if (role != Qt::DisplayRole) {
             return LobbyItem::data(role);
@@ -94,7 +95,7 @@ public:
         if (!smdh_icon.isNull()) {
             setData(smdh_icon, GameIconRole);
         } else {
-            setData(QIcon::fromTheme(QStringLiteral("chip")).pixmap(32), GameIconRole);
+            setData(QtCommon::Icons::Pixmap(QStringLiteral("chip"), 32), GameIconRole);
         }
     }
 
@@ -219,8 +220,6 @@ public:
             } else if (members.size() > 0 && members.size() < (max_players - 1)) {
                 return QBrush(room_has_players_color);
             }
-            // FIXME: How to return a value that tells Qt not to modify the
-            // text color from the default (as if Qt::ForegroundRole wasn't overridden)?
             return QBrush(nullptr);
         }
         default:
@@ -229,16 +228,12 @@ public:
     }
 
     bool operator<(const QStandardItem& other) const override {
-        // sort by rooms that have the most players
         int left_members = data(MemberListRole).toList().size();
         int right_members = other.data(MemberListRole).toList().size();
         return left_members < right_members;
     }
 };
 
-/**
- * Member information for when a lobby is expanded in the UI
- */
 class LobbyItemExpandedMemberList : public LobbyItem {
 public:
     static const int MemberListRole = Qt::UserRole + 1;

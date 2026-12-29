@@ -23,6 +23,12 @@ public:
         Align();
     }
 
+    [[nodiscard]] static constexpr Location Raw(u32 raw_offset) noexcept {
+        Location loc;
+        loc.offset = raw_offset;
+        return loc;
+    }
+
     constexpr Location Virtual() const noexcept {
         Location virtual_location;
         virtual_location.offset = offset - VIRTUAL_BIAS;
@@ -94,7 +100,7 @@ private:
     u32 offset{0xcccccccc};
 };
 
-} // namespace Shader::Maxwell
+}
 
 template <>
 struct fmt::formatter<Shader::Maxwell::Location> {

@@ -35,17 +35,9 @@ Inst* Inst::GetAssociatedPseudoOperation(Opcode opcode) {
     return nullptr;
 }
 
-Type Inst::GetType() const {
-    if (op == Opcode::Identity)
-        return args[0].GetType();
-    return GetTypeOf(op);
-}
-
 void Inst::SetArg(size_t index, Value value) noexcept {
     DEBUG_ASSERT(index < GetNumArgsOf(op));
     DEBUG_ASSERT(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)));
-    //DEBUG_ASSERT(index < GetNumArgsOf(op) && "Inst::SetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
-    //DEBUG_ASSERT(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)) && "Inst::SetArg: type {} of argument {} not compatible with operation {} ({})", value.GetType(), index, op, GetArgTypeOf(op, index));
     if (!args[index].IsImmediate()) {
         UndoUse(args[index]);
     }
@@ -107,4 +99,4 @@ void Inst::UndoUse(const Value& value) {
     }
 }
 
-}  // namespace Dynarmic::IR
+}

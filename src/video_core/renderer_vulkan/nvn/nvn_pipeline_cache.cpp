@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -36,22 +38,23 @@
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/program_header.h"
+#include "video_core/nvn/shader/nvn_driver_layout.h"
 #include "video_core/nvn/state_layouts.h"
+#include "video_core/nx2_knobs.h"
 #include "video_core/renderer_vulkan/nvn/nvn_debug.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_cache.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_disk.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_state.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
-#include "video_core/buffer_cache/raw_global_table.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_impl.h"
+#include "video_core/renderer_vulkan/legends_za_padding.h"
+#include "video_core/shader_environment.h"
 #include "video_core/shader_notify.h"
 
 namespace Vulkan::Nvn {
 
 u64 HashProgramStage(std::span<const u8> control, std::span<const u8> code) {
-    // Include the control fields ParseControl uses, including the compute driver-bank layout.
-    // Identical instructions with different bank layouts must not share a lowered program.
     constexpr size_t HASHED_CONTROL_BYTES = 0x6c;
     constexpr size_t UNHASHED_BEGIN = 0x48;
     constexpr size_t UNHASHED_END = 0x50;
@@ -65,16 +68,16 @@ u64 HashProgramStage(std::span<const u8> control, std::span<const u8> code) {
         std::memset(bytes.data() + UNHASHED_BEGIN, 0, std::min(count, UNHASHED_END) - UNHASHED_BEGIN);
     }
     if (count > 0x4c) {
-        bytes[0x4c] = control[0x4c]; // register count
+        bytes[0x4c] = control[0x4c];
     }
-    // The control section's own length differs between containers: zero that word.
     if (count > LENGTH_WORD_OFFSET) {
         std::memset(bytes.data() + LENGTH_WORD_OFFSET, 0,
                     std::min<size_t>(sizeof(u32), count - LENGTH_WORD_OFFSET));
     }
     u64 control_hash = Common::CityHash64(reinterpret_cast<const char*>(bytes.data()), count);
     if (count > 0x56 && bytes[0x56] == STAGE_COMPUTE) {
-        constexpr std::array<size_t, 7> COMPUTE_FIELDS{0xa9, 0xb1, 0xb2, 0xb3, 0xb6, 0xba, 0xbb};
+        constexpr std::array<size_t, 9> COMPUTE_FIELDS{
+            0xa9, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xba, 0xbb};
         std::array<u8, COMPUTE_FIELDS.size() + 1> layout{};
         layout.back() = control.size() >= VC::ComputeControlBytes;
         for (size_t i = 0; i < COMPUTE_FIELDS.size(); ++i) {
@@ -107,25 +110,28 @@ bool StoresGlobalMemory(const GraphicsRequest& request) noexcept {
     return false;
 }
 
-bool PipelineBase::QueriesMatch(const TextureOracle& oracle) const {
+static bool TextureQueriesMatch(std::span<const TextureQuery> queries, const TextureOracle& oracle) {
     for (const TextureQuery& query : queries) {
-        const TextureInfo now = oracle.Query(query.stage, query.record);
-        if (now.type != query.info.type || now.format != query.info.format ||
-            now.is_integer != query.info.is_integer) {
+        if (!query.Matches(oracle.Query(query.stage, query.record))) {
             return false;
         }
     }
     return true;
 }
 
+bool PipelineBase::QueriesMatch(const TextureOracle& oracle) const {
+    return TextureQueriesMatch(queries, oracle);
+}
+
 namespace {
+thread_local bool compiling_movie = false;
 
-using Shader::Backend::SPIRV::EmitSPIRV;
+
+using Shader::Backend::SPIRV::EmitError;
+using Shader::Backend::SPIRV::TryEmitSPIRV;
 using Shader::Maxwell::ConvertLegacyToGeneric;
+using Shader::Maxwell::DropUnreadGeometryOutputs;
 
-/// Components of the input interface the emitter declares for a geometry stage: the generic
-/// locations the previous stage writes and the stage loads (or passes through), counted up to the
-/// highest one, plus the position built-in.
 u32 GeometryInputComponents(const Shader::IR::Program& program,
                             const Shader::RuntimeInfo& runtime_info) {
     const Shader::VaryingState loads{program.info.loads.mask | program.info.passthrough.mask};
@@ -139,8 +145,26 @@ u32 GeometryInputComponents(const Shader::IR::Program& program,
     return locations * 4 + (loads.AnyComponent(Shader::IR::Attribute::PositionX) ? 4u : 0u);
 }
 
+u32 GeometryOutputComponents(const Shader::IR::Program& program) {
+    const Shader::VaryingState& stores{program.info.stores};
+    u32 components = 0;
+    for (u32 index = 0; index < Shader::IR::NUM_GENERICS; ++index) {
+        components += stores.Generic(index) ? 4u : 0u;
+    }
+    components += stores.AnyComponent(Shader::IR::Attribute::PositionX) ? 4u : 0u;
+    components += stores[Shader::IR::Attribute::Layer] ? 1u : 0u;
+    components += stores[Shader::IR::Attribute::ViewportIndex] ? 1u : 0u;
+    components += stores[Shader::IR::Attribute::PointSize] ? 1u : 0u;
+    components += stores.ClipDistances() ? 8u : 0u;
+    return components;
+}
+
 class ByteBuffer {
 public:
+    [[nodiscard]] const std::vector<u8>& Bytes() const noexcept {
+        return data;
+    }
+
     template <typename T>
     void Add(T value) {
         static_assert(std::is_trivially_copyable_v<T>);
@@ -155,8 +179,6 @@ private:
     std::vector<u8> data;
 };
 
-/// Why the device cannot run a task or mesh program (VK_EXT_mesh_shader support and limits);
-/// empty when it can or the program is neither.
 std::string MeshLimitExceeded(const Device& device, const Shader::IR::Program& program) {
     const bool task = program.stage == Shader::Stage::Task;
     if (!task && program.stage != Shader::Stage::Mesh) {
@@ -189,10 +211,7 @@ std::string MeshLimitExceeded(const Device& device, const Shader::IR::Program& p
     return {};
 }
 
-/// The translation-relevant content of a RuntimeInfo plus the binding base a stage was emitted at.
-/// Task and mesh stages also depend on the pipeline's mesh register words (the task's init word
-/// sizes the mesh program's payload input).
-u64 HashRuntime(u32 nvn_stage, const Shader::RuntimeInfo& info,
+ByteBuffer RuntimeKey(u32 nvn_stage, const Shader::RuntimeInfo& info,
                 const Shader::Backend::Bindings& bindings, u64 extra,
                 const std::array<u32, 3>& mesh_registers) {
     ByteBuffer buf;
@@ -204,6 +223,7 @@ u64 HashRuntime(u32 nvn_stage, const Shader::RuntimeInfo& info,
         }
     }
     buf.Add(info.per_primitive_generics.to_ulong());
+    buf.Add(info.mesh_has_task);
     buf.Add(bindings.unified);
     buf.Add(bindings.uniform_buffer);
     buf.Add(bindings.storage_buffer);
@@ -236,12 +256,16 @@ u64 HashRuntime(u32 nvn_stage, const Shader::RuntimeInfo& info,
     buf.Add(info.alpha_test_func.has_value());
     buf.Add(static_cast<u32>(info.alpha_test_func.value_or(Shader::CompareFunction::Never)));
     buf.Add(std::bit_cast<u32>(info.alpha_test_reference));
+    if (info.alpha_test_reference_offset) {
+        buf.Add(*info.alpha_test_reference_offset);
+    }
     buf.Add(info.y_negate);
     for (const Shader::AttributeType type : info.color_output_types) {
         buf.Add(static_cast<u8>(type));
     }
     buf.Add(info.dual_source_blend);
-    return buf.Hash();
+    buf.Add(info.strict_fp_contraction);
+    return buf;
 }
 
 u64 HashProfile(const Shader::Profile& profile, const Shader::HostTranslateInfo& host) {
@@ -261,21 +285,28 @@ u64 HashProfile(const Shader::Profile& profile, const Shader::HostTranslateInfo&
     buf.Add(profile.support_typeless_image_loads);
     buf.Add(profile.supported_subgroup_stages);
     if (profile.has_broken_spirv_fragment_shuffle) {
-        buf.Add(profile.has_broken_spirv_fragment_shuffle); // only when set: other keys unchanged
+        buf.Add(profile.has_broken_spirv_fragment_shuffle);
     }
     buf.Add(profile.max_subgroup_size);
     buf.Add(profile.min_ssbo_alignment);
     buf.Add(profile.max_user_clip_distances);
     buf.Add(profile.support_raw_global_memory);
-    // The layout of the raw global table the translated shaders read (profile.h): a binary
-    // search over a device table, address at c0 + RAW_GLOBAL_TABLE_ADDRESS_OFFSET.
+    if (profile.support_cooperative_hmma) {
+        buf.Add(profile.support_cooperative_hmma);
+    }
+    if (profile.mesh_global_load_output_parameters) {
+        buf.Add(profile.mesh_global_load_output_parameters);
+    }
     buf.Add(Shader::Profile::RAW_GLOBAL_TABLE_ADDRESS_OFFSET);
     buf.Add(Shader::Profile::RAW_GLOBAL_TABLE_ENTRY_SIZE);
     buf.Add(host.nvn_raw_global_memory);
+    constexpr bool alpha_reference_in_driver_bank = true;
+    buf.Add(alpha_reference_in_driver_bank);
     buf.Add(host.support_float64);
     buf.Add(host.compute_storage64);
     buf.Add(host.support_float16);
     buf.Add(host.support_int64);
+    buf.Add(host.support_handle_table_arrays);
     buf.Add(host.max_per_stage_descriptor_sampled_images);
     buf.Add(host.max_per_stage_resources);
     buf.Add(host.max_descriptor_set_samplers);
@@ -286,12 +317,9 @@ u64 HashProfile(const Shader::Profile& profile, const Shader::HostTranslateInfo&
     return buf.Hash();
 }
 
-} // Anonymous namespace
+}
 
 
-// ================================================================================================
-// diagnostics
-// ================================================================================================
 
 bool PipelineCache::Impl::NoteRow(const std::string& reason) {
     if (ShaderLog::Enabled()) {
@@ -392,20 +420,43 @@ void PipelineCache::Impl::LogCounts() const {
                  async_worker_count, stat_async_peak.load(), span_ms);
     }
     if (options.prefetch_graphics) {
-        LOG_INFO(Render_Vulkan, "[nvn] graphics lookahead: {} compiles queued, {} pipelines used",
-                 stat_prefetch_queued.load(), stat_prefetch_used.load());
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] pipeline lookahead: {} compiles queued, {} pipelines used, {} saved "
+                 "recipes promoted, {} stages reused",
+                 stat_prefetch_queued.load(), stat_prefetch_used.load(), stat_preload_promoted.load(),
+                 stat_stages_reused.load());
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] whole-submission scans: {} over {} draws in {} us (longest {} us), {} cut "
+                 "short",
+                 stat_whole_scans.load(), stat_whole_scan_draws.load(),
+                 stat_whole_scan_ns.load() / 1000, stat_whole_scan_max_ns.load() / 1000,
+                 stat_whole_scan_cut.load());
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] optimized compiles: longest wait from request to use {} ms",
+                 stat_optimize_delay_max_ns.load() / 1'000'000);
     }
     if (GplEnabled()) {
         LOG_INFO(Render_Vulkan,
                  "[nvn] pipeline libraries: {} fast links ({} from parts compiled already), {} "
                  "built from earlier translations, {} compiled whole; {} optimized compiles "
                  "swapped in ({} failed, {} over 50 ms, {} ms in total, background); {} program "
-                 "stages lowered at creation; {} shader sets of the disk cache warmed",
+                 "stages lowered at creation; {} shader sets and {} compute programs warmed; {} "
+                 "modules reused",
                  stat_gpl_fast_links.load(), stat_gpl_cached_links.load(), stat_gpl_reused.load(),
                  stat_gpl_whole.load(), stat_gpl_optimized.load(),
                  stat_gpl_optimize_failed.load(), stat_gpl_optimize_slow.load(),
                  stat_gpl_optimize_ns.load() / 1'000'000, stat_prepared.load(),
-                 stat_gpl_warmed.load());
+                 stat_gpl_warmed.load(), stat_compute_warmed.load(),
+                 stat_gpl_modules_reused.load());
+        if (library_workers || stat_library_compiled.load() != 0) {
+            ReportLibraryPrograms();
+        }
+        const auto parts = library_cache->LinkedParts();
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] pipeline library parts ready/compiled when a draw needed them: vertex "
+                 "input {}/{}, geometry shaders {}/{}, fragment shader {}/{}, output {}/{}",
+                 parts[0].ready, parts[0].compiled, parts[1].ready, parts[1].compiled,
+                 parts[2].ready, parts[2].compiled, parts[3].ready, parts[3].compiled);
     }
 }
 
@@ -448,13 +499,13 @@ void PipelineCache::Impl::NoteCompileTime(std::string_view kind, u64 hash,
     }
 }
 
-// ================================================================================================
-// construction
-// ================================================================================================
 
 PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
     : device{device_}, options{std::move(options_)}, profile{MakeProfile(device_)},
       host_info{MakeHostInfo(device_, profile)} {
+    if (options.raw_miss_reporting && profile.support_raw_global_memory) {
+        host_info.raw_coverage = true;
+    }
     try_generation_at_init = Common::DiagRequest::TrySwitchGeneration();
     const VkPhysicalDeviceProperties props = device.GetPhysical().GetProperties();
     disk_header.revision = options.revision;
@@ -463,16 +514,16 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
     disk_header.driver_version = props.driverVersion;
     disk_header.cache_uuid_hash = Common::CityHash64(
         reinterpret_cast<const char*>(props.pipelineCacheUUID), sizeof(props.pipelineCacheUUID));
-    // The vertex input mode is a property of every key and record: a file written in one mode
-    // must never be loaded in the other (the header's profile hash is compared as a whole).
     vertex_input_mode = options.allow_dynamic_vertex_input &&
                                 device.IsExtVertexInputDynamicStateSupported()
                             ? VertexInputMode::Dynamic
                             : VertexInputMode::Static;
+    feed_missing_inputs = options.feed_missing_inputs &&
+                          vertex_input_mode == VertexInputMode::Dynamic &&
+                          device.GetMaxVertexInputBindings() > MISSING_INPUT_BINDING;
+    program_warmup = ProgramWarmup{feed_missing_inputs};
+    VideoCommon::SetNativeGeometryAllowed(device.SupportsExperimentalGeometry());
     must_emulate_scaled_formats = device.MustEmulateScaledFormats();
-    // The titles whose own tensor programs are lowered, as the emulated GPU picks them
-    // (KeplerCompute::EmulatesNativeTensorPrograms); the compact form needs compute pipelines
-    // created 32 threads wide.
     tensor_lowering = VideoCommon::NativeTensorLoweringFor(
         Settings::GetCurrentProgramID(),
         device.IsExtSubgroupSizeControlSupported() &&
@@ -482,7 +533,29 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
                  tensor_lowering == VideoCommon::NativeTensorLowering::Compact ? "compact"
                                                                                : "full");
     }
-    const u32 mode_word = static_cast<u32>(vertex_input_mode);
+    if (options.dedup_dynamic_state) {
+        dynamic_caps.fixed = device.IsExtExtendedDynamicStateSupported() &&
+                             device.IsExtExtendedDynamicState2Supported();
+        dynamic_caps.polygon_mode = device.SupportsDynamicState3PolygonMode();
+        dynamic_caps.depth_clamp = device.SupportsDynamicState3DepthClampEnable();
+        dynamic_caps.provoking_vertex = device.SupportsDynamicState3ProvokingVertexMode() &&
+                                        device.SupportsProvokingVertexLastMode();
+        dynamic_caps.patch_control_points = device.SupportsDynamicState2PatchControlPoints();
+        dynamic_caps.blend = device.IsExtExtendedDynamicState3BlendingSupported() &&
+                             device.SupportsDynamicState3LogicOpEnable() &&
+                             device.IsExtExtendedDynamicState2ExtrasSupported();
+        dynamic_caps.alpha_to_coverage = device.SupportsDynamicState3AlphaToCoverageEnable();
+    }
+    const u32 mode_word = static_cast<u32>(vertex_input_mode) |
+                          (options.dedup_dynamic_state ? (1u << 8) : 0u) |
+                          (dynamic_caps.fixed ? (1u << 9) : 0u) |
+                          (dynamic_caps.polygon_mode ? (1u << 10) : 0u) |
+                          (dynamic_caps.depth_clamp ? (1u << 11) : 0u) |
+                          (dynamic_caps.provoking_vertex ? (1u << 12) : 0u) |
+                          (dynamic_caps.patch_control_points ? (1u << 13) : 0u) |
+                          (dynamic_caps.blend ? (1u << 14) : 0u) |
+                          (dynamic_caps.alpha_to_coverage ? (1u << 15) : 0u) |
+                          (VideoCommon::NativeGeometryAllowed() ? 0u : (1u << 16));
     disk_header.profile_hash = Common::CityHash64WithSeed(
         reinterpret_cast<const char*>(&mode_word), sizeof(mode_word),
         HashProfile(profile, host_info));
@@ -490,6 +563,9 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
                                        ? Disk::TranslationEpoch()
                                        : std::string_view{options.translation_epoch};
     TranslationSwitches switches = CurrentTranslationSwitches();
+    if (options.raw_miss_reporting && profile.support_raw_global_memory) {
+        switches.raw_coverage = true;
+    }
     switches.tensor_lowering = static_cast<u8>(tensor_lowering);
     disk_header.translation_key = Disk::MakeTranslationKey({
         .epoch = epoch,
@@ -538,6 +614,7 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
     };
     try {
         vk_cache = create_cache(blob);
+        has_driver_blob = !blob.empty();
     } catch (const vk::Exception&) {
         vk_cache = create_cache({});
     }
@@ -550,42 +627,62 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
     } else {
         if (options.preload) {
             const s64 hw = static_cast<s64>(std::thread::hardware_concurrency());
-            const size_t threads = static_cast<size_t>(std::max<s64>(1, hw / 2 - 1));
+            const size_t threads = static_cast<size_t>(std::clamp<s64>(hw / 2, 2, 4));
             workers.reset(new Common::ThreadWorker(threads, "NvnPipelineLoader", {},
                                                    Common::ThreadPlacement::Background));
         }
     }
     if (options.async_compile || options.prefetch_graphics) {
-        // Run-time compiles block draws that cannot be skipped by the preload, so they run at
-        // normal priority on their own threads (the preload workers are a background queue).
         const s64 hw = static_cast<s64>(std::thread::hardware_concurrency());
-        size_t threads = static_cast<size_t>(std::clamp<s64>(hw / 4, 2, 6));
-        if (const u32 forced = Debug::Get().async_workers; forced != 0) {
-            threads = forced; // EDEN_NX2_NVN_ASYNC_WORKERS: worker-count experiments
-        }
+        const size_t threads = static_cast<size_t>(std::clamp<s64>(hw / 2, 2, 8));
+        const s64 helpers = std::clamp<s64>(hw - static_cast<s64>(threads) - 2, 0, 4);
         async_worker_count = threads;
-        LOG_INFO(Render_Vulkan, "[nvn] pipeline compile workers: {} (hardware threads {})", threads,
-                 hw);
+        LOG_INFO(Render_Vulkan,
+                 "[nvn] pipeline compile workers: {} and {} helpers (hardware threads {})", threads,
+                 helpers, hw);
         async_workers.reset(new Common::ThreadWorker(threads, "NvnPipelineAsync"));
+        if (helpers > 0) {
+            async_helpers.reset(new Common::ThreadWorker(static_cast<size_t>(helpers),
+                                                         "NvnPipelineHelper", {},
+                                                         Common::ThreadPlacement::Background));
+        }
+        movie_workers.reset(new Common::ThreadWorker(hw >= 8 ? 2 : 1, "NvnMoviePrograms", {},
+                                                     Common::ThreadPlacement::Background));
+    }
+    constexpr size_t prepare_threads = 1;
+    if (options.graphics_pipeline_library || options.prefetch_graphics) {
+        prepare_workers.reset(new Common::ThreadWorker(prepare_threads, "NvnProgramPrepare", {},
+                                                       Common::ThreadPlacement::Background));
     }
     if (options.graphics_pipeline_library) {
         if (device.IsExtGraphicsPipelineLibrarySupported()) {
-            library_cache = std::make_unique<GraphicsPipelineLibraryCache>(device);
+            library_cache = std::make_shared<GraphicsPipelineLibraryCache>(device);
             gpl_dynamic_fixed = device.IsExtExtendedDynamicStateSupported() &&
                                 device.IsExtExtendedDynamicState2Supported();
-            const s64 hw = static_cast<s64>(std::thread::hardware_concurrency());
-            const size_t optimize_threads = static_cast<size_t>(std::clamp<s64>(hw / 8, 1, 4));
-            // A link compiles at most four parts: one on the calling thread, three here.
-            part_workers.reset(new Common::ThreadWorker(3, "NvnPipelineParts"));
+            const size_t hardware_threads = std::thread::hardware_concurrency();
+            const size_t optimize_threads = std::clamp<size_t>(hardware_threads / 4, 1, 4);
+            constexpr size_t part_threads = 2;
+            part_workers.reset(new Common::ThreadWorker(part_threads, "NvnPipelineParts"));
             optimize_workers.reset(new Common::ThreadWorker(optimize_threads, "NvnPipelineOptimize",
                                                             {}, Common::ThreadPlacement::Background));
-            prepare_workers.reset(new Common::ThreadWorker(1, "NvnProgramPrepare", {},
-                                                           Common::ThreadPlacement::Background));
+            warm_worker_limit = std::clamp<size_t>(hardware_threads / 4, 1, 4);
+            light_warm_worker_limit = std::clamp<size_t>(hardware_threads / 2, 1, 8);
+            loading_warm_worker_limit = std::clamp<size_t>(hardware_threads * 3 / 4, 1, 12);
+            warm_workers.reset(new Common::ThreadWorker(loading_warm_worker_limit,
+                                                        "NvnPipelineWarm", {},
+                                                        Common::ThreadPlacement::Background));
+            prompt_threads = warm_worker_limit > 2 ? 2 : 1;
+            prompt_workers.reset(new Common::ThreadWorker(prompt_threads, "NvnComputePrompt"));
+            StartLibraryPrograms();
+            LOG_INFO(Render_Vulkan, "[nvn] program warmup workers: {}, {} in light frames, {} while "
+                     "loading",
+                     warm_worker_limit, light_warm_worker_limit, loading_warm_worker_limit);
             LOG_INFO(Render_Vulkan,
                      "[nvn] nvn_pipeline_library on: graphics pipelines are fast-linked from "
                      "pipeline libraries when a draw needs them (cull, depth and stencil state {}), "
-                     "then compiled whole on {} background threads",
-                     gpl_dynamic_fixed ? "dynamic" : "in the parts", optimize_threads);
+                     "then compiled whole on up to {} background thread(s) ({} prepare worker(s))",
+                     gpl_dynamic_fixed ? "dynamic" : "in the parts", optimize_threads,
+                     prepare_threads);
         } else {
             LOG_WARNING(Render_Vulkan,
                         "[nvn] nvn_pipeline_library is on, but the device has no "
@@ -593,39 +690,52 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
                         "compiled whole");
         }
     }
-    // RunLoader can inspect the GPL state as soon as it starts.
     if (disk) {
         loader = std::jthread([this](std::stop_token stop) { RunLoader(stop); });
     }
-    // The counts line is printed once the preload finished (RunLoader), whenever the stats
-    // thread collects rows and changed counts, and at destruction.
 }
 
 PipelineCache::Impl::~Impl() {
     stopping = true;
+    {
+        std::scoped_lock lock{async_mutex};
+    }
+    async_cv.notify_all();
     if (loader.joinable()) {
         loader.request_stop();
         loader.join();
     }
     workers.reset();
+    async_helpers.reset();
     async_workers.reset();
-    // Jobs the stopped workers dropped unrun: balance their MarkShaderBuilding (AsyncQueued).
+    movie_workers.reset();
     if (options.shader_notify != nullptr) {
         std::scoped_lock lock{async_mutex};
         for (; async_outstanding != 0; --async_outstanding) {
             options.shader_notify->MarkShaderComplete();
         }
     }
-    // Optimize jobs hold pipelines and shader sets of the maps: joined before those go.
     part_workers.reset();
+    library_stop.request_stop();
+    {
+        std::scoped_lock lock{gpl_mutex};
+        library_queue.clear();
+    }
+    library_cv.notify_all();
+    library_workers.reset();
+    prompt_workers.reset();
+    warm_workers.reset();
     optimize_workers.reset();
     prepare_workers.reset();
+    {
+        std::scoped_lock lock{gpl_mutex};
+        deferred_optimizes.clear();
+    }
     if (new_since_vk_write.load() != 0 && DiskEnabled() && !vk_cache_path.empty()) {
         writer.Post([this] { WriteVkCache(); });
     }
     writer.Shutdown();
     LogCounts();
-    // Vulkan objects of the maps are destroyed by the member destructors (reverse order).
 }
 
 void PipelineCache::Impl::Flush() {
@@ -645,12 +755,20 @@ void PipelineCache::Impl::Flush() {
 }
 
 void PipelineCache::Impl::ClearShaders() {
+    {
+        std::scoped_lock lock{gpl_mutex};
+        warmups_paused = true;
+    }
+    SCOPE_EXIT {
+        std::scoped_lock lock{gpl_mutex};
+        warmups_paused = false;
+    };
     Flush();
     auto fresh_cache = device.GetLogical().CreatePipelineCache({
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
     });
     auto fresh_libraries =
-        library_cache ? std::make_unique<GraphicsPipelineLibraryCache>(device) : nullptr;
+        library_cache ? std::make_shared<GraphicsPipelineLibraryCache>(device) : nullptr;
     const auto before = Stats();
     {
         std::scoped_lock lock{pipeline_mutex};
@@ -662,6 +780,23 @@ void PipelineCache::Impl::ClearShaders() {
     {
         std::scoped_lock lock{translation_mutex};
         translations.clear();
+        shader_modules.clear();
+    }
+    {
+        std::scoped_lock lock{gpl_mutex};
+        deferred_optimizes.clear();
+        prompt_seen.clear();
+    }
+    {
+        std::scoped_lock lock{library_early_mutex};
+        library_early.clear();
+        slow_compute.clear();
+    }
+    {
+        std::scoped_lock lock{warmup_mutex};
+        warmup_inbox.Clear();
+        program_warmup = ProgramWarmup{feed_missing_inputs};
+        warmup_ready = false;
     }
     library_cache = std::move(fresh_libraries);
     {
@@ -694,15 +829,23 @@ PipelineCacheStats PipelineCache::Impl::Stats() const {
     stats.async_failed = stat_async_failed;
     stats.async_not_ready = stat_async_not_ready;
     stats.preload_waits = stat_wait_count;
+    stats.preload_promoted = stat_preload_promoted;
     stats.preload_wait_ns = stat_wait_ns;
     stats.prefetch_queued = stat_prefetch_queued;
     stats.prefetch_used = stat_prefetch_used;
     stats.gpl_fast_links = stat_gpl_fast_links;
     stats.gpl_cached_links = stat_gpl_cached_links;
+    stats.draws_linked_ready = stat_draws_linked_ready;
     stats.gpl_translations_reused = stat_gpl_reused;
+    stats.gpl_modules_reused = stat_gpl_modules_reused;
+    stats.stages_reused = stat_stages_reused;
     stats.gpl_whole = stat_gpl_whole;
     stats.gpl_optimized = stat_gpl_optimized;
     stats.gpl_shader_sets_warmed = stat_gpl_warmed;
+    stats.compute_programs_warmed = stat_compute_warmed;
+    stats.library_compiled = stat_library_compiled;
+    stats.library_used = stat_library_used;
+    stats.library_used_other = stat_library_used_other;
     stats.programs_prepared = stat_prepared;
     {
         std::scoped_lock lock{pipeline_mutex};
@@ -729,27 +872,41 @@ void PipelineCache::Impl::CollectRows(std::vector<Row>& out) const {
 }
 
 
-// ================================================================================================
-// translation
-// ================================================================================================
 
-LoweredEntry PipelineCache::Impl::GetLowered(const StageProgram& program, u32 nvn_stage) {
+LoweredEntry PipelineCache::Impl::GetLowered(const StageProgram& program, u32 nvn_stage,
+                                             bool background) {
+    std::shared_ptr<Lowering> job;
     {
         std::scoped_lock lock{lowered_mutex};
         if (const auto it = lowered.find(program.hash); it != lowered.end()) {
-            return it->second;
+            if (it->second->result.program) {
+                return it->second->result;
+            }
+            job = it->second;
+        } else {
+            job = std::make_shared<Lowering>();
+            lowered.emplace(program.hash, job);
         }
     }
+    std::call_once(job->once, [&] {
+        auto entry = LowerProgram(program, nvn_stage);
+        std::scoped_lock lock{lowered_mutex};
+        job->result = std::move(entry);
+        if (background) {
+            ++stat_prepared;
+        }
+    });
+    return job->result;
+}
+
+LoweredEntry PipelineCache::Impl::LowerProgram(const StageProgram& program, u32 nvn_stage) {
     LoweredEntry entry;
     try {
-        entry.program = VC::LowerNvnProgram(
+        entry.program = VC::PrepareNvnProgram(
             VC::NvnProgramBinary{
                 static_cast<VC::ShaderStage>(nvn_stage),
                 std::span<const u8>{program.control->data(), program.control->size()},
                 std::span<const u8>{program.code->data(), program.code->size()}},
-            // No cooperative matrix lowering in Eglantine: a game's own DLSS network is lowered
-            // for the titles NativeTensorLoweringFor names, otherwise rejected and replaced by the
-            // replay (nvn_upscale.cpp).
             tensor_lowering);
     } catch (const std::exception& e) {
         auto failed = std::make_shared<VC::LoweredNvnProgram>();
@@ -757,8 +914,7 @@ LoweredEntry PipelineCache::Impl::GetLowered(const StageProgram& program, u32 nv
         entry.program = std::move(failed);
     }
     if (entry.program && entry.program->error.empty()) {
-        entry.c1 = std::make_shared<const std::vector<u32>>(entry.program->c1);
-        // The GPU profile names programs by stage hash, the shader tools by the native key.
+        entry.c1 = std::shared_ptr<const std::vector<u32>>(entry.program, &entry.program->c1);
         static const bool log_keys = [] {
             const char* value = std::getenv("EDEN_NX2_NVN_GPU_PROFILE");
             return value != nullptr && value[0] != '\0' && value[0] != '0';
@@ -768,45 +924,71 @@ LoweredEntry PipelineCache::Impl::GetLowered(const StageProgram& program, u32 nv
                      program.hash, entry.program->native_key, nvn_stage);
         }
     }
-    std::scoped_lock lock{lowered_mutex};
-    return lowered.emplace(program.hash, std::move(entry)).first->second;
+    return entry;
 }
 
-Shader::RuntimeInfo PipelineCache::Impl::MakeRuntimeInfo(
-    u32 nvn_stage, const Shader::IR::Program& program, const Shader::IR::Program* previous,
-    const TranslationState* translation, bool has_geometry) {
-    Shader::RuntimeInfo info;
-    if (previous != nullptr) {
-        info.previous_stage_stores = previous->info.stores;
-        info.previous_stage_legacy_stores_mapping = previous->info.legacy_stores_mapping;
-        if (previous->is_geometry_passthrough) {
-            info.previous_stage_stores.mask |= previous->info.passthrough.mask;
+struct PipelineCache::Impl::StageOutputs {
+    Shader::VaryingState stores;
+    std::map<Shader::IR::Attribute, Shader::IR::Attribute> legacy;
+    std::bitset<32> per_primitive{};
+
+    void Set(const Shader::IR::Program& program) {
+        stores = program.info.stores;
+        legacy = program.info.legacy_stores_mapping;
+        if (program.is_geometry_passthrough) {
+            stores.mask |= program.info.passthrough.mask;
         }
-    } else {
-        info.previous_stage_stores.mask.set();
-    }
-    if (previous != nullptr && previous->stage == Shader::Stage::Mesh) {
-        // Fragment inputs the mesh program writes per primitive: the output map of its
-        // per-primitive header (NvnEnvironment, from the control section's +0x64/+0x68).
-        for (const u32 line : previous->mesh.primitive_lines) {
-            const auto attribute = static_cast<Shader::IR::Attribute>(line);
-            if (Shader::IR::IsGeneric(attribute)) {
-                info.per_primitive_generics.set(Shader::IR::GenericAttributeIndex(attribute));
+        per_primitive.reset();
+        if (program.stage == Shader::Stage::Mesh) {
+            for (const u32 line : program.mesh.primitive_lines) {
+                const auto attribute = static_cast<Shader::IR::Attribute>(line);
+                if (Shader::IR::IsGeneric(attribute)) {
+                    per_primitive.set(Shader::IR::GenericAttributeIndex(attribute));
+                }
             }
         }
     }
-    if (translation == nullptr) {
-        return info; // compute
+};
+
+void AddDriverFloat(Shader::Info& info, u32 offset) {
+    auto& cbufs = info.constant_buffer_descriptors;
+    if ((info.constant_buffer_mask & (1u << VC::DriverBank)) == 0) {
+        info.constant_buffer_mask |= 1u << VC::DriverBank;
+        cbufs.insert(cbufs.begin(), {.index = VC::DriverBank, .count = 1});
     }
-    // Nothing of the draw's state but `translation` is read here: TranslationState is the key
-    // under which the GPL path reuses translated stages (nvn_pipeline_gpl.cpp).
+    info.used_constant_buffer_types |= Shader::IR::Type::F32;
+    u32& used = info.constant_buffer_used_sizes[VC::DriverBank];
+    used = (std::max)(used, offset + static_cast<u32>(sizeof(f32)));
+}
+
+struct PipelineCache::Impl::CachedStage {
+    std::vector<u8> runtime;
+    u64 switches{};
+    StageArtifact artifact;
+    Shader::Backend::Bindings bindings_after;
+    StageOutputs outputs;
+};
+
+Shader::RuntimeInfo PipelineCache::Impl::MakeRuntimeInfo(
+    u32 nvn_stage, const Shader::IR::Program& program, const StageOutputs& previous,
+    const TranslationState* translation, bool has_geometry,
+    const VC::TessellationMode* tessellation, bool has_task) {
+    Shader::RuntimeInfo info;
+    info.previous_stage_stores = previous.stores;
+    info.previous_stage_legacy_stores_mapping = previous.legacy;
+    info.per_primitive_generics = previous.per_primitive;
+    info.mesh_has_task = program.stage == Shader::Stage::Mesh && has_task;
+    info.strict_fp_contraction = VideoCommon::Nx2Knob::StrictFpContractionOn();
+    if (translation == nullptr) {
+        return info;
+    }
     const TranslationState& ts = *translation;
     const auto topology = static_cast<Shader::InputTopology>(ts.input_topology);
     const float point_size = std::bit_cast<float>(ts.point_size_bits);
     const bool convert_depth = ts.convert_depth_mode != 0;
     switch (nvn_stage) {
     case STAGE_VERTEX:
-        if (!has_geometry) {
+        if (!has_geometry && !tessellation) {
             if (topology == Shader::InputTopology::Points) {
                 info.fixed_state_point_size = point_size;
             }
@@ -818,18 +1000,18 @@ Shader::RuntimeInfo PipelineCache::Impl::MakeRuntimeInfo(
         }
         break;
     case STAGE_TESS_EVAL:
-        NoteIssue("tessellation evaluation: primitive/spacing/winding are not part of the NVN "
-                  "pipeline state (recompiler defaults used)");
+        info.tess_primitive = tessellation->primitive;
+        info.tess_spacing = tessellation->spacing;
+        info.tess_clockwise = tessellation->clockwise;
+        info.convert_depth_mode = !has_geometry && convert_depth;
         break;
     case STAGE_GEOMETRY:
         if (program.output_topology == Shader::OutputTopology::PointList) {
             info.fixed_state_point_size = point_size;
         }
-        info.convert_depth_mode = convert_depth;
+        info.convert_depth_mode = convert_depth && !program.is_geometry_passthrough;
         break;
     case STAGE_MESH:
-        // The last stage before rasterization, like a vertex stage without geometry. A point
-        // mesh program (SET_MESH_SHADER_A topology 0) takes the fixed state point size per vertex.
         if (program.mesh.topology == 0) {
             info.fixed_state_point_size = point_size;
         }
@@ -838,6 +1020,9 @@ Shader::RuntimeInfo PipelineCache::Impl::MakeRuntimeInfo(
     case STAGE_FRAGMENT:
         if (ts.alpha_func != 0) {
             info.alpha_test_func = static_cast<Shader::CompareFunction>(ts.alpha_func - 1);
+            if (info.alpha_test_func != Shader::CompareFunction::Always) {
+                info.alpha_test_reference_offset = VC::DriverAlphaReferenceOffset;
+            }
         }
         info.alpha_test_reference = std::bit_cast<float>(ts.alpha_ref_bits);
         info.dual_source_blend = ts.dual_source_blend != 0;
@@ -849,15 +1034,16 @@ Shader::RuntimeInfo PipelineCache::Impl::MakeRuntimeInfo(
     default:
         break;
     }
-    info.input_topology = topology;
-    info.force_early_z = false;
+    info.input_topology = nvn_stage == STAGE_GEOMETRY && tessellation
+                              ? VC::TessellatedTopology(tessellation->primitive)
+                              : topology;
     info.y_negate = false;
     return info;
 }
 
 bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& out) {
     const auto reject = [&](u64 hash, u32 stage, std::string_view phase, std::string_view why) {
-        if (!in.speculative) {
+        if (in.purpose == TranslateInput::Purpose::Demand) {
             Reject(hash, stage, phase, why);
         }
     };
@@ -869,7 +1055,6 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
         }
     } guard{ThreadPools()};
     Shader::HostTranslateInfo current_host_info = host_info;
-    current_host_info.raw_global_last_hit = VideoCommon::RawGlobalFastEnabled();
     current_host_info.raw_global_store_alias =
         Common::DiagRequest::TrySwitchEnabled("TRY_RO_MIRROR_EXACT") ||
         Common::DiagRequest::TrySwitchEnabled("TRY_STORAGE_RAW_WRITE_THROUGH");
@@ -890,8 +1075,6 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
     std::array<std::unique_ptr<VC::NvnEnvironment>, STAGE_COUNT> environments;
     std::array<Shader::IR::Program, STAGE_COUNT> programs;
 
-    // Task and mesh programs are translated with the register words NVN2's program bind derives
-    // from both controls (VC::MeshRegisters); a control that does not parse fails its lowering.
     std::array<u32, 3> mesh_registers{};
     if (!is_compute && in.programs[STAGE_MESH] != nullptr) {
         std::string error;
@@ -915,12 +1098,25 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
         return {};
     };
 
-    // 1. lower + translate every stage
-    for (const u32 stage : order) {
+    InputUse input_use;
+    const auto translate_stage = [&](u32 stage) {
         const StageProgram& source = *in.programs[stage];
+        if (stage == STAGE_GEOMETRY && !VideoCommon::NativeGeometryAllowed()) {
+            reject(source.hash, stage, "driver",
+                   "geometry shaders are off on this driver (EDEN_NX2_EXPERIMENTAL_GEOMETRY=1 "
+                   "enables them)");
+            return false;
+        }
         lowered_programs[stage] = GetLowered(source, stage);
         const auto& lowered_program = lowered_programs[stage].program;
         if (!lowered_program || !lowered_program->error.empty()) {
+            if (lowered_program && lowered_program->failed_instruction != ~0U) {
+                const auto& words = lowered_program->error_words;
+                LOG_ERROR(Render_Vulkan,
+                          "[nvn] shader {:016x} instruction {}: {:08x} {:08x} {:08x} {:08x}",
+                          source.hash, lowered_program->failed_instruction, words[0], words[1],
+                          words[2], words[3]);
+            }
             reject(source.hash, stage, "lower",
                    lowered_program ? lowered_program->error : std::string{"no result"});
             return false;
@@ -938,6 +1134,8 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
         try {
             programs[stage] = VC::TranslateNvnStage(ThreadPools(), *environments[stage],
                                                     current_host_info);
+            MaskLegendsZAPadding(programs[stage], Settings::GetCurrentProgramID(),
+                                 lowered_program->native_key);
         } catch (const Shader::NotImplementedException& e) {
             reject(source.hash, stage, phase, std::string{"NotImplemented: "} + e.what());
             return false;
@@ -965,50 +1163,115 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
             NoteIssue("layer emulation (geometry pass-through) is not supported by the NVN "
                       "replay");
         }
+        if (stage == STAGE_VERTEX && in.purpose == TranslateInput::Purpose::ProgramHint) {
+            input_use = InputUse::Of(programs[stage]);
+        }
+        if (stage == STAGE_TESS_CONTROL &&
+            (programs[stage].invocations == 0 ||
+             programs[stage].invocations > device.GetMaxTessellationPatchSize())) {
+            reject(source.hash, stage, "limits", "tessellation output patch size is out of range");
+            return false;
+        }
         if (const std::string limit = MeshLimitExceeded(device, programs[stage]); !limit.empty()) {
             reject(source.hash, stage, "limits", limit);
             return false;
         }
-    }
+        return true;
+    };
 
-    // 2. descriptor layout of the whole pipeline
-    std::vector<VC::StageInfo> infos;
-    infos.reserve(order.size());
-    for (const u32 stage : order) {
-        infos.push_back(VC::StageInfo{
-            static_cast<VC::ShaderStage>(stage), programs[stage].info,
-            is_compute ? &lowered_programs[stage].program->control.compute : nullptr});
+    const bool reuse = order.size() == 2 && order[0] == STAGE_VERTEX &&
+                       order[1] == STAGE_FRAGMENT && in.oracle &&
+                       !ShaderLog::Enabled() &&
+                       Debug::Get().dump_spirv.empty();
+    const u64 switches = reuse ? TrySwitchesHash() : 0;
+    if (!reuse) {
+        for (const u32 stage : order) {
+            if (!translate_stage(stage)) {
+                return false;
+            }
+        }
     }
-    VC::DescriptorLayout layout;
-    try {
-        layout = VC::BuildDescriptorLayout(infos,
-                                           VC::LayoutOptions{profile.support_descriptor_aliasing});
-    } catch (const std::exception& e) {
-        reject(in.programs[order[0]]->hash, order[0], "layout", e.what());
-        return false;
-    }
-
-    // 3. runtime info, SPIR-V, per-stage records
     const bool has_geometry = !is_compute && in.programs[STAGE_GEOMETRY] != nullptr &&
                               !programs[STAGE_GEOMETRY].is_geometry_passthrough;
+    const auto& evaluation = lowered_programs[STAGE_TESS_EVAL].program;
+    const auto* tessellation = evaluation ? &evaluation->control.tessellation : nullptr;
     Shader::Backend::Bindings bindings;
-    const Shader::IR::Program* previous = nullptr;
-    std::array<u32, STAGE_COUNT> binding_after{};
-    std::array<std::shared_ptr<Disk::ShaderRecord>, STAGE_COUNT> records;
+    StageOutputs previous;
+    previous.stores.mask.set();
     for (const u32 stage : order) {
         const StageProgram& source = *in.programs[stage];
         Shader::IR::Program& program = programs[stage];
-        const Shader::RuntimeInfo runtime_info =
-            MakeRuntimeInfo(stage, program, previous, in.translation, has_geometry);
+        Shader::RuntimeInfo runtime_info =
+            MakeRuntimeInfo(stage, program, previous, in.translation, has_geometry, tessellation,
+                            !is_compute && in.programs[STAGE_TASK] != nullptr);
+        runtime_info.force_early_z = ForceEarlyFragmentTests(stage, *source.control);
+        auto runtime = RuntimeKey(stage, runtime_info, bindings, in.extra_key, mesh_registers);
+        const bool emits_vertices =
+            stage == STAGE_GEOMETRY && !(program.is_geometry_passthrough &&
+                                         device.IsNvGeometryShaderPassthroughSupported());
+        if (emits_vertices) {
+            DropUnreadGeometryOutputs(program, in.programs[STAGE_FRAGMENT] != nullptr
+                                                   ? &programs[STAGE_FRAGMENT]
+                                                   : nullptr);
+            u32 kept = 0;
+            for (u32 index = 0; index < Shader::IR::NUM_GENERICS; ++index) {
+                kept |= program.info.stores.Generic(index) ? 1u << index : 0u;
+            }
+            runtime.Add(kept);
+        }
+        if (reuse) {
+            std::vector<std::shared_ptr<const CachedStage>> emitted;
+            {
+                std::scoped_lock lock{lowered_mutex};
+                if (const auto it = lowered.find(source.hash); it != lowered.end()) {
+                    emitted = it->second->emitted;
+                }
+            }
+            const auto usable = [&](const std::shared_ptr<const CachedStage>& cached) {
+                if (cached->switches != switches || cached->runtime != runtime.Bytes()) {
+                    return false;
+                }
+                try {
+                    return TextureQueriesMatch(cached->artifact.record->queries, *in.oracle);
+                } catch (const UncapturedTextureQuery&) {
+                    return false;
+                }
+            };
+            if (const auto it = std::ranges::find_if(emitted, usable); it != emitted.end()) {
+                const CachedStage& cached = **it;
+                out.stages[stage] = cached.artifact;
+                bindings = cached.bindings_after;
+                previous = cached.outputs;
+                ++stat_stages_reused;
+                continue;
+            }
+            if (!translate_stage(stage)) {
+                return false;
+            }
+        }
+
+        if (runtime_info.alpha_test_reference_offset) {
+            AddDriverFloat(program.info, *runtime_info.alpha_test_reference_offset);
+        }
+
+        VC::DescriptorLayout layout;
+        try {
+            const VC::StageInfo info{static_cast<VC::ShaderStage>(stage), program.info,
+                                     is_compute ? &lowered_programs[stage].program->control.compute
+                                                : nullptr};
+            layout = VC::BuildDescriptorLayout(
+                std::span{&info, 1}, {profile.support_descriptor_aliasing, bindings.unified});
+        } catch (const std::exception& e) {
+            reject(source.hash, stage, "layout", e.what());
+            return false;
+        }
+
+        const u64 runtime_hash = runtime.Hash();
         std::vector<u32> spirv;
-        u64 runtime_hash{};
+        const bool converts_inputs = program.info.loads.Legacy();
         try {
             ConvertLegacyToGeneric(program, runtime_info);
-            runtime_hash =
-                HashRuntime(stage, runtime_info, bindings, in.extra_key, mesh_registers);
             if (ShaderLog::Enabled()) {
-                // What the emitter consumes (kept also when the emit below rejects the stage).
-                // A failed dump only loses the text: it must not reach the catches below.
                 try {
                     out.ir[stage] = Shader::IR::DumpProgram(program);
                 } catch (const std::exception& e) {
@@ -1020,7 +1283,6 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
                 }
             }
             program.info.raw_coverage_program = program.info.raw_coverage ? source.hash : 0;
-            spirv = EmitSPIRV(translation_profile, runtime_info, program, bindings);
         } catch (const Shader::NotImplementedException& e) {
             reject(source.hash, stage, "emit", std::string{"NotImplemented: "} + e.what());
             return false;
@@ -1034,9 +1296,26 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
             reject(source.hash, stage, "emit", std::string{"Exception: "} + e.what());
             return false;
         }
+        if (const auto error =
+                TryEmitSPIRV(translation_profile, runtime_info, program, bindings, spirv)) {
+            std::string_view kind = "Exception";
+            switch (error->kind) {
+            case EmitError::Kind::NotImplemented:
+                kind = "NotImplemented";
+                break;
+            case EmitError::Kind::Logic:
+                kind = "Logic";
+                break;
+            case EmitError::Kind::Runtime:
+                kind = "Runtime";
+                break;
+            case EmitError::Kind::Other:
+                break;
+            }
+            reject(source.hash, stage, "emit", fmt::format("{}: {}", kind, error->message));
+            return false;
+        }
         if (stage == STAGE_GEOMETRY) {
-            // The input interface (generic locations of the previous stage plus the position
-            // built-in) must fit maxGeometryInputComponents; the driver would reject the module.
             const u32 limit = device.GetPhysical().GetProperties().limits.maxGeometryInputComponents;
             const u32 components = GeometryInputComponents(program, runtime_info);
             if (components > limit) {
@@ -1046,8 +1325,21 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
                 return false;
             }
         }
+        if (emits_vertices) {
+            const auto& limits = device.GetPhysical().GetProperties().limits;
+            const u32 components = GeometryOutputComponents(program);
+            const u32 total = components * program.output_vertices;
+            if (components > limits.maxGeometryOutputComponents ||
+                total > limits.maxGeometryTotalOutputComponents) {
+                reject(source.hash, stage, "limits",
+                       fmt::format("geometry stage writes {} components per vertex, {} in total "
+                                   "(limits {} and {})",
+                                   components, total, limits.maxGeometryOutputComponents,
+                                   limits.maxGeometryTotalOutputComponents));
+                return false;
+            }
+        }
         if (const std::string& spirv_dir = Debug::Get().dump_spirv; !spirv_dir.empty()) {
-            // Diagnostics: the translated SPIR-V of every stage (compare with spirv-dis).
             std::error_code error;
             std::filesystem::create_directories(spirv_dir, error);
             const std::string path = fmt::format("{}/s{}_{:016x}_{:016x}.spv", spirv_dir, stage,
@@ -1057,14 +1349,28 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
                 std::fclose(file);
             }
         }
-        previous = &program;
-        binding_after[stage] = bindings.unified;
+        if (bindings.unified != layout.binding_count) {
+            ++stat_failures;
+            NoteRow(fmt::format("layout: binding count mismatch (emit {} vs layout {})",
+                                bindings.unified, layout.binding_count));
+            return false;
+        }
+        if (stage != order.back()) {
+            previous.Set(program);
+        }
 
         auto record = std::make_shared<Disk::ShaderRecord>();
         record->stage = stage;
         record->program_hash = source.hash;
-        for (const VC::NvnHandleRecord& handle : environments[stage]->HandleRecords()) {
-            record->queries.push_back(TextureQuery{stage, handle, answer(stage, handle)});
+        const auto handles = environments[stage]->HandleRecords();
+        const auto reads = environments[stage]->HandleReads();
+        for (size_t index = 0; index < handles.size(); ++index) {
+            if (reads[index] != 0) {
+                record->queries.push_back(TextureQuery{
+                    stage, handles[index],
+                    VC::VisibleTextureInfo(answer(stage, handles[index]), reads[index]),
+                    reads[index]});
+            }
         }
         record->id = Disk::MakeContentId(stage, source.hash, runtime_hash,
                                          Disk::HashQueries(record->queries));
@@ -1072,9 +1378,16 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
             record->flags |= Disk::SHADER_STORES_VIEWPORT_INDEX;
         }
         if (stage == STAGE_VERTEX) {
+            const u32 feedable = feed_missing_inputs && !converts_inputs
+                                     ? device.GetMaxVertexInputAttributes()
+                                     : 0U;
             for (u32 location = 0; location < MAX_VERTEX_ATTRIBUTES; ++location) {
                 if (program.info.loads.Generic(location)) {
                     record->attributes_read |= 1u << location;
+                    if (location < feedable) {
+                        record->input_types |=
+                            PackInputType(location, runtime_info.generic_input_types[location]);
+                    }
                 }
             }
         }
@@ -1090,47 +1403,50 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
             record->shared_memory_size = program.shared_memory_size;
         }
         record->spirv = std::move(spirv);
-        records[stage] = std::move(record);
-    }
-    if (bindings.unified != layout.binding_count) {
-        ++stat_failures;
-        NoteRow(fmt::format("layout: binding count mismatch (emit {} vs layout {})",
-                            bindings.unified, layout.binding_count));
-        return false;
-    }
-
-    // 4. split the layout per stage
-    for (const u32 stage : order) {
-        Disk::ShaderRecord& record = *records[stage];
-        record.layout.binding_count = binding_after[stage];
-        record.layout.uses_rescaling_uniform = programs[stage].info.uses_rescaling_uniform;
-        record.layout.uses_render_area = programs[stage].info.uses_render_area;
-        record.layout.uses_raw_global_memory = programs[stage].info.uses_raw_global_memory;
-        record.layout.stores_raw_global_memory = programs[stage].info.stores_raw_global_memory;
-        record.layout.raw_stores_written_through = VC::RawStoresWrittenThrough(programs[stage].info);
-        record.layout.uses_bindless_table = std::ranges::any_of(
-            programs[stage].info.texture_descriptors,
-            [](const Shader::TextureDescriptor& desc) { return desc.bindless; });
-        record.layout.requires_guest_warp =
-            is_compute && tensor_lowering == VideoCommon::NativeTensorLowering::Compact &&
-            programs[stage].info.UsesWarpOps();
-        for (const VC::DescriptorBinding& binding : layout.bindings) {
-            if (static_cast<u32>(binding.stage) != stage) {
-                continue;
-            }
-            if (!binding.supported) {
-                ++record.layout.unsupported_count;
-            }
-            if (binding.role == VC::DescriptorRole::ProgramConstants) {
-                record.has_program_constants = true;
-            }
-            record.layout.bindings.push_back(binding);
-        }
-        if (record.has_program_constants) {
-            record.program_constants = *lowered_programs[stage].c1;
+        record->layout = std::move(layout);
+        record->layout.requires_guest_warp =
+            program.info.UsesWarpOps() &&
+            (!is_compute || tensor_lowering == VideoCommon::NativeTensorLowering::Compact ||
+             program.info.uses_cooperative_matrix);
+        record->layout.uses_cooperative_matrix = program.info.uses_cooperative_matrix;
+        record->has_program_constants = std::ranges::any_of(
+            record->layout.bindings, [](const VC::DescriptorBinding& binding) {
+                return binding.role == VC::DescriptorRole::ProgramConstants;
+            });
+        if (record->has_program_constants) {
+            record->program_constants = *lowered_programs[stage].c1;
             out.stages[stage].constants = lowered_programs[stage].c1;
         }
-        out.stages[stage].record = std::move(records[stage]);
+        if (stage == STAGE_VERTEX) {
+            out.stages[stage].types_read = converts_inputs ? ~0U : record->attributes_read;
+            out.stages[stage].input_use = input_use;
+        } else if (stage == STAGE_FRAGMENT) {
+            out.stages[stage].types_read =
+                translation_profile.need_declared_frag_colors
+                    ? ~0U
+                    : record->outputs_written | (runtime_info.dual_source_blend ? 3U : 0U);
+        }
+        out.stages[stage].record = std::move(record);
+        if (reuse) {
+            auto cached = std::make_shared<CachedStage>();
+            cached->runtime = runtime.Bytes();
+            cached->switches = switches;
+            cached->artifact = out.stages[stage];
+            cached->bindings_after = bindings;
+            if (stage == STAGE_VERTEX) {
+                cached->outputs = previous;
+            }
+            std::scoped_lock lock{lowered_mutex};
+            if (const auto it = lowered.find(source.hash); it != lowered.end()) {
+                auto& emitted = it->second->emitted;
+                if (emitted.size() < Lowering::MAX_EMITTED) {
+                    emitted.push_back(std::move(cached));
+                } else if (in.purpose != TranslateInput::Purpose::ProgramHint) {
+                    std::rotate(emitted.begin(), emitted.begin() + 1, emitted.end());
+                    emitted.back() = std::move(cached);
+                }
+            }
+        }
     }
     if (is_compute) {
         out.compute_layout = lowered_programs[STAGE_COMPUTE].program->control.compute;
@@ -1139,13 +1455,197 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
 }
 
 
-// ================================================================================================
-// lookups and compilation
-// ================================================================================================
+
+void PipelineCache::Impl::QueueAsync(const std::shared_ptr<PendingKey>& key,
+                                    PendingKey::Build build) {
+    AsyncQueued();
+    std::scoped_lock lock{key->mutex};
+    key->queued = std::move(build);
+    try {
+        async_workers->QueueWork([this, key] {
+            RunMostUrgent();
+            PendingKey::RunQueued(key);
+        });
+    } catch (...) {
+        key->queued = {};
+        AsyncDone();
+        throw;
+    }
+    HelpAsyncBacklog();
+}
+
+void PipelineCache::Impl::QueueMovie(const std::shared_ptr<PendingKey>& key,
+                                     PendingKey::Build build) {
+    ++movie_outstanding;
+    AsyncQueued();
+    std::scoped_lock lock{key->mutex};
+    key->queued = [this, build = std::move(build)](const auto& claimed) {
+        const bool outer = std::exchange(compiling_movie, true);
+        SCOPE_EXIT {
+            compiling_movie = outer;
+            --movie_outstanding;
+        };
+        build(claimed);
+    };
+    try {
+        movie_workers->QueueWork([key] { PendingKey::RunQueued(key); });
+    } catch (...) {
+        key->queued = {};
+        --movie_outstanding;
+        AsyncDone();
+        throw;
+    }
+}
+
+void PipelineCache::Impl::QueueHelper(Common::UniqueFunction<void> work) {
+    async_helpers->QueueWork([this, work = std::move(work)]() mutable {
+        Common::RaisableThread thread;
+        thread.Raise(Common::ThreadPriority::Normal);
+        SCOPE_EXIT { thread.Restore(); };
+        work();
+    });
+}
+
+void PipelineCache::Impl::HelpAsyncBacklog() {
+    if (!async_helpers || async_workers->PendingWork() <= async_worker_count) {
+        return;
+    }
+    QueueHelper([this] { static_cast<void>(async_workers->TryRunOne()); });
+}
 
 void PipelineCache::Impl::WaitPending(const std::shared_ptr<PendingKey>& pending) {
-    std::unique_lock lock{pending->mutex};
-    pending->cv.wait(lock, [&] { return pending->outstanding.load() == 0; });
+    pending->WaitUntilUsable();
+}
+
+std::shared_ptr<PendingKey::SavedRecipe> PipelineCache::Impl::MatchSavedRecipe(
+    std::shared_ptr<PendingKey>& pending, const TextureOracle& oracle) {
+    if (!pending) {
+        return {};
+    }
+    std::vector<std::shared_ptr<PendingKey::SavedRecipe>> recipes;
+    {
+        std::scoped_lock lock{pipeline_mutex};
+        if (pending->saved_recipes.empty()) {
+            return {};
+        }
+        recipes = pending->saved_recipes;
+    }
+    for (const auto& recipe : recipes) {
+        if (TextureQueriesMatch(recipe->queries, oracle)) {
+            return recipe;
+        }
+    }
+    pending.reset();
+    return {};
+}
+
+bool PipelineCache::Impl::WouldWait(const GraphicsRequest& source) {
+    GraphicsRequest request = source;
+    SetGraphicsKeyState(request);
+    GraphicsKey key;
+    for (size_t i = 0; i < GRAPHICS_STAGE_COUNT; ++i) {
+        key.hashes[i] = request.stages[i].hash;
+    }
+    key.state = request.state;
+    key.try_switch_hash = TrySwitchesHash();
+    key.targets = request.targets;
+    key.Finalize();
+    if (HasGraphics(key, request.oracle != nullptr ? *request.oracle : DEFAULT_ORACLE)) {
+        return false;
+    }
+    if (AnyStageRejected(key.hashes)) {
+        return false;
+    }
+    {
+        std::scoped_lock lock{pipeline_mutex};
+        if (failed_graphics.contains(key)) {
+            return false;
+        }
+    }
+    if (!GplEnabled()) {
+        return true;
+    }
+    ReadyLink attempt{.probe = true};
+    static_cast<void>(CompileGraphics(request, key, false, false, &attempt));
+    return !attempt.parts_ready;
+}
+
+void PipelineCache::Impl::Hurry(const std::shared_ptr<PendingKey>& pending, u64 urgency) {
+    if (!pending || pending->urgency.load(std::memory_order_relaxed) >= urgency) {
+        return;
+    }
+    pending->urgency.store(urgency, std::memory_order_relaxed);
+    {
+        std::scoped_lock lock{urgent_mutex};
+        urgent.Push(pending, urgency);
+    }
+    if (async_helpers) {
+        QueueHelper([this] { RunMostUrgent(); });
+    }
+}
+
+bool PipelineCache::Impl::RunMostUrgent() {
+    for (;;) {
+        std::optional<std::shared_ptr<PendingKey>> key;
+        {
+            std::scoped_lock lock{urgent_mutex};
+            key = urgent.Pop();
+        }
+        if (!key) {
+            return false;
+        }
+        if (PendingKey::RunQueued(*key)) {
+            return true;
+        }
+    }
+}
+
+size_t PipelineCache::Impl::WaitForBatch(PipelineBatch& batch, std::chrono::nanoseconds limit) {
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(limit);
+    std::ranges::stable_sort(batch.entries, std::ranges::greater{}, &PipelineBatch::Entry::urgency);
+    for (const auto& entry : batch.entries) {
+        Hurry(entry.key, entry.urgency);
+    }
+    constexpr std::chrono::seconds LONG_ENOUGH_TO_BUILD{1};
+    for (const auto& entry : batch.entries) {
+        if (deadline - std::chrono::steady_clock::now() < LONG_ENOUGH_TO_BUILD) {
+            break;
+        }
+        PendingKey::RunQueued(entry.key);
+    }
+    size_t unfinished = 0;
+    for (const auto& entry : batch.entries) {
+        unfinished += entry.key->WaitUntilUsable(deadline) ? 0 : 1;
+    }
+    return unfinished;
+}
+
+bool PipelineCache::Impl::PrefetchSavedRecipe(std::shared_ptr<PendingKey> pending,
+                                              const TextureOracle& oracle) {
+    const auto recipe = MatchSavedRecipe(pending, oracle);
+    if (!recipe) {
+        return pending != nullptr;
+    }
+    if (recipe->claimed.test_and_set(std::memory_order_relaxed)) {
+        return true;
+    }
+    AsyncQueued();
+    try {
+        async_workers->QueueWork([this, pending, recipe] {
+            SCOPE_EXIT { AsyncDone(); };
+            if (RunSavedRecipe(*recipe, pending)) {
+                ++stat_preload_promoted;
+            }
+        });
+    } catch (...) {
+        recipe->claimed.clear(std::memory_order_relaxed);
+        AsyncDone();
+        throw;
+    }
+    HelpAsyncBacklog();
+    return true;
 }
 
 bool PipelineCache::Impl::WaitLoaderQueued() {
@@ -1177,7 +1677,8 @@ void PipelineCache::Impl::NoteWait(std::chrono::steady_clock::time_point start) 
     }
 }
 
-void PipelineCache::Impl::NoteNotReady(std::string_view what, std::span<const u64> hashes) {
+void PipelineCache::Impl::NoteNotReady(std::string_view what, std::span<const u64> hashes,
+                                       u64 key_hash, const ReadyLink* attempt) {
     const u64 count = ++stat_async_not_ready;
     if (count > 16) {
         return;
@@ -1185,6 +1686,11 @@ void PipelineCache::Impl::NoteNotReady(std::string_view what, std::span<const u6
     std::string stages;
     for (const u64 hash : hashes) {
         stages += fmt::format(" {:016x}", hash);
+    }
+    if (attempt != nullptr) {
+        stages += fmt::format("; key {:016x}, {}, {}, missing parts {:#x}{}", key_hash,
+                              attempt->state, attempt->miss, attempt->missing_parts,
+                              attempt->waited ? ", waited" : "");
     }
     LOG_INFO(Render_Vulkan, "[nvn] {} skipped awaiting async pipeline (#{}): stages{}", what,
              count, stages);
@@ -1200,7 +1706,7 @@ void PipelineCache::Impl::AsyncQueued() {
     std::scoped_lock lock{async_mutex};
     ++async_outstanding;
     if (async_outstanding > stat_async_peak.load()) {
-        stat_async_peak = async_outstanding;
+        stat_async_peak = async_outstanding.load();
     }
 }
 
@@ -1216,26 +1722,79 @@ void PipelineCache::Impl::AsyncDone() {
     async_cv.notify_all();
 }
 
-template <typename Map, typename Key>
-void PipelineCache::Impl::ReleasePending(Map& map, const Key& key,
-                                         const std::shared_ptr<PendingKey>& pending) {
+bool PipelineCache::Impl::HasGraphics(const GraphicsKey& key, const TextureOracle& oracle) {
+    std::scoped_lock lock{pipeline_mutex};
+    const auto it = graphics.find(key);
+    if (it == graphics.end()) {
+        return false;
+    }
+    return std::ranges::any_of(it->second, [&](const auto& candidate) {
+        return candidate->QueriesMatch(oracle);
+    });
+}
+
+std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::LinkIfReady(
+    const GraphicsRequest& request, const GraphicsKey& key, bool had_variants,
+    const std::shared_ptr<PendingKey>& pending, ReadyLink& attempt) {
+    constexpr auto LONGEST_WAIT = std::chrono::milliseconds{2};
+    bool linked = false;
+    SCOPE_EXIT {
+        if (linked) {
+            ++stat_draws_linked_ready;
+        }
+    };
+    if (!pending) {
+        auto result = CompileGraphics(request, key, had_variants, false, &attempt);
+        linked = result != nullptr;
+        return result;
+    }
     {
         std::scoped_lock lock{pipeline_mutex};
-        if (--pending->outstanding == 0) {
-            map.erase(key);
+        if (!pending->saved_recipes.empty()) {
+            attempt.state = "saved";
+            attempt.miss = "not tried";
+            return nullptr;
         }
     }
     {
         std::scoped_lock lock{pending->mutex};
+        if (pending->queued) {
+            attempt.state = "queued";
+            auto result = CompileGraphics(request, key, had_variants, false, &attempt);
+            linked = result != nullptr;
+            if (linked) {
+                pending->linked_by_draw = true;
+            }
+            return result;
+        }
     }
-    pending->cv.notify_all();
+    attempt.state = "building";
+    attempt.probe = true;
+    static_cast<void>(CompileGraphics(request, key, had_variants, false, &attempt));
+    if (!attempt.parts_ready || pending->link_wait_expired) {
+        return nullptr;
+    }
+    std::unique_lock lock{pending->mutex};
+    attempt.waited = true;
+    if (!pending->cv.wait_for(lock, LONGEST_WAIT,
+                              [&] { return pending->outstanding.load() == 0; })) {
+        pending->link_wait_expired = true;
+    }
+    return nullptr;
 }
 
-void PipelineCache::Impl::RunAsyncGraphics(AsyncGraphicsJob& job) {
+void PipelineCache::Impl::RunAsyncGraphics(AsyncGraphicsJob& job,
+                                           const std::shared_ptr<PendingKey>& key) {
     std::shared_ptr<GraphicsPipeline> pipeline;
-    if (!stopping.load()) {
+    bool built = false;
+    try {
+        built = key->linked_by_draw.load() && HasGraphics(job.key, *job.oracle);
+    } catch (const UncapturedTextureQuery&) {
+    }
+    if (!stopping.load() && !built) {
         try {
             pipeline = CompileGraphics(job.request, job.key, job.had_variants, job.speculative);
+        } catch (const UncapturedTextureQuery&) {
         } catch (const std::exception& e) {
             ++stat_failures;
             NoteRow(fmt::format("pipeline: async compile failed: {}", FirstLine(e.what())));
@@ -1249,22 +1808,101 @@ void PipelineCache::Impl::RunAsyncGraphics(AsyncGraphicsJob& job) {
             failed_graphics.insert(job.key);
         }
     }
-    // The pipeline (or the failed mark) is visible before the key stops being pending.
-    ReleasePending(pending_graphics, job.key, job.pending);
+    ReleasePending(pending_graphics, job.key, key);
     AsyncDone();
+}
+
+bool PipelineCache::Impl::PrefetchReady() const noexcept {
+    return options.prefetch_graphics && async_workers &&
+           loader_queued.load(std::memory_order_acquire);
+}
+
+bool PipelineCache::Impl::CanPrefetch() {
+    if (!PrefetchReady()) {
+        return false;
+    }
+    constexpr size_t WHOLE_SUBMISSION_JOBS = 512;
+    const size_t limit = whole_reach.load(std::memory_order_relaxed) ? WHOLE_SUBMISSION_JOBS
+                                                                     : 2 * async_worker_count;
+    std::scoped_lock lock{async_mutex};
+    return async_outstanding < limit + movie_outstanding.load();
+}
+
+bool PipelineCache::CanPrefetch() const {
+    return impl->CanPrefetch();
+}
+
+bool PipelineCache::ScansWholeSubmissions() const {
+    return impl->scan_whole.load(std::memory_order_relaxed) &&
+           impl->PrefetchReady();
+}
+
+void PipelineCache::SetPrefetchReach(bool whole_submission) {
+    impl->whole_reach.store(whole_submission, std::memory_order_relaxed);
+}
+
+void PipelineCache::NoteWholeScan(std::chrono::nanoseconds elapsed, size_t draws, bool complete) {
+    const u64 ns = static_cast<u64>(elapsed.count());
+    ++impl->stat_whole_scans;
+    impl->stat_whole_scan_draws += draws;
+    impl->stat_whole_scan_ns += ns;
+    impl->stat_whole_scan_max_ns = (std::max)(impl->stat_whole_scan_max_ns.load(), ns);
+    if (!complete) {
+        ++impl->stat_whole_scan_cut;
+    }
+}
+
+void PipelineCache::Impl::ScanAhead(const std::function<void(u64)>& look_ahead, u64 key_hash,
+                                    bool miss) {
+    if (!look_ahead || !(miss ? PrefetchReady() : CanPrefetch())) {
+        return;
+    }
+    scan_whole.store(miss, std::memory_order_relaxed);
+    SCOPE_EXIT { scan_whole.store(true, std::memory_order_relaxed); };
+    try {
+        look_ahead(key_hash);
+    } catch (const std::exception& error) {
+        NoteIssue(fmt::format("pipeline: lookahead failed: {}", FirstLine(error.what())));
+    }
+}
+
+void PipelineCache::Impl::SetGraphicsKeyState(GraphicsRequest& request) {
+    MakeKeyState(request.state, vertex_input_mode, must_emulate_scaled_formats);
+    if (options.dedup_dynamic_state) {
+        if (vertex_input_mode == VertexInputMode::Dynamic &&
+            request.stages[STAGE_VERTEX].hash != 0 &&
+            request.stages[STAGE_VERTEX].control != nullptr &&
+            request.stages[STAGE_VERTEX].code != nullptr) {
+            const LoweredEntry vertex_lowered =
+                GetLowered(request.stages[STAGE_VERTEX], STAGE_VERTEX);
+            if (vertex_lowered.program && vertex_lowered.program->error.empty()) {
+                const u32 read_mask = vertex_lowered.program->attributes_read_mask;
+                for (u32 loc = 0; loc < MAX_VERTEX_ATTRIBUTES; ++loc) {
+                    if ((read_mask & (1u << loc)) == 0) {
+                        request.state.vertex_types[loc] =
+                            static_cast<u8>(Shader::AttributeType::Disabled);
+                    }
+                }
+            }
+        }
+        const bool has_tess = request.stages[STAGE_TESS_CONTROL].hash != 0 ||
+                              request.stages[STAGE_TESS_EVAL].hash != 0;
+        StripDynamicKeyState(request.state, dynamic_caps, has_tess);
+    }
 }
 
 std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const GraphicsRequest& source,
     bool* not_ready, u64& key_hash, const std::function<void(u64)>& look_ahead,
-    std::optional<u64> prefetch_skip) {
+    std::optional<u64> prefetch_skip, PipelineBatch* batch) {
     if (not_ready != nullptr) {
         *not_ready = false;
     }
-    // The state words carry guest garbage in the bits no field covers: key on the canonical form
-    // (the same form the disk records hold) and create the pipeline from it. In Dynamic mode that
-    // form holds the vertex type classes instead of the vertex layout.
+    const bool prefetch = prefetch_skip.has_value();
+    if (prefetch && !(batch != nullptr ? PrefetchReady() : CanPrefetch())) {
+        return nullptr;
+    }
     GraphicsRequest request = source;
-    MakeKeyState(request.state, vertex_input_mode, must_emulate_scaled_formats);
+    SetGraphicsKeyState(request);
     const TextureOracle& oracle = request.oracle != nullptr ? *request.oracle : DEFAULT_ORACLE;
     GraphicsKey key;
     for (size_t i = 0; i < GRAPHICS_STAGE_COUNT; ++i) {
@@ -1276,40 +1914,30 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
     key.Finalize();
     key_hash = key.hash;
 
-    const bool prefetch = prefetch_skip.has_value();
-    if (prefetch && (key_hash == *prefetch_skip || !options.prefetch_graphics ||
-                     !loader_queued.load(std::memory_order_acquire))) {
+    if (prefetch && key_hash == *prefetch_skip) {
         return nullptr;
     }
-    if (prefetch) {
-        // Bound speculative work so a later frame cannot build up a backlog behind it.
-        std::scoped_lock lock{async_mutex};
-        if (async_outstanding >= async_worker_count) {
-            return nullptr;
-        }
-    }
 
-    // A draw that may be skipped (`not_ready`) with asynchronous shaders on is compiled on the
-    // workers, the GPL path included: translating, compiling the library parts and linking all
-    // run there, and the draw waits for the pipeline like the default path's. Any other lookup
-    // (a draw that must not be skipped, asynchronous shaders off) builds on this thread.
     const bool gpl = GplEnabled();
     const bool async = prefetch || AsyncEnabled(not_ready);
-    // Read before the search: once the preload has registered every cached key, a miss below is
-    // not about to be delivered by it, so the key may be compiled instead of waited for.
-    const bool preload_registered = !async || loader_queued.load(std::memory_order_acquire);
+    const bool preload_registered = loader_queued.load(std::memory_order_acquire);
     std::shared_ptr<PendingKey> pending;
-    std::shared_ptr<PendingKey> claim; ///< async: this lookup owns the compile of the key
+    std::shared_ptr<PendingKey> claim;
     bool had_variants = false;
     bool failed = false;
+    bool first_use = false;
     const auto search = [&]() -> std::shared_ptr<GraphicsPipeline> {
         pending.reset();
         std::scoped_lock lock{pipeline_mutex};
         if (const auto it = graphics.find(key); it != graphics.end()) {
             for (const auto& candidate : it->second) {
                 if (candidate->QueriesMatch(oracle)) {
-                    if (!prefetch && candidate->prefetched_unused.exchange(false)) {
-                        ++stat_prefetch_used;
+                    if (!prefetch && candidate->arrival != PipelineBase::Arrival::Live) {
+                        first_use = true;
+                        if (candidate->arrival == PipelineBase::Arrival::Prefetched) {
+                            ++stat_prefetch_used;
+                        }
+                        candidate->arrival = PipelineBase::Arrival::Live;
                     }
                     return candidate;
                 }
@@ -1322,8 +1950,6 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
             if (failed_graphics.contains(key)) {
                 failed = true;
             } else {
-                // Claimed under the same lock as the search: no other lookup or finished worker
-                // can slip in between.
                 claim = std::make_shared<PendingKey>();
                 claim->speculative = prefetch;
                 claim->outstanding = 1;
@@ -1336,13 +1962,49 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
         return nullptr;
     };
     if (auto hit = search()) {
+        if (first_use) {
+            ScanAhead(look_ahead, key_hash, false);
+        }
+        if (!prefetch) {
+            NoteGraphicsUsed(*hit);
+        }
         return hit;
     }
     if (async) {
+        SCOPE_EXIT {
+            if (claim) {
+                ReleasePending(pending_graphics, key, claim);
+            }
+        };
+        ReadyLink attempt{.state = preload_registered ? "new" : "loading", .miss = "not tried"};
+        if (gpl && !prefetch && !failed && preload_registered) {
+            const bool foreseen = pending && pending->speculative;
+            if (auto linked = LinkIfReady(request, key, had_variants, pending, attempt)) {
+                if (foreseen) {
+                    ScanAhead(look_ahead, key_hash, false);
+                }
+                NoteGraphicsUsed(*linked);
+                return linked;
+            }
+            if (attempt.waited) {
+                if (auto hit = search()) {
+                    if (first_use) {
+                        ScanAhead(look_ahead, key_hash, false);
+                    }
+                    NoteGraphicsUsed(*hit);
+                    return hit;
+                }
+            }
+        }
         if (!preload_registered || pending) {
-            if (!prefetch) {
+            if (prefetch && pending) {
+                if (PrefetchSavedRecipe(pending, oracle) && batch != nullptr) {
+                    batch->entries.push_back({pending, request.urgency});
+                }
+            } else if (!prefetch) {
                 *not_ready = true;
-                NoteNotReady("draw", key.hashes);
+                Hurry(pending, request.urgency);
+                NoteNotReady("draw", key.hashes, key_hash, &attempt);
             }
             return nullptr;
         }
@@ -1352,11 +2014,6 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
             }
             return nullptr;
         }
-        SCOPE_EXIT {
-            if (claim) {
-                ReleasePending(pending_graphics, key, claim);
-            }
-        };
         if (AnyStageRejected(key.hashes)) {
             return nullptr;
         }
@@ -1371,8 +2028,11 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
             if (prefetch) {
                 return nullptr;
             }
-            // An oracle that cannot be copied cannot be used by a worker: compile here.
-            return CompileGraphics(request, key, had_variants);
+            auto result = CompileGraphics(request, key, had_variants);
+            if (result) {
+                NoteGraphicsUsed(*result);
+            }
+            return result;
         }
         auto job = std::make_shared<AsyncGraphicsJob>();
         job->request.state = request.state;
@@ -1396,60 +2056,66 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
         job->key = key;
         job->had_variants = had_variants;
         job->speculative = prefetch;
-        job->pending = claim;
-        AsyncQueued();
-        try {
-            async_workers->QueueWork([this, job] { RunAsyncGraphics(*job); });
-        } catch (...) {
-            AsyncDone();
-            throw;
-        }
+        const std::shared_ptr<PendingKey> queued = claim;
+        QueueAsync(claim, [this, job](const auto& claimed) { RunAsyncGraphics(*job, claimed); });
         claim.reset();
+        if (batch != nullptr) {
+            batch->entries.push_back({queued, request.urgency});
+        } else if (!prefetch) {
+            Hurry(queued, request.urgency);
+        }
         ++stat_async_queued;
         if (prefetch) {
             ++stat_prefetch_queued;
         }
         if (!prefetch) {
             *not_ready = true;
-            NoteNotReady("draw", key.hashes);
+            NoteNotReady("draw", key.hashes, key_hash, &attempt);
         }
         return nullptr;
     }
-    // A miss while the loader is still registering the cached pipelines: wait for it, then
-    // look again (the key may be about to be delivered).
-    if (const auto wait_start = std::chrono::steady_clock::now(); WaitLoaderQueued()) {
-        NoteWait(wait_start);
+    const auto resolve_saved = [&]() -> std::shared_ptr<GraphicsPipeline> {
+        const auto recipe = MatchSavedRecipe(pending, oracle);
+        if (!recipe) {
+            return nullptr;
+        }
+        ScanAhead(look_ahead, key_hash);
+        const auto start = std::chrono::steady_clock::now();
+        if (!RunSavedRecipe(*recipe, pending)) {
+            NoteWait(start);
+        }
+        auto hit = search();
+        pending.reset();
+        return hit;
+    };
+    if (auto hit = resolve_saved()) {
+        NoteGraphicsUsed(*hit);
+        return hit;
+    }
+    if (!preload_registered) {
+        if (const auto wait_start = std::chrono::steady_clock::now(); WaitLoaderQueued()) {
+            NoteWait(wait_start);
+        }
         if (auto hit = search()) {
+            NoteGraphicsUsed(*hit);
+            return hit;
+        }
+        if (auto hit = resolve_saved()) {
+            NoteGraphicsUsed(*hit);
             return hit;
         }
     }
-    bool scanned_ahead = false;
-    const auto scan_ahead = [&] {
-        if (scanned_ahead || failed || !options.prefetch_graphics || !look_ahead) {
-            return;
-        }
-        {
-            std::scoped_lock lock{async_mutex};
-            if (async_outstanding >= async_worker_count) {
-                return;
-            }
-        }
-        scanned_ahead = true;
-        try {
-            look_ahead(key_hash);
-        } catch (const std::exception& error) {
-            NoteIssue(fmt::format("pipeline: graphics lookahead failed: {}", FirstLine(error.what())));
-        }
-    };
+    if (!failed && (pending || !had_variants)) {
+        ScanAhead(look_ahead, key_hash);
+    }
     if (pending) {
-        // Keep the other workers busy while replay waits for this speculative build.
-        if (pending->speculative) {
-            scan_ahead();
-        }
         const auto wait_start = std::chrono::steady_clock::now();
-        WaitPending(pending);
-        NoteWait(wait_start);
+        if (!PendingKey::RunQueued(pending)) {
+            WaitPending(pending);
+            NoteWait(wait_start);
+        }
         if (auto hit = search()) {
+            NoteGraphicsUsed(*hit);
             return hit;
         }
     }
@@ -1457,21 +2123,18 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::GetGraphics(const Graphic
         NoteRow("pipeline: draw skipped, the pipeline was rejected earlier");
         return nullptr;
     }
-    if (!had_variants) {
-        scan_ahead();
-    }
     auto result = CompileGraphics(request, key, had_variants);
     if (!result && gpl) {
-        // Not built again for every later draw of the key (the asynchronous path does the same).
         std::scoped_lock lock{pipeline_mutex};
         failed_graphics.insert(key);
+    }
+    if (result) {
+        NoteGraphicsUsed(*result);
     }
     return result;
 }
 
 void PipelineCache::Impl::LogRuntimeCompile(const GraphicsKey& key, bool had_variants) {
-    // Cached pipelines of the same programs and targets: the state words that differ show which
-    // field of the key is not stable between launches.
     std::string diff;
     size_t same_programs = 0;
     {
@@ -1501,16 +2164,29 @@ void PipelineCache::Impl::LogRuntimeCompile(const GraphicsKey& key, bool had_var
 }
 
 std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
-    const GraphicsRequest& request, const GraphicsKey& key, bool had_variants, bool speculative) {
+    const GraphicsRequest& request, const GraphicsKey& key, bool had_variants, bool speculative,
+    ReadyLink* ready) {
+    ++live_recipe_compiles;
+    SCOPE_EXIT { --live_recipe_compiles; };
     const auto start = std::chrono::steady_clock::now();
     CompileFailureNote failure{*this, key.hash};
+    if (ready != nullptr) {
+        failure.armed = false;
+        ready->miss = "not eligible";
+        const bool complete = std::ranges::all_of(request.stages, [](const StageProgram& stage) {
+            return stage.hash == 0 || (stage.control != nullptr && stage.code != nullptr);
+        });
+        if (!GplEnabled() || !complete ||
+            (request.stages[STAGE_VERTEX].hash == 0 && request.stages[STAGE_MESH].hash == 0)) {
+            return nullptr;
+        }
+    }
     if (AnyStageRejected(key.hashes)) {
         return nullptr;
     }
-    if (Debug::Get().cache_log) {
+    if (ready == nullptr && Debug::Get().cache_log) {
         LogRuntimeCompile(key, had_variants);
     }
-    // A vertex pipeline has a vertex program, a task/mesh pipeline a mesh program.
     if (request.stages[STAGE_VERTEX].hash == 0 && request.stages[STAGE_MESH].hash == 0) {
         ++stat_failures;
         NoteRow("pipeline: request without a vertex or mesh stage");
@@ -1519,7 +2195,8 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
     const TranslationState translation_state = MakeTranslationState(
         request.state, request.targets, vertex_input_mode, must_emulate_scaled_formats);
     TranslateInput input;
-    input.speculative = speculative;
+    input.purpose = speculative ? TranslateInput::Purpose::Prefetch
+                                : TranslateInput::Purpose::Demand;
     input.translation = &translation_state;
     input.oracle = request.oracle != nullptr ? request.oracle : &DEFAULT_ORACLE;
     for (u32 stage = 0; stage < GRAPHICS_STAGE_COUNT; ++stage) {
@@ -1534,9 +2211,6 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
         }
         input.programs[stage] = &program;
     }
-    // GPL path: pipelines whose state differs only in what the translation does not read share
-    // their translated stages (and with them the shader library parts). Several workers compile
-    // pipelines of one key at once: the first translates, the others wait for it and reuse the set.
     std::shared_ptr<ShaderSet> gpl_set;
     TranslationKey translation_key;
     TranslateOutput fresh;
@@ -1549,11 +2223,22 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
         translation_key.Finalize();
         gpl_set = FindShaderSet(translation_key, *input.oracle);
         reused = gpl_set != nullptr;
+        if (ready != nullptr) {
+            if (!gpl_set) {
+                ready->miss = "not translated";
+                return nullptr;
+            }
+            if (!gpl_set->objects_ready.load(std::memory_order_acquire)) {
+                ready->miss = "no shader modules";
+                return nullptr;
+            }
+        }
         if (!gpl_set) {
             const TranslationHold hold{*this, translation_key};
             gpl_set = FindShaderSet(translation_key, *input.oracle);
-            reused = gpl_set != nullptr; // another worker translated it while this one waited
+            reused = gpl_set != nullptr;
             if (!gpl_set) {
+                NoteShaderSetMiss(translation_key);
                 if (!Translate(input, fresh)) {
                     failure.ir = std::move(fresh.ir);
                     return nullptr;
@@ -1573,8 +2258,21 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
         }
     }
     const auto create_start = std::chrono::steady_clock::now();
-    auto pipeline = AssembleGraphics(request.state, request.targets, stages, gpl_set);
+    const Assembly mode = ready == nullptr ? Assembly::Live
+                          : ready->probe   ? Assembly::ProbeReady
+                                           : Assembly::LinkReady;
+    auto pipeline = AssembleGraphics(request.state, request.targets, stages, gpl_set, mode,
+                                     ready != nullptr ? &ready->missing_parts : nullptr);
     const auto create_end = std::chrono::steady_clock::now();
+    if (ready != nullptr) {
+        ready->parts_ready = pipeline != nullptr;
+        ready->miss = pipeline != nullptr         ? "ready"
+                      : ready->missing_parts != 0 ? "parts missing"
+                                                  : "link failed";
+        if (ready->probe) {
+            return nullptr;
+        }
+    }
     if (!pipeline) {
         failure.ir = gpl_set ? gpl_set->translated.ir : std::move(fresh.ir);
         return nullptr;
@@ -1583,7 +2281,6 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
         std::scoped_lock lock{pipeline_mutex};
         auto& variants = graphics[key];
         if (ShaderLog::Enabled()) {
-            // A shared set keeps its IR text for the next pipeline built from it.
             TranslateOutput shared_copy;
             if (gpl_set) {
                 shared_copy = gpl_set->translated;
@@ -1594,7 +2291,9 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
                                .count(),
                            static_cast<u32>(variants.size()));
         }
-        pipeline->prefetched_unused = speculative;
+        if (speculative) {
+            pipeline->arrival = PipelineBase::Arrival::Prefetched;
+        }
         variants.push_back(pipeline);
     }
     failure.armed = false;
@@ -1605,13 +2304,21 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
     if (reused) {
         ++stat_gpl_reused;
     }
+    ObserveProgram(request);
     if (pipeline->fast_linked) {
-        QueueOptimize(pipeline, gpl_set, request.state, request.targets);
+        if (options.gpl_optimize_after_presents > 0) {
+            DeferOptimize(pipeline, gpl_set, request.state, request.targets);
+        } else {
+            QueueOptimize(pipeline, gpl_set, request.state, request.targets);
+        }
     }
-    NoteCompileTime(speculative             ? "graphics prefetch"
-                    : !gpl_set               ? "graphics"
-                    : pipeline->fast_linked ? "graphics fast-linked"
-                                            : "graphics whole (gpl)",
+    const std::string_view compile_kind = speculative             ? "graphics prefetch"
+                                          : ready != nullptr       ? "graphics ready-linked"
+                                          : !gpl_set               ? "graphics"
+                                          : pipeline->fast_linked ? "graphics fast-linked"
+                                                                  : "graphics whole (gpl)";
+    NoteCompileTime(fmt::format("{} vs {:016x} fs {:016x}", compile_kind, key.hashes[0],
+                                key.hashes[STAGE_FRAGMENT]),
                     key.hash, start, create_start - translate_start, create_end - create_start);
     if (DiskEnabled()) {
         Disk::GraphicsPipelineRecord record;
@@ -1632,11 +2339,13 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
     return pipeline;
 }
 
-void PipelineCache::Impl::RunAsyncCompute(AsyncComputeJob& job) {
+void PipelineCache::Impl::RunAsyncCompute(AsyncComputeJob& job,
+                                           const std::shared_ptr<PendingKey>& key) {
     std::shared_ptr<ComputePipeline> pipeline;
     if (!stopping.load()) {
         try {
-            pipeline = CompileCompute(job.request, job.key, job.had_variants);
+            pipeline = CompileCompute(job.request, job.key, job.had_variants, job.speculative);
+        } catch (const UncapturedTextureQuery&) {
         } catch (const std::exception& e) {
             ++stat_failures;
             NoteRow(fmt::format("pipeline: async compile failed: {}", FirstLine(e.what())));
@@ -1644,18 +2353,19 @@ void PipelineCache::Impl::RunAsyncCompute(AsyncComputeJob& job) {
             ++stat_failures;
             NoteRow("pipeline: async compile failed: unknown exception");
         }
-        if (!pipeline) {
+        if (!pipeline && !job.speculative) {
             ++stat_async_failed;
             std::scoped_lock lock{pipeline_mutex};
             failed_compute.insert(job.key);
         }
     }
-    ReleasePending(pending_compute, job.key, job.pending);
+    ReleasePending(pending_compute, job.key, key);
     AsyncDone();
 }
 
-std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(const ComputeRequest& request,
-                                                                 bool* not_ready) {
+std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(
+    const ComputeRequest& request, bool* not_ready, const std::function<void(u64)>& look_ahead,
+    std::optional<u64> prefetch_skip, bool movie) {
     if (not_ready != nullptr) {
         *not_ready = false;
     }
@@ -1671,17 +2381,30 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(const ComputeRe
         key.environment_flags |= ENV_SHARED_MEMORY;
         key.shared_memory_size = *request.environment.compute_shared_memory_size;
     }
-    const bool async = AsyncEnabled(not_ready);
-    const bool preload_registered = !async || loader_queued.load(std::memory_order_acquire);
+    const bool prefetch = prefetch_skip.has_value();
+    if (prefetch && (key.hash == *prefetch_skip || !CanPrefetch())) {
+        return nullptr;
+    }
+    const bool async = prefetch || AsyncEnabled(not_ready);
+    const bool preload_registered = loader_queued.load(std::memory_order_acquire);
     std::shared_ptr<PendingKey> pending;
     std::shared_ptr<PendingKey> claim;
     bool had_variants = false;
     bool failed = false;
+    bool first_use = false;
     const auto search = [&]() -> std::shared_ptr<ComputePipeline> {
+        pending.reset();
         std::scoped_lock lock{pipeline_mutex};
         if (const auto it = compute.find(key); it != compute.end()) {
             for (const auto& candidate : it->second) {
                 if (candidate->QueriesMatch(oracle)) {
+                    if (!prefetch && candidate->arrival != PipelineBase::Arrival::Live) {
+                        first_use = true;
+                        if (candidate->arrival == PipelineBase::Arrival::Prefetched) {
+                            ++stat_prefetch_used;
+                        }
+                        candidate->arrival = PipelineBase::Arrival::Live;
+                    }
                     return candidate;
                 }
             }
@@ -1694,6 +2417,7 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(const ComputeRe
                 failed = true;
             } else {
                 claim = std::make_shared<PendingKey>();
+                claim->speculative = prefetch;
                 claim->outstanding = 1;
                 pending_compute.emplace(key, claim);
             }
@@ -1701,28 +2425,42 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(const ComputeRe
         return nullptr;
     };
     if (auto hit = search()) {
+        if (first_use) {
+            ScanAhead(look_ahead, key.hash, false);
+        }
         return hit;
     }
     if (async) {
         const u64 hashes[1]{key.hash};
         if (!preload_registered || pending) {
-            *not_ready = true;
-            NoteNotReady("dispatch", hashes);
+            if (prefetch && pending) {
+                PrefetchSavedRecipe(pending, oracle);
+            } else if (!prefetch) {
+                *not_ready = true;
+                NoteNotReady("dispatch", hashes);
+            }
             return nullptr;
         }
         if (failed) {
-            NoteRow("pipeline: dispatch skipped, the pipeline was rejected earlier");
+            if (!prefetch) {
+                NoteRow("pipeline: dispatch skipped, the pipeline was rejected earlier");
+            }
             return nullptr;
         }
+        SCOPE_EXIT {
+            if (claim) {
+                ReleasePending(pending_compute, key, claim);
+            }
+        };
         if (AnyStageRejected(hashes)) {
-            ReleasePending(pending_compute, key, claim);
             return nullptr;
         }
         std::unique_ptr<TextureOracle> frozen = oracle.Freeze(1u << STAGE_COMPUTE);
         if (!frozen) {
-            auto result = CompileCompute(request, key, had_variants);
-            ReleasePending(pending_compute, key, claim);
-            return result;
+            if (prefetch) {
+                return nullptr;
+            }
+            return CompileCompute(request, key, had_variants, false);
         }
         auto job = std::make_shared<AsyncComputeJob>();
         job->request.program.hash = request.program.hash;
@@ -1733,47 +2471,80 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::GetCompute(const ComputeRe
             job->request.program.code = &job->program.code;
         }
         job->request.environment = request.environment;
-        job->request.environment.texture_info = nullptr; // the frozen oracle answers
+        job->request.environment.texture_info = nullptr;
         job->oracle = std::move(frozen);
         job->request.oracle = job->oracle.get();
         job->key = key;
         job->had_variants = had_variants;
-        job->pending = std::move(claim);
-        AsyncQueued();
-        try {
-            async_workers->QueueWork([this, job] { RunAsyncCompute(*job); });
-        } catch (...) {
-            AsyncDone();
-            ReleasePending(pending_compute, key, job->pending);
-            throw;
+        job->speculative = prefetch;
+        const auto build = [this, job](const auto& claimed) { RunAsyncCompute(*job, claimed); };
+        if (movie) {
+            QueueMovie(claim, build);
+        } else {
+            QueueAsync(claim, build);
         }
+        claim.reset();
         ++stat_async_queued;
-        *not_ready = true;
-        NoteNotReady("dispatch", hashes);
+        if (prefetch) {
+            ++stat_prefetch_queued;
+        }
+        if (!prefetch) {
+            *not_ready = true;
+            NoteNotReady("dispatch", hashes);
+        }
         return nullptr;
     }
-    if (const auto wait_start = std::chrono::steady_clock::now(); WaitLoaderQueued()) {
-        NoteWait(wait_start);
+    const auto resolve_saved = [&]() -> std::shared_ptr<ComputePipeline> {
+        const auto recipe = MatchSavedRecipe(pending, oracle);
+        if (!recipe) {
+            return nullptr;
+        }
+        ScanAhead(look_ahead, key.hash);
+        const auto start = std::chrono::steady_clock::now();
+        if (!RunSavedRecipe(*recipe, pending)) {
+            NoteWait(start);
+        }
+        auto hit = search();
         pending.reset();
+        return hit;
+    };
+    if (auto hit = resolve_saved()) {
+        return hit;
+    }
+    if (!preload_registered) {
+        if (const auto wait_start = std::chrono::steady_clock::now(); WaitLoaderQueued()) {
+            NoteWait(wait_start);
+        }
         if (auto hit = search()) {
             return hit;
         }
+        if (auto hit = resolve_saved()) {
+            return hit;
+        }
+    }
+    if (!failed && (pending || !had_variants)) {
+        ScanAhead(look_ahead, key.hash);
     }
     if (pending) {
         const auto wait_start = std::chrono::steady_clock::now();
-        WaitPending(pending);
-        NoteWait(wait_start);
-        pending.reset();
+        if (!PendingKey::RunQueued(pending)) {
+            WaitPending(pending);
+            NoteWait(wait_start);
+        }
         if (auto hit = search()) {
             return hit;
         }
     }
-    return CompileCompute(request, key, had_variants);
+    return CompileCompute(request, key, had_variants, false);
 }
 
 std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const ComputeRequest& request,
                                                                      const ComputeKey& key,
-                                                                     bool had_variants) {
+                                                                     bool had_variants,
+                                                                     bool speculative) {
+    const u32 live = compiling_movie ? 0 : 1;
+    live_recipe_compiles += live;
+    SCOPE_EXIT { live_recipe_compiles -= live; };
     const auto start = std::chrono::steady_clock::now();
     CompileFailureNote failure{*this, LogBaseKey(key)};
     const u64 hashes[1]{request.program.hash};
@@ -1806,8 +2577,15 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const Compu
         failure.ir = std::move(translated.ir);
         return nullptr;
     }
+    NoteLibraryUse(request.program.hash, stage.record->id);
+    std::shared_ptr<PendingKey> waited_for;
     {
         std::scoped_lock lock{pipeline_mutex};
+        if (const auto it = pending_compute.find(key);
+            it != pending_compute.end() && it->second->saved_recipes.empty()) {
+            waited_for = it->second;
+            waited_for->published = true;
+        }
         auto& variants = compute[key];
         if (ShaderLog::Enabled()) {
             LogCompileDone(*pipeline, translated,
@@ -1816,15 +2594,21 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const Compu
                                .count(),
                            static_cast<u32>(variants.size()));
         }
+        if (speculative) {
+            pipeline->arrival = PipelineBase::Arrival::Prefetched;
+        }
         variants.push_back(pipeline);
+    }
+    if (waited_for) {
+        waited_for->NotifyPublished();
     }
     failure.armed = false;
     ++stat_compiled;
     if (had_variants) {
         ++stat_retranslated;
     }
-    NoteCompileTime("compute", request.program.hash, start, create_start - translate_start,
-                    create_end - create_start);
+    NoteCompileTime(speculative ? "compute prefetch" : "compute", request.program.hash, start,
+                    create_start - translate_start, create_end - create_start);
     if (DiskEnabled()) {
         PostShader(stage);
         Disk::ComputePipelineRecord record;
@@ -1842,18 +2626,42 @@ std::shared_ptr<ComputePipeline> PipelineCache::Impl::CompileCompute(const Compu
 }
 
 
-// ================================================================================================
-// public wrappers
-// ================================================================================================
+
+bool PipelineCache::RecordsPortableDiscovery() const {
+    return impl->discovery_recording.load(std::memory_order_acquire);
+}
 
 PipelineCache::PipelineCache(const Device& device, PipelineCacheOptions options)
     : impl{std::make_unique<Impl>(device, std::move(options))} {}
 
 PipelineCache::~PipelineCache() = default;
 
+bool PipelineCache::WouldWait(const GraphicsRequest& request) {
+    try {
+        return impl->WouldWait(request);
+    } catch (const UncapturedTextureQuery&) {
+        return false;
+    }
+}
+
+void PipelineCache::RequestGraphics(const GraphicsRequest& request, PipelineBatch& batch) {
+    u64 key_hash{};
+    try {
+        (void)impl->GetGraphics(request, nullptr, key_hash, {}, 0, &batch);
+    } catch (const UncapturedTextureQuery&) {
+    }
+}
+
+size_t PipelineCache::WaitForBatch(PipelineBatch& batch, std::chrono::nanoseconds limit) {
+    return impl->WaitForBatch(batch, limit);
+}
+
 void PipelineCache::PrefetchGraphics(const GraphicsRequest& request, u64 current_key) {
     u64 key_hash{};
-    (void)impl->GetGraphics(request, nullptr, key_hash, {}, current_key);
+    try {
+        (void)impl->GetGraphics(request, nullptr, key_hash, {}, current_key);
+    } catch (const UncapturedTextureQuery&) {
+    }
 }
 
 std::shared_ptr<GraphicsPipeline> PipelineCache::GetGraphics(const GraphicsRequest& request,
@@ -1866,9 +2674,14 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::GetGraphics(const GraphicsReque
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - begin)
                             .count();
-        if (ns > 200'000) { // lookups are a few µs; only compiles and cache loads count
+        if (ns > 200'000) {
             Common::FrameStats::AddStall(Common::FrameStats::Cause::PipelineCompile, static_cast<u64>(ns));
         }
+    }
+    if (result && request.guest_targets && !result->observed.load(std::memory_order_relaxed) &&
+        impl->discovery_recording.load(std::memory_order_acquire) && impl->DiskEnabled() &&
+        !result->observed.exchange(true, std::memory_order_relaxed)) {
+        impl->ObserveGraphics(request, *result);
     }
     if (ShaderLog::Enabled()) {
         impl->LogGraphicsUse(request, result.get(), key_hash, not_ready != nullptr && *not_ready);
@@ -1876,11 +2689,19 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::GetGraphics(const GraphicsReque
     return result;
 }
 
-std::shared_ptr<ComputePipeline> PipelineCache::GetCompute(const ComputeRequest& request,
-                                                           bool* not_ready) {
+bool PipelineCache::PrefetchCompute(const ComputeRequest& request, u64 skip_hash, bool movie) {
+    try {
+        return impl->GetCompute(request, nullptr, {}, skip_hash, movie) != nullptr;
+    } catch (const UncapturedTextureQuery&) {
+        return false;
+    }
+}
+
+std::shared_ptr<ComputePipeline> PipelineCache::GetCompute(
+    const ComputeRequest& request, bool* not_ready, const std::function<void(u64)>& look_ahead) {
     const auto begin = Common::FrameStats::Enabled() ? std::chrono::steady_clock::now()
                                                      : std::chrono::steady_clock::time_point{};
-    auto result = impl->GetCompute(request, not_ready);
+    auto result = impl->GetCompute(request, not_ready, look_ahead);
     if (Common::FrameStats::Enabled()) {
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - begin)
@@ -1888,6 +2709,11 @@ std::shared_ptr<ComputePipeline> PipelineCache::GetCompute(const ComputeRequest&
         if (ns > 200'000) {
             Common::FrameStats::AddStall(Common::FrameStats::Cause::PipelineCompile, static_cast<u64>(ns));
         }
+    }
+    if (result && !result->observed.load(std::memory_order_relaxed) &&
+        impl->discovery_recording.load(std::memory_order_acquire) && impl->DiskEnabled() &&
+        !result->observed.exchange(true, std::memory_order_relaxed)) {
+        impl->ObserveCompute(request, *result);
     }
     if (ShaderLog::Enabled()) {
         impl->LogComputeUse(request, result.get(), not_ready != nullptr && *not_ready);
@@ -1899,9 +2725,30 @@ void PipelineCache::LogComputeFallback(const ComputeRequest& request, std::strin
     impl->LogComputeFallback(request, reason);
 }
 
+void PipelineCache::PrepareCompute(const StageProgram& program,
+                                   const std::shared_ptr<const void>& owner, bool first) {
+    impl->NoteLoadedPrograms({&program, 1});
+    if (!impl->warm_workers || !impl->options.prefetch_graphics) {
+        return;
+    }
+    if (first || !impl->WarmComputePromptly(program, owner)) {
+        impl->warmup_inbox.EnqueueCompute(program, owner, first);
+        impl->QueueProgramWarmup();
+    }
+}
+
 void PipelineCache::PrepareProgram(const std::array<StageProgram, STAGE_COUNT>& stages,
                                    std::shared_ptr<const void> owner) {
+    impl->NoteLoadedPrograms(stages);
     impl->PrepareProgram(stages, std::move(owner));
+}
+
+void PipelineCache::OnPresent() {
+    impl->OnPresent();
+}
+
+void PipelineCache::NoteGraphicsUsed(GraphicsPipeline& pipeline) {
+    impl->NoteGraphicsUsed(pipeline);
 }
 
 bool PipelineCache::UsesGraphicsPipelineLibrary() const noexcept {
@@ -1912,8 +2759,9 @@ bool PipelineCache::SyncDiet() const noexcept {
     return impl->options.sync_diet;
 }
 
-VkRenderPass PipelineCache::GetRenderPass(const RenderPassKey& key) {
-    return impl->GetRenderPass(key);
+VkRenderPass PipelineCache::GetRenderPass(const RenderPassKey& key, bool read_only_depth,
+                                          u16 clear_mask) {
+    return impl->GetRenderPass(key, read_only_depth, clear_mask);
 }
 
 const Shader::Profile& PipelineCache::Profile() const noexcept {
@@ -1948,4 +2796,4 @@ void PipelineCache::CollectRows(std::vector<Row>& out) const {
     impl->CollectRows(out);
 }
 
-} // namespace Vulkan::Nvn
+}

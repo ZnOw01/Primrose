@@ -3,13 +3,13 @@
 
     <!-- General application strings -->
     <string name="app_name" translatable="false">Eglantine</string>
-    <string name="app_disclaimer">This software will run games for the Nintendo Switch game console. No game titles or keys are included.&lt;br /&gt;&lt;br /&gt;Before you begin, please locate your <![CDATA[<b> prod.keys </b>]]> file on your device storage.&lt;br /&gt;&lt;br /&gt;<![CDATA[<a href=\"https://git.eden-emu.dev/eden-emu/eden/src/branch/master/docs/user/QuickStart.md\">Learn more</a>]]></string>
+    <string name="app_disclaimer">This software will run games for the Nintendo Switch game console. No game titles or keys are included.&lt;br /&gt;&lt;br /&gt;Before you begin, please locate your <![CDATA[<b> prod.keys </b>]]> file on your device storage.&lt;br /&gt;&lt;br /&gt;<![CDATA[<a href=\"https://docs.eglantine-emu.org/user/QuickStart\">Learn more</a>]]></string>
     <string name="notice_notification_channel_name">Notices and errors</string>
     <string name="notice_notification_channel_id" translatable="false">noticesAndErrors</string>
     <string name="notice_notification_channel_description">Shows notifications when something goes wrong.</string>
     <string name="notification_permission_not_granted">Notification permission not granted!</string>
     <string name="app_notification_channel_name" translatable="false">Eglantine</string>
-    <string name="app_notification_channel_id" translatable="false">Eden</string>
+    <string name="app_notification_channel_id" translatable="false">Eglantine</string>
     <string name="app_notification_channel_description">Eglantine Switch emulator notifications</string>
     <string name="app_notification_running">Eglantine is Running</string>
     <string name="seconds">Seconds</string>
@@ -288,6 +288,7 @@
     <string name="cpu_info">CPU Information</string>
     <string name="gpu_information">GPU Information</string>
     <string name="vulkan_driver_version">Vulkan Driver Version</string>
+    <string name="vulkan_unavailable">Vulkan is not available on this device. Games cannot run without it.</string>
     <string name="error_getting_emulator_info">Error getting emulator info</string>
     <string name="memory_info">Memory Information</string>
     <string name="total_memory">Total Memory</string>
@@ -886,6 +887,28 @@
     <string name="copy_details">Copy details</string>
     <string name="add_ons">Add-ons</string>
     <string name="add_ons_description">Toggle mods, updates and DLC</string>
+    <string name="nup_tools">NUP tools</string>
+    <string name="nup_tools_description">Pack a dump, extract this archive or edit what the game list shows</string>
+    <string name="nup_extract">Extract to a folder</string>
+    <string name="nup_edit_metadata">Edit title and version</string>
+    <string name="nup_pack_dump">Pack a dump folder…</string>
+    <string name="nup_extracting">Extracting NUP…</string>
+    <string name="nup_packing">Packing NUP…</string>
+    <string name="nup_editing">Writing NUP metadata…</string>
+    <string name="nup_extracted">Dump extracted</string>
+    <string name="nup_packed">Archive written</string>
+    <string name="nup_edited">Metadata written</string>
+    <string name="nup_busy">Another NUP operation is still running</string>
+    <string name="nup_cancelled">Cancelled</string>
+    <string name="nup_failed">The operation failed</string>
+    <string name="nup_pack_exists">An archive with that name already exists next to the dump.</string>
+    <string name="nup_not_a_dump">That folder is not a loose dump this build can pack.</string>
+    <string name="nup_not_an_archive">That file is not a NUP archive this build can read.</string>
+    <string name="nup_unwritable_location">That location can\'t be written to directly. Move the files to internal storage or an SD card and try again.</string>
+    <string name="nup_stop_emulation">Stop emulation before changing a NUP archive.</string>
+    <string name="nup_title">Title</string>
+    <string name="nup_publisher">Publisher</string>
+    <string name="nup_version">Display version</string>
     <string name="playtime">Playtime:</string>
     <string name="reset_playtime">Clear Playtime</string>
     <string name="reset_playtime_description">Reset the current game\'s playtime back to 0 seconds</string>

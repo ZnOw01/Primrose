@@ -13,7 +13,6 @@
 namespace Vulkan::Nvn::GameDlss {
 namespace {
 
-// DLSS validates the render size against the mode's range: pick the mode for this ratio.
 sl::DLSSMode ModeFor(const Request& r) {
     if (r.dlaa) {
         return sl::DLSSMode::eDLAA;
@@ -21,6 +20,9 @@ sl::DLSSMode ModeFor(const Request& r) {
     const f32 ratio = static_cast<f32>(r.color.rect_width) / static_cast<f32>(r.output.rect_width);
     if (ratio >= 0.99f) {
         return sl::DLSSMode::eDLAA;
+    }
+    if (r.dynamic_resolution && ratio >= 0.5f) {
+        return sl::DLSSMode::eMaxQuality;
     }
     if (ratio >= 0.65f) {
         return sl::DLSSMode::eMaxQuality;
@@ -34,7 +36,6 @@ sl::DLSSMode ModeFor(const Request& r) {
     return sl::DLSSMode::eUltraPerformance;
 }
 
-// Same choice as the legacy path (vk_streamline_dlss.cpp): preset K unless EDEN_NX2_DLSS_PRESET.
 sl::DLSSPreset Preset() {
     const char* const value = std::getenv("EDEN_NX2_DLSS_PRESET");
     if (value && value[0] >= 'J' && value[0] <= 'M') {
@@ -87,7 +88,7 @@ PFun_slDLSSSetOptions* SetOptions() {
     return function;
 }
 
-} // Anonymous namespace
+}
 
 bool Available() {
     return Streamline::IsDlssAvailable();
@@ -118,7 +119,8 @@ bool Evaluate(VkCommandBuffer cmd, const Request& r) {
     options.performancePreset = preset;
     options.ultraPerformancePreset = preset;
     options.ultraQualityPreset = preset;
-    if (const sl::Result result = set_options(viewport, options); result != sl::Result::eOk) {
+    if (const sl::Result result = set_options(viewport, options);
+        result != sl::Result::eOk && result != sl::Result::eWarnOutOfVRAM) {
         LOG_ERROR(Render_Vulkan, "[nvn] Streamline rejected the DLSS options (result {})",
                   static_cast<int>(result));
         return false;
@@ -132,8 +134,6 @@ bool Evaluate(VkCommandBuffer cmd, const Request& r) {
         return false;
     }
 
-    // DLSS super resolution only reads the jitter, motion and depth conventions; the camera
-    // fields are for frame generation.
     sl::Constants constants{};
     constants.cameraViewToClip = Identity();
     constants.clipToCameraView = Identity();
@@ -171,7 +171,6 @@ bool Evaluate(VkCommandBuffer cmd, const Request& r) {
     const sl::Extent output_area = Extent(r.output);
     const sl::Extent exposure_area = Extent(r.exposure);
     const sl::Extent bias_area = Extent(r.bias);
-    // Local tags: everything stays put until the evaluation is recorded.
     constexpr auto Life = sl::ResourceLifecycle::eValidUntilEvaluate;
     sl::ResourceTag color_tag{&color, sl::kBufferTypeScalingInputColor, Life, &color_area};
     sl::ResourceTag depth_tag{&depth, sl::kBufferTypeDepth, Life, &depth_area};
@@ -190,7 +189,7 @@ bool Evaluate(VkCommandBuffer cmd, const Request& r) {
     }
     const sl::Result result = api.evaluate_feature(sl::kFeatureDLSS, *frame, inputs, count,
                                                    reinterpret_cast<sl::CommandBuffer*>(cmd));
-    if (result != sl::Result::eOk) {
+    if (result != sl::Result::eOk && result != sl::Result::eWarnOutOfVRAM) {
         LOG_ERROR(Render_Vulkan, "[nvn] NVIDIA DLSS evaluation failed (Streamline result {})",
                   static_cast<int>(result));
         return false;
@@ -204,4 +203,4 @@ void FreeViewport(u32 viewport) {
     }
 }
 
-} // namespace Vulkan::Nvn::GameDlss
+}

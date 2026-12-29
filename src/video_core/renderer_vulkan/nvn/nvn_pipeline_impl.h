@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-License-Identifier: GPL-3.0-or-later AND MIT
 
-// Private definition of PipelineCache::Impl, shared by nvn_pipeline_cache.cpp (lookups,
-// translation), nvn_pipeline_vk.cpp (render passes, layouts, VkPipeline assembly) and
-// nvn_pipeline_cache_disk.cpp (disk cache). Not a public header.
 
 #pragma once
 
@@ -20,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -30,14 +28,20 @@
 
 #include "common/cityhash.h"
 #include "common/diag_request.h"
+#include "common/frame_stats.h"
 #include "common/thread.h"
 #include "common/thread_worker.h"
 #include "shader_recompiler/backend/bindings.h"
 #include "video_core/native_tensor_programs.h"
 #include "video_core/pipeline_cache_files.h"
+#include "video_core/renderer_vulkan/nvn/nvn_compile_claims.h"
+#include "video_core/renderer_vulkan/nvn/nvn_input_use.h"
+#include "video_core/renderer_vulkan/nvn/nvn_pipeline_backlog.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_cache.h"
+#include "video_core/renderer_vulkan/nvn/nvn_discovery_writer.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_disk.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_state.h"
+#include "video_core/renderer_vulkan/nvn/nvn_program_warmup.h"
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/shader_log.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -47,21 +51,11 @@ constexpr size_t MAX_REASON_CHARS = 100;
 constexpr auto VK_CACHE_WRITE_INTERVAL = std::chrono::seconds(60);
 constexpr u32 VK_CACHE_VERSION = VideoCommon::NVN_DRIVER_CACHE_VERSION;
 constexpr auto VK_CACHE_MAGIC = VideoCommon::NVN_DRIVER_CACHE_MAGIC;
-/// Cache files kept per directory, one per translation key (see Disk::FileNameForKey).
 constexpr size_t MAX_CACHE_FILES = 6;
-/// Shader sets of the disk cache whose library parts are compiled in the background after the
-/// preload (GPL path): the newest ones, so a long-lived cache file cannot queue minutes of work.
 constexpr size_t MAX_WARMED_SHADER_SETS = 1024;
 constexpr const char* VK_CACHE_FILE_NAME = VideoCommon::NVN_DRIVER_CACHE_FILE_NAME.data();
 
-/// Graphics stages in pipeline order as NVNshaderStage indices (task, mesh, VS, TCS, TES, GS,
-/// FS): the order BuildDescriptorLayout and the shared Bindings are fed in.
 constexpr std::array<u32, 7> PIPELINE_ORDER{6, 7, 0, 3, 4, 2, 1};
-constexpr u32 STAGE_VERTEX = 0;
-constexpr u32 STAGE_FRAGMENT = 1;
-constexpr u32 STAGE_GEOMETRY = 2;
-constexpr u32 STAGE_TESS_CONTROL = 3;
-constexpr u32 STAGE_TESS_EVAL = 4;
 
 constexpr u32 ENV_LOCAL_MEMORY = 1;
 constexpr u32 ENV_SHARED_MEMORY = 2;
@@ -110,7 +104,6 @@ inline std::string_view StageNameOf(u32 nvn_stage) {
     return VC::StageName(static_cast<VC::ShaderStage>(nvn_stage));
 }
 
-// --- keys -------------------------------------------------------------------------------------
 
 static_assert(sizeof(RenderPassKey) == 10 * sizeof(u32), "RenderPassKey must have no padding");
 static_assert(sizeof(GraphicsFixedState) ==
@@ -190,18 +183,67 @@ struct LoweredEntry {
     std::shared_ptr<const std::vector<u32>> c1;
 };
 
-/// A translated stage, fresh from translation or loaded from disk.
 struct StageArtifact {
     std::shared_ptr<const Disk::ShaderRecord> record;
     std::shared_ptr<const std::vector<u32>> constants;
+    u32 types_read{~0U};
+    InputUse input_use;
 };
 
 struct PendingKey {
-    // Set before publishing the key under pipeline_mutex.
+    using Build = std::function<void(const std::shared_ptr<PendingKey>&)>;
+
+    static bool RunQueued(const std::shared_ptr<PendingKey>& key) {
+        Build build;
+        {
+            std::scoped_lock lock{key->mutex};
+            build.swap(key->queued);
+        }
+        if (!build) {
+            return false;
+        }
+        build(key);
+        return true;
+    }
+
+    void WaitUntilUsable() {
+        std::unique_lock lock{mutex};
+        cv.wait(lock, [this] { return Usable(); });
+    }
+
+    [[nodiscard]] bool WaitUntilUsable(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock lock{mutex};
+        return cv.wait_until(lock, deadline, [this] { return Usable(); });
+    }
+
+    [[nodiscard]] bool Usable() const {
+        return outstanding.load() == 0 || published.load();
+    }
+
+    void NotifyPublished() {
+        {
+            std::scoped_lock lock{mutex};
+        }
+        cv.notify_all();
+    }
+
+    struct SavedRecipe {
+        std::vector<TextureQuery> queries;
+        Build build;
+        std::once_flag once;
+        std::atomic_flag claimed{};
+    };
+
     bool speculative{};
     std::mutex mutex;
     std::condition_variable cv;
+    Build queued;
+    std::atomic<u64> urgency{0};
+    std::atomic_bool linked_by_draw{false};
+    std::atomic_bool link_wait_expired{false};
+    std::atomic_bool published{false};
     std::atomic<int> outstanding{0};
+    std::vector<std::shared_ptr<SavedRecipe>> saved_recipes;
 };
 
 inline VC::NvnShaderPools& ThreadPools() {
@@ -209,8 +251,6 @@ inline VC::NvnShaderPools& ThreadPools() {
     return pools;
 }
 
-/// Single background thread that owns the file appends. Jobs are held back until the loader
-/// has validated and prepared the file.
 class DiskWriter {
 public:
     enum class State { Pending, Ready, Disabled };
@@ -302,7 +342,7 @@ private:
     std::thread thread;
 };
 
-} // namespace Vulkan::Nvn::Detail
+}
 
 namespace Vulkan::Nvn {
 namespace ShaderLog = VideoCommon::ShaderLog;
@@ -312,42 +352,37 @@ struct PipelineCache::Impl {
     Impl(const Device& device_, PipelineCacheOptions options_);
     ~Impl();
 
-    // --- API ----------------------------------------------------------------------------------
-    /// `key_hash` receives the `GraphicsKey::hash` of the request (for the shader log hook).
     std::shared_ptr<GraphicsPipeline> GetGraphics(const GraphicsRequest& request, bool* not_ready,
                                                   u64& key_hash,
                                                   const std::function<void(u64)>& look_ahead = {},
-                                                  std::optional<u64> prefetch_skip = {});
-    std::shared_ptr<ComputePipeline> GetCompute(const ComputeRequest& request, bool* not_ready);
-    VkRenderPass GetRenderPass(const RenderPassKey& key);
+                                                  std::optional<u64> prefetch_skip = {},
+                                                  PipelineBatch* batch = nullptr);
+    std::shared_ptr<ComputePipeline> GetCompute(const ComputeRequest& request, bool* not_ready,
+                                                const std::function<void(u64)>& look_ahead = {},
+                                                std::optional<u64> prefetch_skip = {},
+                                                bool movie = false);
+    VkRenderPass GetRenderPass(const RenderPassKey& key, bool read_only_depth = false,
+                               u16 clear_mask = 0);
     void Flush();
     void ClearShaders();
     PipelineCacheStats Stats() const;
     void CollectRows(std::vector<Row>& out) const;
 
-    // --- diagnostics --------------------------------------------------------------------------
-    /// Counts `reason`; true the first time it is seen.
     bool NoteRow(const std::string& reason);
-    /// Counts `reason` and logs it once.
     void NoteIssue(const std::string& reason);
     void Reject(u64 stage_hash, u32 nvn_stage, std::string_view phase, std::string_view message);
     bool AnyStageRejected(std::span<const u64> hashes);
-    /// Counts as `LogCounts`, but only when a count changed since the last line.
     void LogCountsIfChanged() const;
-    /// Counts a finished run-time compile (`start` to now, of which `translate` was spent in the
-    /// shader translation and `create` in vkCreate*Pipelines) and logs one
-    /// `[nvn] pipeline compile` line for it (a warning when it took more than 50 ms).
     void NoteCompileTime(std::string_view kind, u64 hash,
                          std::chrono::steady_clock::time_point start,
                          std::chrono::steady_clock::duration translate,
                          std::chrono::steady_clock::duration create);
     void LogCounts() const;
 
-    // --- translation --------------------------------------------------------------------------
     struct TranslateInput {
-        bool speculative{};
+        enum class Purpose { Demand, Prefetch, ProgramHint };
+        Purpose purpose{Purpose::Demand};
         std::array<const StageProgram*, STAGE_COUNT> programs{};
-        /// Graphics: everything the translation reads of the draw's state; null for compute.
         const TranslationState* translation{};
         const TextureOracle* oracle{};
         const VC::NvnEnvironmentOptions* environment{};
@@ -356,61 +391,60 @@ struct PipelineCache::Impl {
     struct TranslateOutput {
         std::array<StageArtifact, STAGE_COUNT> stages;
         VC::ComputeDriverLayout compute_layout;
-        /// Shader log only (filled while `ShaderLog::Enabled()`): IR text and constant buffer
-        /// use of the stages translated so far, also when a later stage failed.
         std::array<std::string, STAGE_COUNT> ir;
         std::array<std::array<u32, LOG_MAX_CBUFS>, STAGE_COUNT> cbuf_used{};
         u32 cbuf_known{};
     };
-    LoweredEntry GetLowered(const StageProgram& program, u32 nvn_stage);
+    LoweredEntry GetLowered(const StageProgram& program, u32 nvn_stage, bool background = false);
+    LoweredEntry LowerProgram(const StageProgram& program, u32 nvn_stage);
     bool Translate(const TranslateInput& in, TranslateOutput& out);
+    struct StageOutputs;
+    struct CachedStage;
     Shader::RuntimeInfo MakeRuntimeInfo(u32 nvn_stage, const Shader::IR::Program& program,
-                                        const Shader::IR::Program* previous,
-                                        const TranslationState* translation, bool has_geometry);
+                                        const StageOutputs& previous,
+                                        const TranslationState* translation, bool has_geometry,
+                                        const VC::TessellationMode* tessellation, bool has_task);
 
-    // --- Vulkan objects -----------------------------------------------------------------------
-    struct LayoutObjects {
-        vk::DescriptorSetLayout set_layout;
-        /// Set BINDLESS_SET when a stage samples through the table (nvn_bindless.h).
-        vk::DescriptorSetLayout bindless_layout;
-        vk::PipelineLayout layout;
-        bool push_descriptors{};
-        u32 push_constant_size{};
-    };
     bool CanUsePush(u32 descriptor_count) const;
-    /// `push_stages`: the stages of the push-constant range (PipelineBase::push_constant_stages).
-    LayoutObjects CreateLayoutObjects(const VC::DescriptorLayout& descriptors, bool is_compute,
-                                      VkShaderStageFlags push_stages);
+    std::shared_ptr<const SharedPipelineLayout> CreateLayoutObjects(
+        const VC::DescriptorLayout& descriptors, bool is_compute, VkShaderStageFlags push_stages);
     VC::DescriptorLayout MergeLayouts(std::span<const StageArtifact* const> stages);
     struct ShaderSet;
-    /// Without `gpl_set` the pipeline is compiled whole from modules made for the call. With it
-    /// (GPL path) the set's modules are used and the pipeline is fast-linked from library parts
-    /// (`fast_linked`), or compiled whole when the parts cannot express it. With `warm_parts` (GPL
-    /// path, preload) only the parts are compiled and cached: the linked pipeline is returned for
-    /// the caller to drop, nothing is counted, and a pipeline the parts cannot express gives null.
+    enum class Assembly { Live, Preload, WarmParts, LinkReady, ProbeReady };
+    struct ReadyLink {
+        bool probe{};
+        bool parts_ready{};
+        bool waited{};
+        u32 missing_parts{};
+        std::string_view state{"new"};
+        std::string_view miss{"ready"};
+    };
     std::shared_ptr<GraphicsPipeline> AssembleGraphics(
         const GraphicsFixedState& state, const RenderPassKey& targets,
         const std::array<const StageArtifact*, GRAPHICS_STAGE_COUNT>& stages,
-        const std::shared_ptr<ShaderSet>& gpl_set = {}, bool warm_parts = false);
+        const std::shared_ptr<ShaderSet>& gpl_set = {}, Assembly mode = Assembly::Live,
+        u32* missing_parts = nullptr);
     std::shared_ptr<ComputePipeline> AssembleCompute(const StageArtifact& stage,
-                                                     const VC::ComputeDriverLayout& layout);
+                                                     const VC::ComputeDriverLayout& layout,
+                                                     bool wait_for_other = true);
     void FillStages(PipelineBase& pipeline, std::span<const StageArtifact* const> stages);
 
-    // --- VK_EXT_graphics_pipeline_library path (nvn_pipeline_gpl.cpp) -------------------------
-    /// The translated stages of one TranslationKey for one set of texture answers, and the
-    /// Vulkan objects its shader library parts are compiled from (made by the first pipeline
-    /// that links from it). Every pipeline built from these stages shares the set; its address
-    /// stands for the pipeline layout in the library keys (GraphicsPipelineLibraryCache), so a
-    /// set lives as long as the cache.
+    struct SharedModule {
+        std::shared_ptr<const Disk::ShaderRecord> source;
+        std::once_flag created;
+        vk::ShaderModule module;
+    };
     struct ShaderSet {
         TranslateOutput translated;
-        std::once_flag created; ///< `modules` and `layout` exist once it is set
-        std::array<vk::ShaderModule, GRAPHICS_STAGE_COUNT> modules; ///< by NVNshaderStage
-        LayoutObjects layout; ///< the layout the shader parts are compiled with
-        /// True when `oracle` still answers every texture query of the stages as it did.
+        std::once_flag created;
+        std::atomic_bool objects_ready{false};
+        std::array<std::shared_ptr<SharedModule>, GRAPHICS_STAGE_COUNT> modules;
+        std::shared_ptr<const SharedPipelineLayout> layout;
+        std::vector<TranslationState> states;
+        [[nodiscard]] TranslationReads Reads() const;
+        [[nodiscard]] bool StateMatches(const TranslationState& current) const;
         [[nodiscard]] bool QueriesMatch(const TextureOracle& oracle) const;
     };
-    /// What the translation of a graphics pipeline depends on, besides the texture answers.
     struct TranslationKey {
         std::array<u64, GRAPHICS_STAGE_COUNT> hashes{};
         TranslationState state{};
@@ -419,7 +453,6 @@ struct PipelineCache::Impl {
         void Finalize() {
             u64 h =
                 Common::CityHash64(reinterpret_cast<const char*>(hashes.data()), sizeof(hashes));
-            h = Common::CityHash64WithSeed(reinterpret_cast<const char*>(&state), sizeof(state), h);
             if (try_switch_hash != 0) {
                 h = Common::CityHash64WithSeed(reinterpret_cast<const char*>(&try_switch_hash),
                                                sizeof(try_switch_hash), h);
@@ -435,40 +468,39 @@ struct PipelineCache::Impl {
     struct TranslationKeyEqual {
         bool operator()(const TranslationKey& a, const TranslationKey& b) const noexcept {
             return a.hash == b.hash && a.hashes == b.hashes &&
-                   a.try_switch_hash == b.try_switch_hash &&
+                   a.try_switch_hash == b.try_switch_hash;
+        }
+    };
+    struct TranslationFlightEqual {
+        bool operator()(const TranslationKey& a, const TranslationKey& b) const noexcept {
+            return TranslationKeyEqual{}(a, b) &&
                    std::memcmp(&a.state, &b.state, sizeof(TranslationState)) == 0;
         }
     };
     [[nodiscard]] bool GplEnabled() const noexcept {
         return library_cache != nullptr;
     }
-    /// The set of `key` whose texture answers `oracle` still gives, or null.
+    [[nodiscard]] bool LinkPreload() const noexcept {
+        return GplEnabled() && !has_driver_blob && options.gpl_optimize_after_presents != 0;
+    }
+    std::shared_ptr<ShaderSet> SavedShaderSet(
+        const TranslationKey& key, const std::array<StageArtifact, GRAPHICS_STAGE_COUNT>& artifacts);
     std::shared_ptr<ShaderSet> FindShaderSet(const TranslationKey& key,
                                              const TextureOracle& oracle);
+    void NoteShaderSetMiss(const TranslationKey& key);
     std::shared_ptr<ShaderSet> AddShaderSet(const TranslationKey& key, TranslateOutput translated);
-    /// The set of `key` made of exactly these stage artifacts (same shader record ids), or null.
     std::shared_ptr<ShaderSet> FindShaderSetOf(
         const TranslationKey& key, const std::array<StageArtifact, GRAPHICS_STAGE_COUNT>& stages);
-    /// GPL preload: queues, on the preload workers (background), the compile of the library parts
-    /// of the newest shader sets the loaded records stand for (MAX_WARMED_SHADER_SETS), so the
-    /// first run-time pipeline of a known shader set links instead of compiling its shaders. The
-    /// loading screen and `Flush` of the loader do not wait for it.
     void QueueWarmShaderParts(
         const std::vector<Disk::GraphicsPipelineRecord>& records,
         const std::unordered_map<Disk::ContentId, StageArtifact, Disk::ContentIdHash>& shaders);
     void WarmShaderParts(const Disk::GraphicsPipelineRecord& record,
                          const std::array<StageArtifact, GRAPHICS_STAGE_COUNT>& artifacts,
                          const TranslationKey& key);
-    /// One translation of a TranslationKey in progress at a time: pipelines that share a key (their
-    /// states differ only outside what the translation reads) are compiled on several workers at
-    /// once, and the later ones wait for the first instead of translating the stages again and
-    /// compiling the shader parts of a second set. Guarded by translation_mutex.
     struct TranslationFlight {
         std::mutex mutex;
         u32 users{};
     };
-    /// Held while a thread translates the stages of `key`: a second thread asking for the same
-    /// key blocks in the constructor until the first is done, then looks the set up again.
     class TranslationHold {
     public:
         TranslationHold(Impl& impl, const TranslationKey& key);
@@ -482,40 +514,72 @@ struct PipelineCache::Impl {
         std::shared_ptr<TranslationFlight> flight;
         std::unique_lock<std::mutex> lock;
     };
-    /// Creates the set's shader modules and library layout once. Throws vk::Exception when the
-    /// driver fails (the next pipeline of the set tries again).
-    void CreateShaderSetObjects(ShaderSet& set, const VC::DescriptorLayout& descriptors,
-                                VkShaderStageFlags push_stages);
-    /// Queues the whole compile of a fast-linked pipeline on the optimize workers; the result is
-    /// published in `GraphicsPipeline::optimized_handle`.
+    void CreateShaderSetObjects(ShaderSet& set,
+                                const std::shared_ptr<const SharedPipelineLayout>& layout);
     void QueueOptimize(std::shared_ptr<GraphicsPipeline> pipeline, std::shared_ptr<ShaderSet> set,
                        const GraphicsFixedState& state, const RenderPassKey& targets);
+    void DeferOptimize(std::shared_ptr<GraphicsPipeline> pipeline, std::shared_ptr<ShaderSet> set,
+                       const GraphicsFixedState& state, const RenderPassKey& targets);
+    void ObserveProgram(const GraphicsRequest& request);
+    [[nodiscard]] bool WarmupMustYield() const;
+    [[nodiscard]] size_t WarmWorkerLimit() const;
+    [[nodiscard]] bool DrawPipelinesMissing() const;
+    [[nodiscard]] bool MayOptimize(std::chrono::steady_clock::time_point requested) const;
+    void WarmCompute(const ProgramWarmup::ComputeWork& work);
+    [[nodiscard]] std::optional<Disk::ContentId> CompileComputeAhead(const StageProgram& program);
+    void StartLibraryPrograms();
+    void ReadLibraryPrograms();
+    void CompileLibraryPrograms(size_t index);
+    void CompileLibraryProgram(const VideoCommon::ShaderWarm::LibraryProgram& program);
+    [[nodiscard]] bool LibraryWorkWaits() const;
+    [[nodiscard]] bool LargeLibraryProgramWaits() const;
+    [[nodiscard]] bool LibraryWorkReady() const;
+    [[nodiscard]] bool MayCompileLibraryProgram(size_t index) const;
+    void CheckLibraryMemory();
+    void LogDriverCacheSize(std::string_view moment);
+    void NoteLibraryUse(u64 hash, const Disk::ContentId& shader);
+    void NoteSlowCompute(u64 hash, std::chrono::steady_clock::time_point began,
+                         std::optional<std::chrono::steady_clock::time_point> created);
+    void ReportLibraryPrograms() const;
+    [[nodiscard]] bool MayWarmPrograms() const;
+    [[nodiscard]] bool WarmComputePromptly(const StageProgram& program,
+                                           const std::shared_ptr<const void>& owner);
+    void QueueProgramWarmup();
+    bool WarmProgram(const ProgramWarmup::Work& work, bool may_correct = true);
+    void NoteGraphicsUsed(GraphicsPipeline& pipeline);
+    void OnPresent();
     void PrepareProgram(const std::array<StageProgram, STAGE_COUNT>& stages,
                         std::shared_ptr<const void> owner);
 
-    // --- compile paths ------------------------------------------------------------------------
-    /// EDEN_NX2_NVN_CACHE_LOG: why a pipeline is compiled at run time.
     void LogRuntimeCompile(const GraphicsKey& key, bool had_variants);
     std::shared_ptr<GraphicsPipeline> CompileGraphics(const GraphicsRequest& request,
                                                       const GraphicsKey& key, bool had_variants,
-                                                      bool speculative = false);
+                                                      bool speculative = false,
+                                                      ReadyLink* ready = nullptr);
+    std::shared_ptr<GraphicsPipeline> LinkIfReady(const GraphicsRequest& request,
+                                                  const GraphicsKey& key, bool had_variants,
+                                                  const std::shared_ptr<PendingKey>& pending,
+                                                  ReadyLink& attempt);
+    [[nodiscard]] bool HasGraphics(const GraphicsKey& key, const TextureOracle& oracle);
+    [[nodiscard]] bool WouldWait(const GraphicsRequest& source);
+    void Hurry(const std::shared_ptr<PendingKey>& pending, u64 urgency);
+    bool RunMostUrgent();
+    [[nodiscard]] size_t WaitForBatch(PipelineBatch& batch, std::chrono::nanoseconds limit);
     std::shared_ptr<ComputePipeline> CompileCompute(const ComputeRequest& request,
-                                                    const ComputeKey& key, bool had_variants);
+                                                    const ComputeKey& key, bool had_variants,
+                                                    bool speculative = false);
 
-    // --- asynchronous compiles (PipelineCacheOptions::async_compile) ---------------------------
-    /// Deep copies of the program bytes of a request, owned by the job.
     struct OwnedProgram {
         std::vector<u8> control;
         std::vector<u8> code;
     };
     struct AsyncGraphicsJob {
-        GraphicsRequest request; ///< points into `programs` and `oracle`
+        GraphicsRequest request;
         std::array<OwnedProgram, GRAPHICS_STAGE_COUNT> programs;
         std::unique_ptr<TextureOracle> oracle;
         GraphicsKey key;
         bool had_variants{};
         bool speculative{};
-        std::shared_ptr<PendingKey> pending;
     };
     struct AsyncComputeJob {
         ComputeRequest request;
@@ -523,48 +587,82 @@ struct PipelineCache::Impl {
         std::unique_ptr<TextureOracle> oracle;
         ComputeKey key;
         bool had_variants{};
-        std::shared_ptr<PendingKey> pending;
+        bool speculative{};
     };
     [[nodiscard]] bool AsyncEnabled(const bool* not_ready) const noexcept {
         return options.async_compile && not_ready != nullptr && async_workers != nullptr;
     }
-    /// Counts a "not ready" answer and logs the first few with the program hashes.
-    void NoteNotReady(std::string_view what, std::span<const u64> hashes);
-    void RunAsyncGraphics(AsyncGraphicsJob& job);
-    void RunAsyncCompute(AsyncComputeJob& job);
-    /// Drops one claim on `pending` (and the map entry when it was the last), wakes waiters.
+    [[nodiscard]] bool PrefetchReady() const noexcept;
+    [[nodiscard]] bool CanPrefetch();
+    void ScanAhead(const std::function<void(u64)>& look_ahead, u64 key_hash, bool miss = true);
+    void NoteNotReady(std::string_view what, std::span<const u64> hashes, u64 key_hash = 0,
+                      const ReadyLink* attempt = nullptr);
+    void QueueAsync(const std::shared_ptr<PendingKey>& key, PendingKey::Build build);
+    void RunAsyncGraphics(AsyncGraphicsJob& job, const std::shared_ptr<PendingKey>& key);
+    void RunAsyncCompute(AsyncComputeJob& job, const std::shared_ptr<PendingKey>& key);
     template <typename Map, typename Key>
-    void ReleasePending(Map& map, const Key& key, const std::shared_ptr<PendingKey>& pending);
+    void ReleasePending(Map& map, const Key& key, const std::shared_ptr<PendingKey>& pending) {
+        {
+            std::scoped_lock lock{pipeline_mutex};
+            if (--pending->outstanding == 0) {
+                const auto it = map.find(key);
+                if (it != map.end() && it->second == pending) {
+                    map.erase(it);
+                }
+            }
+        }
+        {
+            std::scoped_lock lock{pending->mutex};
+        }
+        pending->cv.notify_all();
+    }
     void AsyncQueued();
     void AsyncDone();
 
-    // --- shader log (nvn_pipeline_log.cpp; every entry is a no-op unless ShaderLog::Enabled()) --
-    /// What a failed compile of a key left for the log (the reason and the IR of the stages that
-    /// were translated). Written by the compiling thread, read by the replay's first-use hook.
     struct CompileFailure {
         std::string reason;
         std::array<std::string, STAGE_COUNT> ir;
     };
-    /// Called when CompileGraphics/CompileCompute produced no pipeline.
     void LogCompileFailed(u64 key_hash, std::array<std::string, STAGE_COUNT>&& ir);
-    /// Called with the assembled pipeline before it is published (under `pipeline_mutex`):
-    /// attaches what the log keeps. `variant` = number of pipelines the key already has.
     void LogCompileDone(PipelineBase& pipeline, TranslateOutput& translated, double compile_ms,
                         u32 variant);
-    /// First-use hooks of the lookups (public wrappers); `result` null = no pipeline.
     void LogGraphicsUse(const GraphicsRequest& request, GraphicsPipeline* result, u64 key_hash,
                         bool not_ready);
     void LogComputeUse(const ComputeRequest& request, ComputePipeline* result, bool not_ready);
     void LogComputeFallback(const ComputeRequest& request, std::string_view reason);
-    /// The reason a stage in `hashes` was rejected ("" when none was).
     [[nodiscard]] std::string RejectedReason(std::span<const u64> hashes);
 
-    // --- disk ---------------------------------------------------------------------------------
     [[nodiscard]] bool DiskEnabled() const noexcept {
         return !options.directory.empty() &&
                try_generation_at_init == Common::DiagRequest::TrySwitchGeneration();
     }
     void PostShader(const StageArtifact& artifact);
+    void SetGraphicsKeyState(GraphicsRequest& request);
+    void ObserveGraphics(const GraphicsRequest& request, const GraphicsPipeline& pipeline);
+    void ObserveCompute(const ComputeRequest& request, const ComputePipeline& pipeline);
+    void PostDiscovery(Discovery::Inputs inputs);
+    std::vector<Discovery::Inputs> ReadObservedInputs(bool can_record);
+    void PrepareObservedInputs(std::span<Discovery::Inputs> observations, std::stop_token stop);
+    template <typename Key>
+    void BuildObserved(const Key& key, const Discovery::Inputs& observation);
+    std::condition_variable_any portable_cv;
+    size_t portable_pending{};
+    void NoteLoadedPrograms(std::span<const StageProgram> stages);
+    std::vector<u64> loaded_programs;
+    std::atomic<bool> loaded_recipes_done{};
+    Discovery::RotatingWriter discovery_primary;
+    Discovery::RotatingWriter discovery_appender{Discovery::MAX_RECORDS / 2,
+                                                Discovery::MAX_FILE_BYTES / 2};
+    Discovery::RetryQueue discovery_retry;
+    std::atomic<bool> discovery_recording{};
+    std::atomic<u32> live_recipe_compiles{};
+    std::mutex discovery_file_mutex;
+    bool discovery_primary_ready{};
+    bool discovery_overflow_ready{};
+    std::atomic<size_t> discovery_queued_bytes{};
+    std::atomic<u64> discovery_queue_dropped{};
+    u64 discovery_write_dropped{};
+    u64 discovery_retry_failures{};
     void PostGraphicsRecord(const Disk::GraphicsPipelineRecord& record);
     void PostComputeRecord(const Disk::ComputePipelineRecord& record);
     void PostBytes(std::vector<u8> bytes);
@@ -572,40 +670,44 @@ struct PipelineCache::Impl {
     void WriteVkCache();
     std::vector<u8> ReadVkCacheBlob() const;
     void RunLoader(std::stop_token stop);
-    /// Counts one handled cached record and reports Build done / total (rate limited, always on
-    /// the last one).
     void NotePreloadStep();
+    template <typename Map, typename Key>
+    void QueueSavedRecipe(Map& pending, const Key& key,
+                          std::shared_ptr<PendingKey::SavedRecipe> saved, bool portable = false);
+    bool RunSavedRecipe(PendingKey::SavedRecipe& saved, const std::shared_ptr<PendingKey>& pending);
     void PreloadGraphics(
         const Disk::GraphicsPipelineRecord& record,
         const std::unordered_map<Disk::ContentId, StageArtifact, Disk::ContentIdHash>& shaders);
     void PreloadCompute(
         const Disk::ComputePipelineRecord& record,
         const std::unordered_map<Disk::ContentId, StageArtifact, Disk::ContentIdHash>& shaders);
+    void BuildSavedGraphics(const GraphicsKey& key,
+                            const std::array<StageArtifact, GRAPHICS_STAGE_COUNT>& artifacts,
+                            bool persist_derived);
+    void BuildSavedCompute(const ComputeKey& key, const StageArtifact& artifact,
+                           const VC::ComputeDriverLayout& layout, bool persist_derived);
     void WaitPending(const std::shared_ptr<PendingKey>& pending);
-    /// Blocks while the loader is still registering the cached pipelines as pending (false
-    /// without waiting when it is done or there is no loader): a draw that misses before that
-    /// would compile a pipeline the preload is about to deliver.
+    std::shared_ptr<PendingKey::SavedRecipe> MatchSavedRecipe(
+        std::shared_ptr<PendingKey>& pending, const TextureOracle& oracle);
+    bool PrefetchSavedRecipe(std::shared_ptr<PendingKey> pending, const TextureOracle& oracle);
     bool WaitLoaderQueued();
-    /// Adds a synchronous wait on the preload (loader queue or pending key) to the statistics.
     void NoteWait(std::chrono::steady_clock::time_point start);
 
-    // --- state --------------------------------------------------------------------------------
     const Device& device;
     PipelineCacheOptions options;
     u64 try_generation_at_init{};
     Shader::Profile profile;
-    /// Decided once from the device (and PipelineCacheOptions); part of every key form and of
-    /// the disk header's profile hash.
     VertexInputMode vertex_input_mode{VertexInputMode::Static};
+    bool feed_missing_inputs{};
+    DynamicStateCaps dynamic_caps{};
     bool must_emulate_scaled_formats{};
-    /// How the title's compute programs lower their matrix multiplies (decided once, part of the
-    /// translation key).
     VideoCommon::NativeTensorLowering tensor_lowering{VideoCommon::NativeTensorLowering::None};
     Shader::HostTranslateInfo host_info;
     Disk::Header disk_header;
     std::filesystem::path disk_path;
     std::filesystem::path vk_cache_path;
     vk::PipelineCache vk_cache;
+    bool has_driver_blob{};
     std::atomic<u64> shader_generation{};
 
     std::atomic<u64> stat_loaded{};
@@ -623,27 +725,64 @@ struct PipelineCache::Impl {
     std::atomic<u64> stat_wait_count{};
     std::atomic<u64> stat_wait_ns{};
     std::atomic<u64> stat_wait_max_ns{};
-    std::atomic<u64> stat_compile_ns{};   ///< sum of the wall time of every run-time compile
-    std::atomic<u64> stat_translate_ns{}; ///< ... of which in translation
-    std::atomic<u64> stat_create_ns{};    ///< ... of which creating the Vulkan pipeline
+    std::atomic<u64> stat_compile_ns{};
+    std::atomic<u64> stat_translate_ns{};
+    std::atomic<u64> stat_create_ns{};
     std::atomic<u64> stat_compile_max_ns{};
-    std::atomic<u64> stat_async_peak{};        ///< most compile jobs queued or running at once
-    std::atomic<u64> stat_async_first_ticks{}; ///< steady_clock ticks of the first queued job
-    std::atomic<u64> stat_async_last_ticks{};  ///< ... and of the latest finished job
+    std::atomic<u64> stat_async_peak{};
+    std::atomic<u64> stat_async_first_ticks{};
+    std::atomic<u64> stat_async_last_ticks{};
     size_t async_worker_count{};
+    std::atomic_bool whole_reach{false};
+    std::atomic_bool scan_whole{true};
+    std::atomic<u64> stat_whole_scans{};
+    std::atomic<u64> stat_whole_scan_draws{};
+    std::atomic<u64> stat_whole_scan_ns{};
+    std::atomic<u64> stat_whole_scan_max_ns{};
+    std::atomic<u64> stat_whole_scan_cut{};
+    std::atomic<u64> stat_optimize_delay_max_ns{};
+    size_t optimizing{};
+    std::chrono::steady_clock::time_point optimize_resume{};
 
     mutable std::mutex rows_mutex;
     std::map<std::string, u64> rows;
     std::set<std::string> logged;
 
     std::mutex reject_mutex;
-    std::unordered_map<u64, std::string> rejected_stages; ///< stage hash -> row reason
+    std::unordered_map<u64, std::string> rejected_stages;
 
     mutable std::mutex lowered_mutex;
-    std::unordered_map<u64, LoweredEntry> lowered;
+    struct Lowering {
+        std::once_flag once;
+        LoweredEntry result;
+        static constexpr size_t MAX_EMITTED = 4;
+        std::vector<std::shared_ptr<const CachedStage>> emitted;
+    };
+    std::unordered_map<u64, std::shared_ptr<Lowering>> lowered;
+    size_t preparation_stages{};
+    size_t preparation_bytes{};
 
     std::mutex render_pass_mutex;
     std::unordered_map<RenderPassKey, vk::RenderPass, RenderPassKeyHash> render_passes;
+    std::unordered_map<RenderPassKey, vk::RenderPass, RenderPassKeyHash> read_only_depth_passes;
+    struct ClearRenderPassKey {
+        RenderPassKey key{};
+        u16 clear_mask{};
+        bool read_only_depth{};
+        [[nodiscard]] bool operator==(const ClearRenderPassKey&) const = default;
+    };
+    struct ClearRenderPassKeyHash {
+        size_t operator()(const ClearRenderPassKey& k) const noexcept {
+            const u64 h = RenderPassKeyHash{}(k.key);
+            const u64 extra = (static_cast<u64>(k.clear_mask) << 1) | (k.read_only_depth ? 1u : 0u);
+            return static_cast<size_t>(h ^ (extra * 0x9E3779B97F4A7C15ULL));
+        }
+    };
+    std::unordered_map<ClearRenderPassKey, vk::RenderPass, ClearRenderPassKeyHash>
+        clear_render_passes;
+
+    std::mutex layout_cache_mutex;
+    std::map<std::vector<u32>, std::shared_ptr<const SharedPipelineLayout>> layout_cache;
 
     mutable std::mutex pipeline_mutex;
     std::unordered_map<GraphicsKey, std::vector<std::shared_ptr<GraphicsPipeline>>, GraphicsKeyHash,
@@ -654,25 +793,22 @@ struct PipelineCache::Impl {
     std::unordered_map<GraphicsKey, std::shared_ptr<PendingKey>, GraphicsKeyHash, GraphicsKeyEqual>
         pending_graphics;
     std::unordered_map<ComputeKey, std::shared_ptr<PendingKey>, ComputeKeyHash> pending_compute;
-    /// Keys whose asynchronous compile produced no pipeline (guarded by pipeline_mutex).
     std::unordered_set<GraphicsKey, GraphicsKeyHash, GraphicsKeyEqual> failed_graphics;
     std::unordered_set<ComputeKey, ComputeKeyHash> failed_compute;
 
     std::mutex written_mutex;
     std::unordered_set<Disk::ContentId, Disk::ContentIdHash> written_shaders;
     std::unordered_set<Disk::ContentId, Disk::ContentIdHash> written_pipelines;
-    Disk::Appender appender; ///< touched by the writer thread only (and the loader before Ready)
+    Disk::Appender appender;
     std::atomic<u64> new_since_vk_write{};
     std::atomic<s64> last_vk_write_ticks{};
 
     std::atomic<bool> stopping{};
     std::mutex loader_mutex;
     std::condition_variable loader_cv;
-    bool loader_done{};
+    std::atomic<bool> loader_done{};
     std::atomic<bool>
-        loader_queued{}; ///< every cached pipeline is registered in pending_* (or in the maps)
-    /// Preload progress for the loading screen (options.load_progress): one step per cached
-    /// pipeline record handled (rebuilt, skipped as a duplicate or as unusable).
+        loader_queued{};
     bool preload_reporting{};
     std::atomic<size_t> preload_total{};
     std::atomic<size_t> preload_done{};
@@ -680,64 +816,133 @@ struct PipelineCache::Impl {
     DiskWriter writer;
     std::unique_ptr<Common::ThreadWorker> workers;
     std::mutex failure_mutex;
-    std::unordered_map<u64, CompileFailure> failure_logs; ///< by key hash (shader log only)
-    /// Shader log only (guarded by failure_mutex): rejected keys and fallbacks already logged
-    /// (no pipeline object carries their `logged` flag).
-    std::unordered_set<u64> logged_rejected_graphics; ///< by GraphicsKey::hash
+    std::unordered_map<u64, CompileFailure> failure_logs;
+    std::unordered_set<u64> logged_rejected_graphics;
     std::unordered_set<ComputeKey, ComputeKeyHash> logged_rejected_compute;
-    std::vector<std::pair<u64, std::string>> logged_fallbacks; ///< program hash, reason
-    /// Asynchronous run-time compiles (null unless options.async_compile).
+    std::vector<std::pair<u64, std::string>> logged_fallbacks;
     std::unique_ptr<Common::ThreadWorker> async_workers;
+    std::unique_ptr<Common::ThreadWorker> async_helpers;
+    std::unique_ptr<Common::ThreadWorker> movie_workers;
+    std::atomic<u64> movie_outstanding{};
+    std::mutex urgent_mutex;
+    UrgentQueue<std::shared_ptr<PendingKey>> urgent;
+    void QueueHelper(Common::UniqueFunction<void> work);
+    void HelpAsyncBacklog();
+    void QueueMovie(const std::shared_ptr<PendingKey>& key, PendingKey::Build build);
     std::mutex async_mutex;
     std::condition_variable async_cv;
-    u64 async_outstanding{}; ///< jobs queued and not finished (guarded by async_mutex)
+    std::atomic<u64> async_outstanding{};
 
-    // GPL path (null / empty unless options.graphics_pipeline_library and the device allows it).
-    std::unique_ptr<GraphicsPipelineLibraryCache> library_cache;
-    /// GPL pipelines declare the DynamicFixedState states dynamic (EDS and EDS2 present).
+    std::shared_ptr<GraphicsPipelineLibraryCache> library_cache;
     bool gpl_dynamic_fixed{};
     std::mutex translation_mutex;
+    std::unordered_multimap<u64, std::shared_ptr<SharedModule>> shader_modules;
     std::unordered_map<TranslationKey, std::vector<std::shared_ptr<ShaderSet>>, TranslationKeyHash,
                        TranslationKeyEqual>
         translations;
     std::unordered_map<TranslationKey, std::shared_ptr<TranslationFlight>, TranslationKeyHash,
-                       TranslationKeyEqual>
+                       TranslationFlightEqual>
         translation_flights;
     std::atomic<u64> stat_prefetch_queued{};
     std::atomic<u64> stat_prefetch_used{};
+    std::atomic<u64> stat_preload_promoted{};
     std::atomic<u64> stat_gpl_fast_links{};
     std::atomic<u64> stat_gpl_cached_links{};
+    std::atomic<u64> stat_draws_linked_ready{};
     std::atomic<u64> stat_gpl_reused{};
+    std::atomic<u64> stat_stages_reused{};
+    std::atomic<u64> stat_sets_other_state{};
+    std::atomic<u64> stat_set_misses_new{};
+    std::atomic<u64> stat_set_misses_state{};
+    std::atomic<u64> stat_set_misses_textures{};
+    std::array<u64, 5> reported_sets{};
+    std::atomic<u64> stat_gpl_modules_reused{};
     std::atomic<u64> stat_gpl_whole{};
     std::atomic<u64> stat_gpl_optimized{};
-    std::atomic<u64> stat_gpl_warmed{}; ///< shader sets whose parts the preload compiled
+    std::atomic<u64> stat_gpl_warmed{};
+    std::atomic<u64> stat_compute_warmed{};
+    std::atomic<u64> stat_library_compiled{};
+    std::atomic<u64> stat_library_used{};
+    std::atomic<u64> stat_library_used_other{};
+    std::atomic<u64> stat_library_asked{};
+    std::atomic<u64> stat_library_left_out{};
+    std::atomic<u64> stat_library_ns{};
+    std::atomic<u64> stat_library_pauses{};
+    std::array<u64, 5> reported_library{};
     std::atomic<u64> stat_gpl_optimize_failed{};
     std::atomic<u64> stat_gpl_optimize_ns{};
-    std::atomic<u64> stat_gpl_optimize_slow{}; ///< optimized compiles over 50 ms (background)
+    std::atomic<u64> stat_gpl_optimize_slow{};
     std::atomic<u64> stat_prepared{};
-    /// Optimize jobs and program preparations queued and not finished (guarded by gpl_mutex).
+    struct DeferredOptimize {
+        std::shared_ptr<GraphicsPipeline> pipeline;
+        std::shared_ptr<ShaderSet> set;
+        GraphicsFixedState state;
+        RenderPassKey targets;
+    };
+    std::atomic<u64> present_counter{1};
     std::mutex gpl_mutex;
     std::condition_variable gpl_cv;
+    std::mutex warmup_mutex;
+    ProgramWarmup program_warmup;
+    ProgramWarmup::Inbox warmup_inbox;
+    std::atomic<bool> warmup_ready{};
+    std::atomic<size_t> warmup_backlog{};
+    ProgramWarmup::Activity warmup_activity;
+    size_t warming_programs{};
     u64 gpl_outstanding{};
-    /// Compiles the shader parts of one link side by side (the calling thread waits for them).
+    std::unordered_map<const GraphicsPipeline*, DeferredOptimize> deferred_optimizes;
     std::unique_ptr<Common::ThreadWorker> part_workers;
-    /// Whole compiles of fast-linked pipelines (background priority).
     std::unique_ptr<Common::ThreadWorker> optimize_workers;
-    /// Lowering of the programs the game creates (background priority).
+    std::unique_ptr<Common::ThreadWorker> warm_workers;
+    using ComputeClaims =
+        CompileClaims<Disk::ContentId, Disk::ContentIdHash, Common::RaisableThread>;
+    ComputeClaims compute_claims;
+    std::atomic<u64> stat_compute_joined{};
+    std::atomic<u64> stat_compute_joined_ns{};
+    bool warmups_paused{};
+    std::unordered_set<u64> prompt_seen;
+    size_t prompt_running{};
+    size_t prompt_threads{};
+    std::unique_ptr<Common::ThreadWorker> prompt_workers;
+    std::mutex library_early_mutex;
+    std::unordered_map<u64, Disk::ContentId> library_early;
+    std::deque<VideoCommon::ShaderWarm::LibraryProgram> library_queue;
+    std::condition_variable library_cv;
+    std::stop_source library_stop;
+    size_t library_running{};
+    std::unordered_map<u64, std::chrono::steady_clock::time_point> slow_compute;
+    bool library_measured{};
+    std::atomic<bool> library_paused{};
+    size_t library_share{};
+    std::unique_ptr<Common::ThreadWorker> library_workers;
+    size_t warm_worker_limit{};
+    size_t light_warm_worker_limit{};
+    size_t loading_warm_worker_limit{};
     std::unique_ptr<Common::ThreadWorker> prepare_workers;
 
     std::jthread loader;
 };
 
-/// Shader log: the reason of the last failure noted on this thread (`NoteRow`, only kept while
-/// the log is on); the compile that failed reads it.
+inline thread_local bool warming_thread = false;
+
+[[nodiscard]] bool AllowSpeculativeLibraryWarmup(const Device& device);
+
+inline void RaiseTo(std::atomic<u64>& longest, u64 value) {
+    u64 current = longest.load(std::memory_order_relaxed);
+    while (current < value &&
+           !longest.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+    }
+}
+
+[[nodiscard]] inline u64 NanosecondsSince(std::chrono::steady_clock::time_point start) {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count());
+}
+
 std::string& LastIssueSlot();
-/// Shader log: the key a compute pipeline is known by before its texture-type variant is
-/// known (graphics: `GraphicsKey::hash`).
 u64 LogBaseKey(const ComputeKey& key);
 
-/// Armed for the duration of a compile; if it ends without a pipeline, hands the reason (and the
-/// IR of the stages translated) to the log. Fill `ir` before returning on a failed translation.
 struct CompileFailureNote {
     CompileFailureNote(PipelineCache::Impl& impl_, u64 key_hash_)
         : impl{impl_}, key_hash{key_hash_}, armed{ShaderLog::Enabled()} {
@@ -758,4 +963,4 @@ struct CompileFailureNote {
     bool armed;
     std::array<std::string, STAGE_COUNT> ir;
 };
-} // namespace Vulkan::Nvn
+}

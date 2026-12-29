@@ -81,13 +81,12 @@ void WriteStorageByCasLoop(EmitContext& ctx, const IR::Value& binding, const IR:
                        bit_count);
 }
 
-/// A 8/16-bit load of VTX-HLE raw global memory: the aligned word that holds it, then the field.
 Id LoadRawSubword(EmitContext& ctx, Id address, u32 bits, bool is_signed) {
     if (!ctx.raw_global_memory) {
         throw NotImplementedException("SPIR-V Instruction");
     }
     const Id word_address{ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, ~u64{3}))};
-    const Id word{ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, word_address)};
+    const Id word{ctx.CallGlobalLoad(ctx.load_global_func_u32, ctx.U32[1], word_address)};
     const Id byte_offset{ctx.OpBitwiseAnd(ctx.U32[1], ctx.OpUConvert(ctx.U32[1], address),
                                           ctx.Const(3u))};
     const Id bit_offset{ctx.OpShiftLeftLogical(ctx.U32[1], byte_offset, ctx.Const(3u))};
@@ -96,7 +95,6 @@ Id LoadRawSubword(EmitContext& ctx, Id address, u32 bits, bool is_signed) {
                : ctx.OpBitFieldUExtract(ctx.U32[1], word, bit_offset, ctx.Const(bits));
 }
 
-/// A 8/16-bit store to VTX-HLE raw global memory: the field of the aligned word that holds it.
 void WriteRawSubword(EmitContext& ctx, Id address, Id value, u32 bits) {
     if (!ctx.raw_global_memory || !Sirit::ValidId(ctx.raw_global_subword_write_func)) {
         throw NotImplementedException("SPIR-V Instruction");
@@ -108,7 +106,7 @@ void WriteRawSubword(EmitContext& ctx, Id address, Id value, u32 bits) {
     ctx.OpFunctionCall(ctx.void_id, ctx.raw_global_subword_write_func, word_address, value,
                        bit_offset, ctx.Const(bits));
 }
-} // Anonymous namespace
+}
 
 Id EmitLoadGlobalU8(EmitContext& ctx, Id address) {
     return LoadRawSubword(ctx, address, 8, false);
@@ -128,7 +126,7 @@ Id EmitLoadGlobalS16(EmitContext& ctx, Id address) {
 
 Id EmitLoadGlobal32(EmitContext& ctx, Id address) {
     if (ctx.profile.support_int64) {
-        return ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, address);
+        return ctx.CallGlobalLoad(ctx.load_global_func_u32, ctx.U32[1], address);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
     return ctx.Const(0u);
@@ -136,7 +134,7 @@ Id EmitLoadGlobal32(EmitContext& ctx, Id address) {
 
 Id EmitLoadGlobal64(EmitContext& ctx, Id address) {
     if (ctx.profile.support_int64) {
-        return ctx.OpFunctionCall(ctx.U32[2], ctx.load_global_func_u32x2, address);
+        return ctx.CallGlobalLoad(ctx.load_global_func_u32x2, ctx.U32[2], address);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
     return ctx.Const(0u, 0u);
@@ -144,7 +142,7 @@ Id EmitLoadGlobal64(EmitContext& ctx, Id address) {
 
 Id EmitLoadGlobal128(EmitContext& ctx, Id address) {
     if (ctx.profile.support_int64) {
-        return ctx.OpFunctionCall(ctx.U32[4], ctx.load_global_func_u32x4, address);
+        return ctx.CallGlobalLoad(ctx.load_global_func_u32x4, ctx.U32[4], address);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
     return ctx.Const(0u, 0u, 0u, 0u);
@@ -159,6 +157,11 @@ void EmitWriteGlobalS8(EmitContext& ctx, Id address, Id value) {
 }
 
 void EmitWriteGlobalU16(EmitContext& ctx, Id address, Id value) {
+    if (Sirit::ValidId(ctx.write_global_func_u16)) {
+        ctx.OpFunctionCall(ctx.void_id, ctx.write_global_func_u16, address,
+                           ctx.OpUConvert(ctx.U16, value));
+        return;
+    }
     WriteRawSubword(ctx, address, value, 16);
 }
 
@@ -242,9 +245,6 @@ Id EmitLoadStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Value
     return LoadStorage32(ctx, binding, offset);
 }
 
-// Offsets are relative to a binding aligned only to the device's storage buffer alignment (4 bytes
-// on AMD), so the vector view (offset >> 3 or 4) is exact only for offsets known to be multiples of
-// the access size; otherwise it reads the vector before the access.
 static bool VectorViewIsExact(EmitContext& ctx, const IR::Value& offset, u32 size) {
     if (!ctx.profile.support_descriptor_aliasing) {
         return false;
@@ -355,4 +355,4 @@ void EmitWriteStorage128(EmitContext& ctx, const IR::Value& binding, const IR::V
     }
 }
 
-} // namespace Shader::Backend::SPIRV
+}

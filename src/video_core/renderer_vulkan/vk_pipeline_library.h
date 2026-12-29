@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -17,33 +20,14 @@ namespace Vulkan {
 
 class Device;
 
-/// The create info of the library part named by `library_info.flags` (one subset): `ci`, a
-/// complete monolithic create info, reduced to the state of that subset, with `stages` as its
-/// stages. Points into `ci`, `library_info` and `stages`. The vertex input interface part never
-/// has null vertex input or input assembly state, even when `ci` has none (mesh pipelines).
-/// Public for the tests; GraphicsPipelineLibraryCache::Link is the user.
 [[nodiscard]] VkGraphicsPipelineCreateInfo MakeLibraryPartCreateInfo(
     const VkGraphicsPipelineCreateInfo& ci,
     const VkGraphicsPipelineLibraryCreateInfoEXT& library_info,
     std::span<const VkPipelineShaderStageCreateInfo> stages);
 
-/// Builds graphics pipelines with VK_EXT_graphics_pipeline_library: from four parts compiled
-/// separately ("libraries") instead of one monolithic compile.
-///
-/// - vertex input interface: vertex input and input assembly state;
-/// - pre-rasterization shaders: vertex, tessellation and geometry stages, viewport,
-///   rasterization and tessellation state;
-/// - fragment shader: the fragment stage, depth/stencil and multisample state;
-/// - fragment output interface: color blend and multisample state.
-///
-/// Each part is compiled once and cached under exactly what it was compiled with. A pipeline is
-/// then "fast-linked" from its four parts (without VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT),
-/// which costs a fraction of a compile when the shader parts are cached already: pipelines that
-/// share shaders (ShaderReuseCache) and differ in blending, vertex formats or depth state only
-/// compile their shaders once. The legacy renderer (vk_graphics_pipeline.cpp) and the NVN replay
-/// (nvn_pipeline_gpl.cpp) build pipelines with it.
-///
-/// Thread safe. A thread that needs a part another thread is compiling waits for it.
+void CompileLibraryParts(Common::ThreadWorker& workers, std::span<const size_t> missing,
+                         std::function<void(size_t)> compile);
+
 class GraphicsPipelineLibraryCache {
 public:
     explicit GraphicsPipelineLibraryCache(const Device& device);
@@ -52,26 +36,35 @@ public:
     GraphicsPipelineLibraryCache(const GraphicsPipelineLibraryCache&) = delete;
     GraphicsPipelineLibraryCache& operator=(const GraphicsPipelineLibraryCache&) = delete;
 
-    /// Builds the pipeline that `ci`, a complete monolithic create info, describes by
-    /// fast-linking libraries, compiling the parts not cached yet (none with
-    /// `cached_parts_only`). `shaders` owns the shader modules `ci` names and stands for its
-    /// pipeline layout: its address is in the keys of the shader parts, and the cache keeps it
-    /// alive with the parts compiled from it. With `part_workers`, parts that are not cached are
-    /// compiled side by side on those threads and the calling thread (it returns once all are
-    /// done); the workers must not be busy with other long jobs.
-    ///
-    /// Returns a null pipeline, before compiling anything, when `ci` holds something the parts
-    /// cannot express (the caller then compiles the pipeline whole) or, with
-    /// `cached_parts_only`, when a part is not compiled yet. Throws vk::Exception when the
-    /// driver fails.
     [[nodiscard]] vk::Pipeline Link(const VkGraphicsPipelineCreateInfo& ci,
                                     VkPipelineCache pipeline_cache,
                                     const std::shared_ptr<const void>& shaders,
                                     bool cached_parts_only,
-                                    Common::ThreadWorker* part_workers = nullptr);
+                                    Common::ThreadWorker* part_workers = nullptr,
+                                    bool* all_cached = nullptr);
+
+    [[nodiscard]] bool WarmParts(const VkGraphicsPipelineCreateInfo& ci,
+                                 VkPipelineCache pipeline_cache,
+                                 const std::shared_ptr<const void>& shaders);
+
+    [[nodiscard]] u32 MissingParts(const VkGraphicsPipelineCreateInfo& ci,
+                                   const std::shared_ptr<const void>& shaders);
+
+    struct PartCounts {
+        u64 ready{};
+        u64 compiled{};
+    };
+    [[nodiscard]] std::array<PartCounts, 4> LinkedParts() const;
+
+    struct SharedWaits {
+        u64 count{};
+        u64 total_ns{};
+        u64 longest_ns{};
+    };
+    [[nodiscard]] SharedWaits WaitsForWarmParts() const;
+    [[nodiscard]] SharedWaits SlowDrawParts() const;
 
 private:
-    /// Everything the driver reads from the create info of one part, as 32-bit words.
     struct Key {
         std::vector<u32> words;
 
@@ -84,17 +77,35 @@ private:
     };
     struct Library;
 
-    /// Returns the part `part_ci` creates, compiling it if it is not cached.
+    [[nodiscard]] bool PrepareParts(std::array<VkPipeline, 4>& handles,
+                                    const VkGraphicsPipelineCreateInfo& ci,
+                                    VkPipelineCache pipeline_cache,
+                                    const std::shared_ptr<const void>& shaders,
+                                    bool cached_parts_only, Common::ThreadWorker* part_workers,
+                                    bool* all_cached, bool warming,
+                                    u32* missing_parts = nullptr);
+
     VkPipeline GetLibrary(Key key, const VkGraphicsPipelineCreateInfo& part_ci,
                           VkPipelineCache pipeline_cache,
-                          const std::shared_ptr<const void>& shaders);
+                          const std::shared_ptr<const void>& shaders, bool warming);
 
-    /// Returns the part if it is compiled already, else a null handle.
     VkPipeline FindLibrary(const Key& key);
 
     const Device& device;
+    std::array<std::atomic<u64>, 4> parts_ready{};
+    std::array<std::atomic<u64>, 4> parts_compiled{};
+    struct WaitCounter {
+        void Add(u64 ns);
+        [[nodiscard]] SharedWaits Read() const;
+
+        std::atomic<u64> count{};
+        std::atomic<u64> total_ns{};
+        std::atomic<u64> longest_ns{};
+    };
+    WaitCounter warm_waits;
+    WaitCounter slow_draw_parts;
     std::mutex mutex;
     std::unordered_map<Key, std::shared_ptr<Library>, KeyHash> libraries;
 };
 
-} // namespace Vulkan
+}

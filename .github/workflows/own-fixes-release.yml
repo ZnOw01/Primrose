@@ -101,6 +101,8 @@ jobs:
           if not folders:
               raise SystemExit('No build artifacts downloaded')
           for folder in folders:
+              if folder.name.startswith('eglantine-symbols-'):
+                  continue
               packages = sorted(p for p in folder.iterdir()
                                 if p.name.endswith(('.AppImage', '.tar.gz', '.zip', '.dmg')))
               if packages:

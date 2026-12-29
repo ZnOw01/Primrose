@@ -8,21 +8,29 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/common_types.h"
+#include "shader_recompiler/backend/bindings.h"
+#include "shader_recompiler/runtime_info.h"
 #include "video_core/stage_cache.h"
 
 using VideoCommon::StageCache;
 using namespace std::chrono_literals;
 
+TEST_CASE("StageCache keeps immediate array instance IDs separate", "[stage_cache]") {
+    Shader::RuntimeInfo info{};
+    const Shader::Backend::Bindings bindings{};
+    const auto ordinary = StageCache::RuntimeKey(info, bindings);
+    info.use_array_instance_id = true;
+    CHECK(StageCache::RuntimeKey(info, bindings) != ordinary);
+}
+
 TEST_CASE("StageCache in-flight: a claimed stage is claimed once", "[stage_cache]") {
     StageCache cache;
     const std::array<u64, 2> hashes{1, 2};
     StageCache::InFlight first = cache.ClaimInFlight(hashes);
-    // Nothing left to claim: the other thread would wait instead.
     REQUIRE(cache.WaitForInFlight(std::array<u64, 1>{2}, 1ms));
     StageCache::InFlight second = cache.ClaimInFlight(std::array<u64, 2>{2, 3});
     first.Release();
     REQUIRE(!cache.WaitForInFlight(hashes, 1ms));
-    // 3 is still held by the second claim.
     REQUIRE(cache.WaitForInFlight(std::array<u64, 1>{3}, 1ms));
 }
 

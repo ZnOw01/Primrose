@@ -10,14 +10,13 @@
 
 namespace Shader::Maxwell {
 namespace {
-// Seems to be in CUDA terminology.
 enum class LocalScope : u64 {
     CTA,
     GL,
     SYS,
     VC,
 };
-} // Anonymous namespace
+}
 
 void TranslatorVisitor::MEMBAR(u64 inst) {
     union {
@@ -33,7 +32,6 @@ void TranslatorVisitor::MEMBAR(u64 inst) {
 }
 
 void TranslatorVisitor::DEPBAR(u64) {
-    // DEPBAR is a no-op
 }
 
 void TranslatorVisitor::BAR(u64 insn) {
@@ -50,7 +48,9 @@ void TranslatorVisitor::BAR(u64 insn) {
         BitField<43, 1, u64> is_a_imm;
         BitField<44, 1, u64> is_b_imm;
         BitField<8, 8, u64> imm_a;
+        BitField<8, 8, IR::Reg> reg_a;
         BitField<20, 12, u64> imm_b;
+        BitField<20, 8, IR::Reg> reg_b;
         BitField<42, 1, u64> neg_pred;
         BitField<39, 3, IR::Pred> pred;
     } const bar{insn};
@@ -75,22 +75,16 @@ void TranslatorVisitor::BAR(u64 insn) {
     if (mode != Mode::Sync) {
         throw NotImplementedException("BAR mode {}", mode);
     }
-    if (bar.is_a_imm == 0) {
-        throw NotImplementedException("Non-immediate input A");
-    }
-    if (bar.imm_a != 0) {
+    if (bar.is_a_imm ? bar.imm_a != 0 : bar.reg_a != IR::Reg::RZ) {
         throw NotImplementedException("Non-zero input A");
     }
-    if (bar.is_b_imm == 0) {
-        throw NotImplementedException("Non-immediate input B");
-    }
-    if (bar.imm_b != 0) {
+    if (bar.is_b_imm ? bar.imm_b != 0 : bar.reg_b != IR::Reg::RZ) {
         throw NotImplementedException("Non-zero input B");
     }
-    if (bar.pred != IR::Pred::PT && bar.neg_pred != 0) {
+    if (bar.pred != IR::Pred::PT || bar.neg_pred != 0) {
         throw NotImplementedException("Non-true input predicate");
     }
     ir.Barrier();
 }
 
-} // namespace Shader::Maxwell
+}

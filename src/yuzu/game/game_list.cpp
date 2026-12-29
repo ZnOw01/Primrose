@@ -28,11 +28,13 @@
 #include <QPropertyAnimation>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QSet>
 #include <QScroller>
 #include <QScrollerProperties>
 #include <QThreadPool>
 #include <QTimer>
 #include <QStyle>
+#include <QStyleHints>
 #include <QToolButton>
 #include <QVariantAnimation>
 #include <qlayoutitem.h>
@@ -46,36 +48,98 @@
 #ifdef EGLANTINE_NX_TOOLS
 #include "yuzu/nx_tools.h"
 #endif
+#include "core/file_sys/card_image.h"
+#include "core/file_sys/common_funcs.h"
+#include "core/file_sys/content_archive.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
+#include "core/file_sys/submission_package.h"
+#include "core/hle/service/am/am_types.h"
 #include "core/loader/loader.h"
 #include "core/loader/nx.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/game_list_p.h"
 #include "qt_common/game_list/model.h"
 #include "qt_common/game_list/worker.h"
+#include "qt_common/icons.h"
 #include "qt_common/qt_common.h"
 #include "qt_common/util/game.h"
 #include "qt_common/util/game_art.h"
 #include "yuzu/game/carousel.h"
+#include "yuzu/game/common.h"
 #include "yuzu/game/game_details_panel.h"
 #include "yuzu/game/game_grid.h"
+#include "yuzu/game/flat_game_list.h"
 #include "yuzu/game/game_list.h"
 #include "yuzu/game/game_tree.h"
 #include "yuzu/game/home_background.h"
 #include "yuzu/game/home_customize_panel.h"
 #include "yuzu/game/home_side_panel.h"
+#include "yuzu/game/menu_icons.h"
 #include "yuzu/game/search_field.h"
 #include "yuzu/main_window.h"
 #include "yuzu/shader_warm_dialog.h"
 #include "yuzu/util/controller_navigation.h"
 
-/// The banner backdrop crossfades just behind the slide, so the change reads as one motion.
 constexpr int BannerFadeMs = 260;
-/// How far up from the bottom the filter bar's fade into the panel surface reaches.
 constexpr int BarFadeHeight = 80;
+constexpr int BackdropResizeDelayMs = 120;
 
-/// Holds the game views and paints the home screen background behind them.
+class HomeViewTransition : public QWidget {
+public:
+    explicit HomeViewTransition(QWidget* parent) : QWidget{parent} {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_NoSystemBackground);
+        hide();
+        animation.setDuration(180);
+        animation.setStartValue(1.0);
+        animation.setEndValue(0.0);
+        animation.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&animation, &QVariantAnimation::valueChanged, this,
+                [this](const QVariant& value) {
+                    opacity = value.toReal();
+                    update();
+                });
+        connect(&animation, &QVariantAnimation::finished, this, [this] {
+            hide();
+            frame = {};
+        });
+    }
+
+    void Capture(QWidget* view) {
+        animation.stop();
+        hide();
+        frame = {};
+        if (!view || !view->isVisible() || view->size().isEmpty()) {
+            return;
+        }
+        setGeometry(QRect(view->mapTo(parentWidget(), QPoint{}), view->size()));
+        frame = view->grab();
+    }
+
+    void Play() {
+        if (frame.isNull()) {
+            return;
+        }
+        opacity = 1.0;
+        show();
+        raise();
+        animation.start();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setOpacity(opacity);
+        painter.drawPixmap(rect(), frame);
+    }
+
+private:
+    QVariantAnimation animation;
+    QPixmap frame;
+    qreal opacity = 1.0;
+};
+
 class HomeSurface : public QWidget {
 public:
     HomeSurface(HomeBackground* background_, QWidget* parent)
@@ -83,6 +147,24 @@ public:
         connect(background, &HomeBackground::FrameChanged, this, [this] {
             cached = {};
             update();
+        });
+
+        resize_timer = new QTimer(this);
+        resize_timer->setSingleShot(true);
+        resize_timer->setInterval(BackdropResizeDelayMs);
+        connect(resize_timer, &QTimer::timeout, this, [this] {
+            if (size().isEmpty()) {
+                return;
+            }
+            if (cached_size != size()) {
+                cached = {};
+                update();
+            }
+            if (m_banner_id != 0 && UISettings::values.carousel_banner_background.GetValue() &&
+                UISettings::values.game_list_mode.GetValue() ==
+                    Settings::GameListMode::CarouselView) {
+                RefreshBanner();
+            }
         });
 
         m_banner_anim = new QVariantAnimation(this);
@@ -99,23 +181,11 @@ public:
 
     }
 
-    /// Whether the filter bar sits at the bottom and blends into the backdrop.
-    void SetFilterZoneVisible(bool visible) {
-        if (m_filter_zone_visible == visible) {
-            return;
-        }
-        m_filter_zone_visible = visible;
-        update();
-    }
-
-    /// The game whose banner backs the home screen while the carousel is showing. A game
-    /// without one, or an empty id, falls back to the normal background.
     void SetBannerGame(u64 program_id) {
         if (m_banner_id == program_id) {
             return;
         }
         m_banner_id = program_id;
-        // Load on the next loop turn, so a slide's first frames are not blocked by the decode.
         if (m_banner_load_queued) {
             return;
         }
@@ -139,8 +209,6 @@ public:
             Qt::QueuedConnection);
     }
 
-    /// Re-reads the current game's banner after its artwork file was changed or removed.
-    /// SetBannerGame normally ignores a repeat id, so reset it to force a fresh decode.
     void RefreshBanner() {
         const u64 id = m_banner_id;
         m_banner_id = 0;
@@ -150,35 +218,25 @@ public:
 protected:
     void resizeEvent(QResizeEvent* event) override {
         QWidget::resizeEvent(event);
-        // The banner decodes at a given size, so re-read it at the new one; queued like a
-        // slide loads its banner, so the first paint at the new size stretches the old
-        // pixmap over the gap instead of blocking on the decode.
-        if (m_banner_id != 0 && !size().isEmpty()) {
-            RefreshBanner();
+        if (!size().isEmpty()) {
+            resize_timer->start();
         }
     }
 
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
         PaintBackdrop(p);
-        // A short fade into the panel surface so the filter bar blends into whatever backs it,
-        // the same wash the loading screen fades its artwork into.
-        if (m_filter_zone_visible) {
-            const QColor window = palette().color(QPalette::Window);
-            QColor clear = window;
-            clear.setAlpha(0);
-            QLinearGradient fade(0, height() - BarFadeHeight, 0, height());
-            fade.setColorAt(0.0, clear);
-            fade.setColorAt(1.0, window);
-            p.fillRect(QRect(0, height() - BarFadeHeight, width(), BarFadeHeight), fade);
-        }
+        const QColor window = palette().color(QPalette::Window);
+        QColor clear = window;
+        clear.setAlpha(0);
+        QLinearGradient fade(0, 0, 0, BarFadeHeight);
+        fade.setColorAt(0.0, window);
+        fade.setColorAt(1.0, clear);
+        p.fillRect(QRect(0, 0, width(), BarFadeHeight), fade);
     }
 
 private:
-    /// The backdrop behind everything: the carousel's banner, or the normal background.
     void PaintBackdrop(QPainter& p) {
-        // The banner backdrop, when one is set for the centered game: the whole surface, filter
-        // bar included, so the backdrop reads as one continuous thing.
         if (UISettings::values.carousel_banner_background.GetValue() &&
             UISettings::values.game_list_mode.GetValue() ==
                 Settings::GameListMode::CarouselView) {
@@ -187,11 +245,8 @@ private:
             if (has_from || has_to) {
                 if (has_from) {
                     if (!has_to) {
-                        // The last banner ebbs away over the normal background.
                         p.setOpacity(1.0 - m_banner_alpha);
                     }
-                    // A banner decoded at an older, smaller size must still cover the whole surface,
-                    // or the uncovered strip reads as a grey panel.
                     p.drawPixmap(rect(), m_banner_from);
                     p.setOpacity(1.0);
                 }
@@ -200,7 +255,6 @@ private:
                     p.drawPixmap(rect(), m_banner_to);
                     p.setOpacity(1.0);
                 }
-                // The same readability scrim the picture path applies.
                 QColor scrim = palette().color(QPalette::Window);
                 scrim.setAlpha(90);
                 p.fillRect(rect(), scrim);
@@ -208,7 +262,6 @@ private:
             }
         }
 
-        // A solid or gradient fill paints directly; only a picture needs the scaled cover.
         const auto kind = background->GetKind();
         if (kind != HomeBackground::Kind::Picture) {
             if (kind == HomeBackground::Kind::Gradient) {
@@ -226,21 +279,35 @@ private:
         }
         const QImage& frame = background->Frame();
         const qreal dpr = devicePixelRatioF();
-        if (cached.isNull() || cached_key != frame.cacheKey() || cached_size != size() ||
-            cached.devicePixelRatio() != dpr) {
+        const bool reuse_during_resize = resize_timer->isActive() && !cached.isNull() &&
+                                         cached_key == frame.cacheKey() &&
+                                         cached.devicePixelRatio() == dpr;
+        if (!reuse_during_resize &&
+            (cached.isNull() || cached_key != frame.cacheKey() || cached_size != size() ||
+             cached.devicePixelRatio() != dpr)) {
             cached = QPixmap(size() * dpr);
             cached.setDevicePixelRatio(dpr);
             QPainter cp(&cached);
             cp.setRenderHint(QPainter::SmoothPixmapTransform);
             HomeBackground::PaintCover(cp, rect(), frame);
-            // Keep game names and the tree's columns readable on bright or busy backgrounds.
             QColor scrim = palette().color(QPalette::Window);
             scrim.setAlpha(90);
             cp.fillRect(rect(), scrim);
             cached_key = frame.cacheKey();
             cached_size = size();
         }
-        p.drawPixmap(0, 0, cached);
+        if (cached_size == size()) {
+            p.drawPixmap(0, 0, cached);
+        } else {
+            const QSizeF source_size = cached.size();
+            const qreal scale = std::max(width() / source_size.width(),
+                                         height() / source_size.height());
+            const QSizeF visible(width() / scale, height() / scale);
+            const QRectF source((source_size.width() - visible.width()) / 2,
+                                (source_size.height() - visible.height()) / 2,
+                                visible.width(), visible.height());
+            p.drawPixmap(QRectF(rect()), cached, source);
+        }
     }
 
     void showEvent(QShowEvent* event) override {
@@ -255,17 +322,16 @@ private:
 
 private:
     HomeBackground* background;
+    QTimer* resize_timer = nullptr;
     QPixmap cached;
     qint64 cached_key = 0;
     QSize cached_size;
-    /// The banner backdrop crossfade, and how far it has run.
     QVariantAnimation* m_banner_anim = nullptr;
     QPixmap m_banner_from;
     QPixmap m_banner_to;
     qreal m_banner_alpha = 1.0;
     u64 m_banner_id = 0;
     bool m_banner_load_queued = false;
-    bool m_filter_zone_visible = true;
 };
 
 GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvider* provider_,
@@ -283,6 +349,7 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
 
     background = new HomeBackground(this);
     surface = new HomeSurface(background, this);
+    view_transition = new HomeViewTransition(surface);
     outer_layout->addWidget(surface, 1);
 
     layout = new QVBoxLayout(surface);
@@ -290,11 +357,23 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
     layout->setSpacing(0);
 
     item_model = new GameListModel(vfs, provider, play_time_manager, system, this);
+    flat_model = new FlatGameList(item_model, this);
 
     SetupViews();
 
     search_field = new GameListSearchField(this);
-    layout->addWidget(search_field);
+    layout->insertWidget(0, search_field);
+    connect(search_field, &GameListSearchField::ModeRequested, this,
+            &GameList::GameListModeRequested);
+    connect(search_field, &GameListSearchField::IconSizeRequested, this,
+            &GameList::GameIconSizeRequested);
+    connect(search_field, &GameListSearchField::ShowNamesToggled, this,
+            &GameList::ShowGameNameToggleRequested);
+    connect(search_field, &GameListSearchField::SortRequested, this,
+            [this](int column, Qt::SortOrder order) {
+                tree_view->sortByColumn(column, order);
+                SyncBar();
+            });
 
     controller_navigation = new ControllerNavigation(system.HIDCore(), this);
 
@@ -302,19 +381,14 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
     SetupCustomization();
     SetupGameDetails();
 
-    // A click opens the details sidebar; double-click, Enter and controller A start the game.
-    // Enter is handled in eventFilter, since `activated` also fires on a single click on
-    // platforms that activate items that way.
     for (QAbstractItemView* view :
          {static_cast<QAbstractItemView*>(tree_view), static_cast<QAbstractItemView*>(grid_view),
           static_cast<QAbstractItemView*>(carousel_view)}) {
         connect(view, &QAbstractItemView::doubleClicked, this, [this](const QModelIndex& index) {
-            click_timer->stop();
             ValidateEntry(index);
         });
         connect(view, &QAbstractItemView::clicked, this, &GameList::OnItemClicked);
         connect(view, &QWidget::customContextMenuRequested, this, &GameList::PopupContextMenu);
-        // Wait for the selection to settle so holding an arrow key doesn't load every game.
         connect(view->selectionModel(), &QItemSelectionModel::currentChanged, this, [this] {
             if (details_panel->isVisible() && details_panel->maximumWidth() > 0) {
                 details_timer->start();
@@ -346,11 +420,9 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
     connect(item_model, &GameListModel::SaveConfig, this, &GameList::SaveConfig);
     connect(item_model, &GameListModel::PopulatingStarted, this, &GameList::OnPopulate);
 
-    // TODO: impl on grid
     connect(tree_view, &GameTree::FilterResultReady, search_field,
             [this](int visible, int total) { search_field->setFilterResult(visible, total); });
     connect(carousel_view, &GameCarousel::LaunchRequested, this, [this](const QModelIndex& index) {
-        click_timer->stop();
         ValidateEntry(index);
     });
     connect(carousel_view, &GameCarousel::BackgroundClicked, this, &GameList::HideGameDetails);
@@ -380,12 +452,25 @@ void GameList::SetupViews() {
     carousel_view = new GameCarousel(this);
 
     tree_view->SetModel(item_model);
-    grid_view->SetModel(item_model);
-    carousel_view->SetModel(item_model);
+    grid_view->SetModel(item_model, flat_model);
+    carousel_view->SetModel(item_model, flat_model);
+    connect(tree_view->header(), &QHeaderView::sortIndicatorChanged, flat_model,
+            &FlatGameList::sort);
+    flat_model->sort(tree_view->header()->sortIndicatorSection(),
+                     tree_view->header()->sortIndicatorOrder());
 }
 
 QString GameList::GetLastFilterResultItem() const {
-    return tree_view->GetLastFilterResultItem();
+    if (m_isTreeMode) {
+        return tree_view->GetLastFilterResultItem();
+    }
+    for (int row = 0; row < flat_model->rowCount(); ++row) {
+        const QModelIndex index = flat_model->index(row, 0);
+        if (Yuzu::FilterMatches(search_field->filterText().toLower(), index)) {
+            return index.data(GameListItemPath::FullPathRole).toString();
+        }
+    }
+    return {};
 }
 
 void GameList::ClearFilter() {
@@ -400,15 +485,20 @@ void GameList::SetFilterFocus() {
 
 void GameList::SetFilterVisible(bool visibility) {
     search_field->setVisible(visibility);
-    surface->SetFilterZoneVisible(visibility);
 }
 
 bool GameList::IsEmpty() const {
     return item_model->IsEmpty();
 }
 
+bool GameList::IsPopulating() const {
+    return m_populating;
+}
+
 void GameList::OnPopulate() {
     m_populating = true;
+    emit PopulatingStarted();
+    emit ShowList(true);
     m_currentView->setEnabled(false);
 
     switch (game_list_mode) {
@@ -441,6 +531,7 @@ void GameList::SaveInterfaceLayout() {
 
 void GameList::LoadInterfaceLayout() {
     tree_view->LoadInterfaceLayout();
+    SyncBar();
 }
 
 QStandardItemModel* GameList::GetModel() const {
@@ -453,6 +544,15 @@ void GameList::UnloadController() {
 
 void GameList::ResetViewMode() {
     const auto mode = UISettings::values.game_list_mode.GetValue();
+    const bool switching = m_currentView && mode != game_list_mode;
+    QModelIndex previous;
+    if (switching) {
+        view_transition->Capture(m_currentView->viewport());
+        previous = m_currentView->currentIndex();
+        if (previous.model() == flat_model) {
+            previous = flat_model->mapToSource(previous);
+        }
+    }
     game_list_mode = mode;
 
     if (m_currentView)
@@ -489,21 +589,21 @@ void GameList::ResetViewMode() {
     carousel_view->setEnabled(false);
 
     m_currentView->setVisible(true);
-    // MainWindow switches the view right after starting the first populate; keep it disabled
-    // until that finishes, as OnPopulate does for every other populate.
     m_currentView->setEnabled(!m_populating);
-    layout->insertWidget(0, m_currentView);
+    layout->insertWidget(layout->indexOf(search_field) + 1, m_currentView);
 
     auto view = m_currentView->viewport();
     view->installEventFilter(this);
 
-    // The banner backdrop belongs to the carousel; leaving the mode must repaint it away.
     surface->update();
+    if (switching && mode == Settings::GameListMode::CarouselView &&
+        UISettings::values.carousel_banner_background.GetValue()) {
+        surface->RefreshBanner();
+    }
     if (controller_hints) {
         UpdateControllerHints();
     }
 
-    // The carousel has no scroll range and handles drags itself.
     if (m_currentView != carousel_view) {
         view->grabGesture(Qt::SwipeGesture);
         view->grabGesture(Qt::PanGesture);
@@ -519,16 +619,40 @@ void GameList::ResetViewMode() {
         scroller->setScrollerProperties(props);
     }
 
-    if (m_isTreeMode != newTreeMode) {
-        m_isTreeMode = newTreeMode;
-        item_model->SetFlat(!m_isTreeMode);
-        if (!UISettings::values.game_dirs.empty()) {
-            item_model->PopulateAsync(UISettings::values.game_dirs);
+    m_isTreeMode = newTreeMode;
+    const QString filter = search_field->filterText().toLower();
+    if (m_isTreeMode) {
+        tree_view->ApplyFilter(filter, item_model);
+    } else {
+        grid_view->ApplyFilter(filter, flat_model);
+        carousel_view->ApplyFilter(filter, flat_model);
+    }
+    if (previous.isValid()) {
+        QModelIndex next = m_isTreeMode ? previous : flat_model->mapFromSource(previous);
+        if (!m_isTreeMode && !next.isValid()) {
+            next = flat_model->mapFromSource(
+                FindGame(previous.data(GameListItemPath::FullPathRole).toString()));
+        }
+        if (next.isValid()) {
+            m_currentView->setCurrentIndex(next);
+            m_currentView->scrollTo(next);
         }
     }
 
     if (customize_panel) {
         customize_panel->SyncFromSettings();
+    }
+    SyncBar();
+    if (switching) {
+        view_transition->Play();
+    }
+}
+
+void GameList::SyncBar() {
+    if (search_field) {
+        const auto* hdr = tree_view->header();
+        search_field->SyncState(game_list_mode, hdr->sortIndicatorSection(),
+                                hdr->sortIndicatorOrder());
     }
 }
 
@@ -549,8 +673,6 @@ void GameList::SetupCustomization() {
     connect(customize_panel, &HomeCustomizePanel::RecentBackgroundRemoved, this,
             &GameList::RemoveRecentBackground);
 
-    // Applies the saved background: the saved picture file for the picture kind, or the saved
-    // colors for a solid or gradient fill.
     const auto saved_color = [](const Setting<std::string>& setting) {
         return HomeBackground::ColorFromString(QString::fromStdString(setting.GetValue()));
     };
@@ -566,7 +688,7 @@ void GameList::SetupCustomization() {
         case HomeBackground::Kind::Picture: {
             const QString saved =
                 QString::fromStdString(UISettings::values.home_background.GetValue());
-            if (!saved.isEmpty() && !background->SetSource(saved)) {
+            if (!background->SetSource(saved) && !saved.isEmpty()) {
                 LOG_WARNING(Frontend, "Home screen background {} could not be loaded",
                             saved.toStdString());
             }
@@ -592,6 +714,46 @@ void GameList::SetupCustomization() {
                 customize_panel->SyncFromSettings();
                 emit SaveConfig();
             });
+    connect(customize_panel, &HomeCustomizePanel::BackgroundColorResetRequested, this,
+            [this, apply_background](int index) {
+                auto& setting = index == 1 ? UISettings::values.home_background_color2
+                                           : UISettings::values.home_background_color;
+                setting = setting.GetDefault();
+                apply_background(HomeBackground::KindFromInt(
+                    UISettings::values.home_background_kind.GetValue()));
+                customize_panel->SyncFromSettings();
+                emit SaveConfig();
+            });
+    connect(customize_panel, &HomeCustomizePanel::ResetOptionsRequested, this, [this] {
+        UISettings::values.home_background_kind =
+            UISettings::values.home_background_kind.GetDefault();
+        UISettings::values.home_background = UISettings::values.home_background.GetDefault();
+        UISettings::values.home_background_color =
+            UISettings::values.home_background_color.GetDefault();
+        UISettings::values.home_background_color2 =
+            UISettings::values.home_background_color2.GetDefault();
+        UISettings::values.game_icon_borders = UISettings::values.game_icon_borders.GetDefault();
+        UISettings::values.game_cartridge_kind =
+            UISettings::values.game_cartridge_kind.GetDefault();
+        UISettings::values.carousel_side_count =
+            UISettings::values.carousel_side_count.GetDefault();
+        UISettings::values.carousel_banner_background =
+            UISettings::values.carousel_banner_background.GetDefault();
+
+        background->SetSource(QString{});
+        UpdateViewTransparency();
+        grid_view->UpdateIconSize();
+        carousel_view->viewport()->update();
+        surface->SetBannerGame(0);
+        emit GameListModeRequested(UISettings::values.game_list_mode.GetDefault());
+        UISettings::values.game_icon_size = UISettings::values.game_icon_size.GetDefault();
+        UISettings::values.grid_icon_size = UISettings::values.grid_icon_size.GetDefault();
+        UISettings::values.carousel_icon_size =
+            UISettings::values.carousel_icon_size.GetDefault();
+        emit GameIconSizeRequested(UISettings::GameIconSize());
+        customize_panel->SyncFromSettings();
+        emit SaveConfig();
+    });
     connect(customize_panel, &HomeCustomizePanel::GameListModeRequested, this,
             &GameList::GameListModeRequested);
     connect(customize_panel, &HomeCustomizePanel::GameIconSizeRequested, this,
@@ -609,12 +771,6 @@ void GameList::SetupCustomization() {
                 carousel_view->viewport()->update();
                 emit SaveConfig();
             });
-    connect(customize_panel, &HomeCustomizePanel::CarouselCardSizeRequested, this,
-            [this](u8 index) {
-                UISettings::values.carousel_card_size = index;
-                carousel_view->viewport()->update();
-                emit SaveConfig();
-            });
     connect(customize_panel, &HomeCustomizePanel::CarouselSideCountRequested, this,
             [this](u8 count) {
                 UISettings::values.carousel_side_count = count;
@@ -625,31 +781,25 @@ void GameList::SetupCustomization() {
             [this](bool show) {
                 UISettings::values.carousel_banner_background = show;
                 surface->SetBannerGame(carousel_view->CenteredProgramId());
+                if (show) {
+                    surface->RefreshBanner();
+                }
+                surface->update();
                 carousel_view->viewport()->update();
                 emit SaveConfig();
             });
-    // The backdrop follows the carousel's centered game, including a slide's destination.
     connect(carousel_view, &GameCarousel::CenteredGameChanged, surface,
             &HomeSurface::SetBannerGame);
 
-    // Button hints, shown once a controller has been used.
     controller_hints = new QLabel(search_field);
     controller_hints->hide();
     search_field->AddTrailingWidget(controller_hints);
 
-    customize_button = new QToolButton(search_field);
-    customize_button->setObjectName(QStringLiteral("homeCustomizeButton"));
-    customize_button->setCheckable(true);
-    customize_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    customize_button->setText(tr("Customize"));
-    customize_button->setToolTip(tr("Customize Home Screen"));
-    RefreshCustomizeButtonIcon();
+    customize_button = search_field->CustomizeButton();
     connect(customize_button, &QAbstractButton::clicked, this, [this] {
         ShowCustomizePanel(!(customize_panel->isVisible() && customize_panel->maximumWidth() > 0));
     });
-    search_field->AddTrailingWidget(customize_button);
 
-    // Restore the saved background kind, and with it the saved picture when it is the kind.
     apply_background(
         HomeBackground::KindFromInt(UISettings::values.home_background_kind.GetValue()));
 }
@@ -666,28 +816,41 @@ void GameList::UpdateControllerHints() {
     controller_hints->show();
 }
 
-void GameList::RefreshCustomizeButtonIcon() {
-    const int size = style()->pixelMetric(QStyle::PM_SmallIconSize, nullptr, customize_button);
-    customize_button->setIcon(QIcon::fromTheme(
-        QStringLiteral("preferences-desktop-symbolic"),
-        HomeGlyphs::Brush(palette().color(QPalette::ButtonText), devicePixelRatioF(), size)));
-}
-
 QPropertyAnimation* GameList::MakeSlideAnimation(QWidget* panel) {
     auto* animation = new QPropertyAnimation(panel, "maximumWidth", this);
     animation->setDuration(180);
     animation->setEasingCurve(QEasingCurve::OutCubic);
-    connect(animation, &QPropertyAnimation::valueChanged, this, [this] {
-        if (panels_overlay) {
+    connect(animation, &QPropertyAnimation::valueChanged, this, [this, panel, animation] {
+        if (animation->property("floating").toBool()) {
+            const int panel_width = panel->maximumWidth();
+            panel->setGeometry(width() - panel_width, 0, panel_width, height());
+            panel->raise();
+        } else if (panels_overlay) {
             UpdatePanelPlacement();
         }
     });
-    connect(animation, &QPropertyAnimation::finished, this, [this, panel] {
+    connect(animation, &QPropertyAnimation::finished, this, [this, panel, animation] {
         if (panel->maximumWidth() == 0) {
             const bool had_focus = panel->isAncestorOf(QApplication::focusWidget());
             panel->hide();
             if (had_focus) {
                 m_currentView->setFocus();
+            }
+        }
+        if (animation->property("floating").toBool()) {
+            animation->setProperty("floating", false);
+            auto*& space = panel == customize_panel ? customize_panel_space : details_panel_space;
+            if (space) {
+                outer_layout->removeItem(space);
+                delete space;
+                space = nullptr;
+            }
+            if (!panels_overlay) {
+                outer_layout->insertWidget(panel == customize_panel ? 1 : outer_layout->count(),
+                                           panel);
+                outer_layout->activate();
+            } else {
+                UpdatePanelPlacement();
             }
         }
     });
@@ -699,6 +862,19 @@ void GameList::SetupPanelResize(HomeSidePanel* panel, QPropertyAnimation* animat
     panel->SetPreferredWidth(static_cast<int>(setting.GetValue()));
     connect(panel, &HomeSidePanel::WidthDragged, this, [this, panel, animation](int width) {
         animation->stop();
+        auto*& space = panel == customize_panel ? customize_panel_space : details_panel_space;
+        if (space) {
+            outer_layout->removeItem(space);
+            delete space;
+            space = nullptr;
+        }
+        if (animation->property("floating").toBool()) {
+            animation->setProperty("floating", false);
+            if (!panels_overlay) {
+                outer_layout->insertWidget(panel == customize_panel ? 1 : outer_layout->count(),
+                                           panel);
+            }
+        }
         panel->setMaximumWidth(width);
         UpdatePanelPlacement();
     });
@@ -709,13 +885,22 @@ void GameList::SetupPanelResize(HomeSidePanel* panel, QPropertyAnimation* animat
 }
 
 void GameList::UpdatePanelPlacement() {
-    // Below this width, docking a sidebar would leave too little room for the games.
     constexpr int OverlayBelowWidth = 900;
     const bool overlay = width() < OverlayBelowWidth;
     if (overlay != panels_overlay) {
         panels_overlay = overlay;
         for (QWidget* panel : {static_cast<QWidget*>(customize_panel),
                                static_cast<QWidget*>(details_panel)}) {
+            auto* animation = panel == customize_panel ? customize_animation : details_animation;
+            if (animation && animation->property("floating").toBool()) {
+                auto*& space = panel == customize_panel ? customize_panel_space : details_panel_space;
+                if (overlay && space) {
+                    outer_layout->removeItem(space);
+                    delete space;
+                    space = nullptr;
+                }
+                continue;
+            }
             if (overlay) {
                 outer_layout->removeWidget(panel);
             } else {
@@ -745,13 +930,37 @@ void GameList::resizeEvent(QResizeEvent* event) {
 }
 
 void GameList::SlidePanel(QWidget* panel, QPropertyAnimation* animation, int width) {
+    if (width > 0 && panel->isVisible() &&
+        ((animation->state() == QAbstractAnimation::Running &&
+          animation->endValue().toInt() == width) ||
+         (animation->state() == QAbstractAnimation::Stopped && panel->maximumWidth() == width))) {
+        return;
+    }
+    animation->stop();
+    if (width == 0 && panel->isHidden()) {
+        return;
+    }
+    auto*& space = panel == customize_panel ? customize_panel_space : details_panel_space;
+    if (space) {
+        outer_layout->removeItem(space);
+        delete space;
+        space = nullptr;
+    }
+    if (!panels_overlay && !animation->property("floating").toBool()) {
+        outer_layout->removeWidget(panel);
+        animation->setProperty("floating", true);
+    }
+    if (!panels_overlay && width > 0) {
+        space = new QSpacerItem(width, 0, QSizePolicy::Fixed, QSizePolicy::Minimum);
+        outer_layout->insertSpacerItem(panel == customize_panel ? 1 : outer_layout->count(), space);
+    }
+    outer_layout->activate();
     if (width > 0) {
         panel->show();
         UpdatePanelPlacement();
     } else if (panel->isHidden()) {
         return;
     }
-    animation->stop();
     animation->setStartValue(panel->maximumWidth());
     animation->setEndValue(width);
     animation->start();
@@ -786,12 +995,11 @@ void GameList::SetupGameDetails() {
             ShowGameDetails(current);
         }
     });
-    click_timer = new QTimer(this);
-    click_timer->setSingleShot(true);
-    connect(click_timer, &QTimer::timeout, this, [this] {
-        if (clicked_index.isValid()) {
-            ShowGameDetails(clicked_index);
-        }
+    double_click_timer = new QTimer(this);
+    double_click_timer->setSingleShot(true);
+    connect(double_click_timer, &QTimer::timeout, this, [this] {
+        qApp->removeEventFilter(this);
+        clicked_index = QPersistentModelIndex{};
     });
     details_pool = new QThreadPool(this);
     details_pool->setMaxThreadCount(1);
@@ -805,7 +1013,6 @@ void GameList::SetupGameDetails() {
     connect(details_panel, &GameDetailsPanel::ConfigureRequested, this, [this] {
         const GameDetailsInfo& game = details_panel->Game();
         emit OpenPerGameGeneralRequested(game.path.toStdString());
-        // The dialog is modal: refresh the custom settings and add-on state it may have changed.
         if (details_index.isValid()) {
             LoadGameDetailsExtras(game.program_id, game.path);
         }
@@ -834,7 +1041,6 @@ void GameList::SetupGameDetails() {
         menu.exec(pos);
     });
     connect(details_panel, &GameDetailsPanel::IconChanged, this, &GameList::UpdateGameIcon);
-    // A saved or removed banner changes the backdrop pixels without changing the centered game.
     connect(details_panel, &GameDetailsPanel::HeroChanged, this,
             [this](u64) { surface->RefreshBanner(); });
 
@@ -857,7 +1063,6 @@ void GameList::ApplyDisabledAddOns(u64 program_id, const QString& path,
 }
 
 void GameList::RefreshAddOnsRow(u64 program_id, const QString& path) {
-    // Only this game's Add-ons column and version change; a full rescan would reload every row.
     details_pool->start([guard = QPointer<GameList>(this), vfs_ = vfs, &system_ = system,
                          program_id, path] {
         const auto file = Core::GetGameFileFromPath(vfs_, path.toStdString());
@@ -883,7 +1088,6 @@ void GameList::RefreshAddOnsRow(u64 program_id, const QString& path) {
                     break;
                 }
             }
-            // The same game can appear under its directory and under Favorites.
             const std::function<void(QStandardItem*)> visit = [&](QStandardItem* parent) {
                 for (int row = 0; row < parent->rowCount(); ++row) {
                     QStandardItem* child = parent->child(row, 0);
@@ -918,7 +1122,6 @@ void GameList::ShowGameDetailsForPath(const QString& path) {
 }
 
 QModelIndex GameList::FindGame(const QString& path) const {
-    // Loose dumps boot <dir>/main while the list holds <dir>.
     const auto matches = [&](const QString& item_path) {
         return !item_path.isEmpty() &&
                (item_path == path || path.startsWith(item_path + QLatin1Char('/')) ||
@@ -935,7 +1138,6 @@ QModelIndex GameList::FindGame(const QString& path) const {
             const auto type = child->data(GameListItem::TypeRole).value<GameListItemType>();
             if (type == GameListItemType::Game &&
                 matches(child->data(GameListItemPath::FullPathRole).toString())) {
-                // Prefer the row under its directory over the copy under Favorites.
                 if (!in_favorites) {
                     return child->index();
                 }
@@ -955,11 +1157,162 @@ QModelIndex GameList::FindGame(const QString& path) const {
     return found.isValid() ? found : favorite_match;
 }
 
+namespace {
+
+bool HasBootableApplicationProgram(const FileSys::VirtualFile& file, Loader::FileType file_type,
+                                   u64 launch_program_id, std::size_t launch_program_index,
+                                   u64 target_program_id) {
+    const auto has_nsp_program = [&](const FileSys::NSP& nsp) {
+        if (nsp.GetStatus() != Loader::ResultStatus::Success) {
+            return false;
+        }
+        if (nsp.IsExtractedType()) {
+            return nsp.GetExtractedTitleID() == target_program_id &&
+                   Loader::IsBootableGameContainer(file, file_type, launch_program_id,
+                                                   launch_program_index);
+        }
+        return nsp.GetProgramTitleID() == target_program_id &&
+               nsp.GetProgramStatus() == Loader::ResultStatus::Success &&
+               nsp.GetNCA(target_program_id, FileSys::ContentRecordType::Program,
+                          FileSys::TitleType::Application) != nullptr;
+    };
+    if (file_type == Loader::FileType::NSP || file_type == Loader::FileType::NSZ) {
+        const FileSys::NSP nsp{file, launch_program_id, launch_program_index};
+        return has_nsp_program(nsp);
+    }
+    if (file_type == Loader::FileType::XCI || file_type == Loader::FileType::XCZ) {
+        const FileSys::XCI xci{file, launch_program_id, launch_program_index};
+        if (xci.GetStatus() == Loader::ResultStatus::Success) {
+            const auto secure_nsp = xci.GetSecurePartitionNSP();
+            if (secure_nsp != nullptr && secure_nsp->GetStatus() == Loader::ResultStatus::Success) {
+                return has_nsp_program(*secure_nsp);
+            }
+        }
+        if (file_type == Loader::FileType::XCZ) {
+            const FileSys::NSP nsp{file, launch_program_id, launch_program_index};
+            return has_nsp_program(nsp);
+        }
+        return false;
+    }
+    return Loader::IsBootableGameContainer(file, file_type, launch_program_id,
+                                           launch_program_index);
+}
+
+bool IsBootableCandidate(Core::System& system, const FileSys::VirtualFilesystem& vfs,
+                         const QString& candidate_path, u64 program_id) {
+    const auto file = Core::GetGameFileFromPath(vfs, candidate_path.toUtf8().constData());
+    if (!file) {
+        return false;
+    }
+    u64 launch_program_id = program_id;
+    std::size_t launch_program_index = 0;
+    if (program_id > static_cast<u64>(Service::AM::AppletProgramId::MaxProgramId)) {
+        launch_program_id = FileSys::GetBaseTitleID(program_id);
+        launch_program_index = static_cast<std::size_t>(program_id - launch_program_id);
+    }
+    const auto loader = Loader::GetLoader(system, file, launch_program_id, launch_program_index);
+    if (!loader) {
+        return false;
+    }
+    const auto file_type = loader->GetFileType();
+    if (file_type == Loader::FileType::Error || file_type == Loader::FileType::Unknown) {
+        return false;
+    }
+    u64 selected_program_id = 0;
+    if (loader->ReadProgramId(selected_program_id) != Loader::ResultStatus::Success ||
+        selected_program_id != program_id) {
+        return false;
+    }
+    if (file_type == Loader::FileType::NCA) {
+        const auto candidate_type = Loader::IdentifyFile(file);
+        if (candidate_type != Loader::FileType::NCA) {
+            if (!Loader::IsContainerType(candidate_type)) {
+                return true;
+            }
+            return HasBootableApplicationProgram(file, candidate_type, launch_program_id,
+                                                 launch_program_index, program_id);
+        }
+        const FileSys::NCA nca{file};
+        if (nca.GetStatus() != Loader::ResultStatus::Success ||
+            nca.GetType() != FileSys::NCAContentType::Program) {
+            return false;
+        }
+        auto exefs = nca.GetExeFS();
+        if (exefs == nullptr) {
+            const auto update_nca = system.GetContentProvider().GetEntry(
+                FileSys::GetUpdateTitleID(nca.GetTitleId()), FileSys::ContentRecordType::Program);
+            if (update_nca != nullptr) {
+                exefs = update_nca->GetExeFS();
+            }
+        }
+        return exefs != nullptr;
+    }
+    if (Loader::IsContainerType(file_type)) {
+        return HasBootableApplicationProgram(file, file_type, launch_program_id,
+                                             launch_program_index, program_id);
+    }
+    return true;
+}
+
+}
+
+QString GameList::FindGamePathByProgramId(u64 program_id) const {
+    if (program_id == 0) {
+        return {};
+    }
+    const u64 base_program_id = FileSys::GetBaseTitleID(program_id);
+    u64 wanted_row_id = program_id;
+    const std::function<QString(QStandardItem*)> visit = [&](QStandardItem* parent) -> QString {
+        for (int row = 0; row < parent->rowCount(); ++row) {
+            QStandardItem* child = parent->child(row, 0);
+            if (!child) {
+                continue;
+            }
+            const auto type = child->data(GameListItem::TypeRole).value<GameListItemType>();
+            const u64 item_program_id = child->data(GameListItemPath::ProgramIdRole).toULongLong();
+            if (type == GameListItemType::Game && item_program_id == wanted_row_id) {
+                const QString file_path = child->data(GameListItemPath::FullPathRole).toString();
+                const QFileInfo file_info(file_path);
+                if (file_info.exists()) {
+                    QString candidate_path;
+                    if (file_info.isDir()) {
+                        const QDir dir{file_path};
+                        const QStringList matching_main =
+                            dir.entryList({QStringLiteral("main")}, QDir::Files);
+                        if (matching_main.size() == 1) {
+                            candidate_path = dir.path() + QDir::separator() + matching_main[0];
+                        }
+                    } else {
+                        candidate_path = file_path;
+                    }
+                    if (!candidate_path.isEmpty() &&
+                        IsBootableCandidate(system, vfs, candidate_path, program_id)) {
+                        return candidate_path;
+                    }
+                }
+            }
+            if (const QString found = visit(child); !found.isEmpty()) {
+                return found;
+            }
+        }
+        return {};
+    };
+    if (QString exact = visit(item_model->invisibleRootItem()); !exact.isEmpty() ||
+                                                                base_program_id == program_id) {
+        return exact;
+    }
+    wanted_row_id = base_program_id;
+    return visit(item_model->invisibleRootItem());
+}
+
 bool GameList::RevealPendingGame() {
     if (pending_details_path.isEmpty()) {
         return false;
     }
-    const QModelIndex index = FindGame(pending_details_path);
+    QModelIndex index = FindGame(pending_details_path);
+    if (!m_isTreeMode) {
+        index = flat_model->mapFromSource(index);
+    }
     if (!index.isValid()) {
         return false;
     }
@@ -975,14 +1328,12 @@ void GameList::OnItemClicked(const QModelIndex& index) {
     if (type.value<GameListItemType>() != GameListItemType::Game) {
         return;
     }
-    // An open sidebar follows the click at once; a closed one waits so a double-click only
-    // starts the game.
-    if (details_panel->isVisible() && details_panel->maximumWidth() > 0) {
-        ShowGameDetails(index);
-        return;
+    if (m_currentView != carousel_view) {
+        clicked_index = index;
+        qApp->installEventFilter(this);
+        double_click_timer->start(QApplication::doubleClickInterval());
     }
-    clicked_index = index;
-    click_timer->start(QApplication::doubleClickInterval());
+    ShowGameDetails(index);
 }
 
 GameDetailsInfo GameList::MakeDetailsInfo(const QModelIndex& selected, bool with_icon) const {
@@ -1007,7 +1358,6 @@ GameDetailsInfo GameList::MakeDetailsInfo(const QModelIndex& selected, bool with
     if (!with_icon) {
         return info;
     }
-    // Prefer the full-size custom icon; list icons are scaled down to the icon size setting.
     if (QtCommon::GameArt::HasIcon(info.program_id)) {
         info.icon.load(QtCommon::GameArt::IconPath(info.program_id));
     }
@@ -1061,7 +1411,6 @@ void GameList::LoadGameDetailsExtras(u64 program_id, const QString& path) {
             system_.GetContentProviderUnion(), loader.get());
         const FileSys::PatchManager patch_manager{program_id, system_.GetFileSystemController(),
                                                   content};
-        // Same rules as the per-game Add-Ons tab: one update at most is enabled.
         bool has_enabled_update = false;
         for (const auto& patch : patch_manager.GetPatches(update_raw, packed_add_ons)) {
             GameAddOn add_on;
@@ -1116,7 +1465,7 @@ void GameList::HideGameDetails() {
 }
 
 void GameList::UpdateGameIcon(u64 program_id) {
-    const u32 size = UISettings::values.game_icon_size.GetValue();
+    const u32 size = UISettings::MaxGameIconSize;
     QPixmap custom;
     if (QtCommon::GameArt::HasIcon(program_id)) {
         custom.load(QtCommon::GameArt::IconPath(program_id));
@@ -1125,7 +1474,6 @@ void GameList::UpdateGameIcon(u64 program_id) {
         }
     }
 
-    // The same game can appear under its directory and under Favorites.
     const std::function<void(QStandardItem*)> visit = [&](QStandardItem* parent) {
         for (int row = 0; row < parent->rowCount(); ++row) {
             QStandardItem* child = parent->child(row, 0);
@@ -1153,6 +1501,20 @@ void GameList::UpdateGameIcon(u64 program_id) {
         }
         details_panel->SetIcon(icon);
     }
+}
+
+void GameList::ApplyThemeBackgroundColor(const QColor& color) {
+    if (HomeBackground::KindFromInt(UISettings::values.home_background_kind.GetValue()) !=
+            HomeBackground::Kind::Solid ||
+        background->Color() == color) {
+        return;
+    }
+
+    UISettings::values.home_background_color = color.name().toStdString();
+    background->SetSolid(color);
+    UpdateViewTransparency();
+    customize_panel->SyncFromSettings();
+    emit SaveConfig();
 }
 
 void GameList::SetHomeBackground(const QString& path) {
@@ -1195,15 +1557,8 @@ void GameList::UpdateViewTransparency() {
         return;
     }
 
-    QColor alternate = palette().color(QPalette::AlternateBase);
-    alternate.setAlpha(110);
     tree_view->setStyleSheet(
-        QStringLiteral("QTreeView{ border: none; background: transparent; "
-                       "alternate-background-color: rgba(%1, %2, %3, %4); }")
-            .arg(alternate.red())
-            .arg(alternate.green())
-            .arg(alternate.blue())
-            .arg(alternate.alpha()));
+        QStringLiteral("QTreeView{ border: none; background: transparent; }"));
     const QString list_style =
         QStringLiteral("QListView{ border: none; background: transparent; }");
     grid_view->setStyleSheet(list_style);
@@ -1212,32 +1567,25 @@ void GameList::UpdateViewTransparency() {
 
 void GameList::OnTextChanged(const QString& new_text) {
     const QString edit_filter_text = new_text.toLower();
-
     if (m_isTreeMode) {
         tree_view->ApplyFilter(edit_filter_text, item_model);
     } else {
-        grid_view->ApplyFilter(edit_filter_text, item_model);
-        carousel_view->ApplyFilter(edit_filter_text, item_model);
+        grid_view->ApplyFilter(edit_filter_text, flat_model, m_currentView == grid_view);
+        carousel_view->ApplyFilter(edit_filter_text, flat_model);
     }
-}
-
-void GameList::OnFilterCloseClicked() {
-    main_window->filterBarSetChecked(false);
 }
 
 void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
     emit ShowList(!item_model->IsEmpty());
 
-    // favorites row
-    if (m_isTreeMode) {
+    if (item_model->rowCount() > 0) {
         tree_view->setRowHidden(0, item_model->invisibleRootItem()->index(),
                                 UISettings::values.favorited_ids.size() == 0);
         tree_view->setExpanded(item_model->invisibleRootItem()->child(0)->index(),
                                UISettings::values.favorites_expanded.GetValue());
     }
 
-    // restore collapsed/expanded flags
-    if (m_isTreeMode) {
+    {
         const auto* root = item_model->invisibleRootItem();
         for (int i = 1; i < root->rowCount() - 1; ++i) {
             const auto* dir_item = root->child(i);
@@ -1253,7 +1601,6 @@ void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
         }
     }
 
-    // Watcher updates
     auto* watcher = item_model->GetWatcher();
     auto current_watch_list = watcher->directories();
 
@@ -1261,6 +1608,8 @@ void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
     constexpr int SLICE_SIZE = 25;
 
     QStringList to_remove, to_add;
+    const QSet<QString> new_paths(watch_list.cbegin(), watch_list.cend());
+    const QSet<QString> old_paths(current_watch_list.cbegin(), current_watch_list.cend());
 
     const auto slice = [&](const QStringList& list,
                            std::function<void(const QStringList&)> callback) {
@@ -1273,18 +1622,16 @@ void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
         }
     };
 
-    // remove any paths not in the new watch list
     for (const auto& path : std::as_const(current_watch_list)) {
-        if (!watch_list.contains(path)) {
+        if (!new_paths.contains(path)) {
             to_remove.emplaceBack(path);
         }
     }
 
     slice(to_remove, [watcher](const QStringList& chunk) { watcher->removePaths(chunk); });
 
-    // add any paths not in the old watch list
     for (const auto& path : std::as_const(watch_list)) {
-        if (!current_watch_list.contains(path)) {
+        if (!old_paths.contains(path)) {
             to_add.emplaceBack(path);
         }
     }
@@ -1294,8 +1641,6 @@ void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
     m_populating = false;
     m_currentView->setEnabled(true);
 
-    // A repopulate replaces every row: reopen the game that was asked for, or close the
-    // sidebar since the game it showed is gone.
     if (RevealPendingGame()) {
         pending_details_path.clear();
     } else if (details_panel->isVisible() && !details_index.isValid()) {
@@ -1312,12 +1657,9 @@ void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
         search_field->setFocus();
     }
 
-    // TODO: carousel/grid impl.
     item_model->sort(tree_view->header()->sortIndicatorSection(),
                      tree_view->header()->sortIndicatorOrder());
 
-    // A repopulate (a directory removed, deep scan toggled) replaces the rows: apply the search
-    // text the user still has typed to them.
     if (!search_field->filterText().isEmpty()) {
         OnTextChanged(search_field->filterText());
     }
@@ -1337,6 +1679,7 @@ void GameList::UpdateIconSizes() {
     if (customize_panel) {
         customize_panel->SyncFromSettings();
     }
+    SyncBar();
 
     switch (game_list_mode) {
     case Settings::GameListMode::GridView:
@@ -1346,6 +1689,7 @@ void GameList::UpdateIconSizes() {
         carousel_view->UpdateIconSize();
         break;
     case Settings::GameListMode::TreeView:
+        tree_view->doItemsLayout();
         break;
     }
 }
@@ -1444,62 +1788,111 @@ void GameList::PopupContextMenu(const QPoint& menu_location) {
 }
 
 void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::string& path) {
-    // TODO(crueter): Refactor this and make it less bad
-    QAction* favorite = context_menu.addAction(tr("Favorite"));
-    context_menu.addSeparator();
-    QAction* start_game = context_menu.addAction(tr("Start Game"));
-    QAction* start_game_global =
-        context_menu.addAction(tr("Start Game without Custom Configuration"));
-    context_menu.addSeparator();
-    QAction* open_save_location = context_menu.addAction(tr("Open Save Data Location"));
-    QAction* open_mod_location = context_menu.addAction(tr("Open Mod Data Location"));
-    QAction* open_transferable_shader_cache =
-        context_menu.addAction(tr("Open Transferable Pipeline Cache"));
     const bool has_shader_warm = ShaderWarmFilesExist(program_id);
-    QAction* prepare_shaders = context_menu.addAction(
-        has_shader_warm ? tr("Pre-compile Shaders Again") : tr("Pre-compile Shaders"));
-    QAction* delete_shader_warm = nullptr;
-    if (has_shader_warm) {
-        delete_shader_warm = context_menu.addAction(tr("Delete Pre-compiled Shaders"));
-    }
-    QAction* ryujinx = context_menu.addAction(tr("Link to Ryujinx"));
+    const bool is_nup_dump = FileSys::Nup::DumpRootFromMain(
+        std::filesystem::path{Common::FS::ToU8String(path)}).has_value();
+    const bool is_nup_archive =
+        !is_nup_dump &&
+        QString::fromStdString(path).endsWith(QStringLiteral(".nup"), Qt::CaseInsensitive);
+
+    QAction* favorite = context_menu.addAction(
+        MenuIcons::Make(UISettings::values.favorited_ids.contains(program_id)
+                            ? MenuIcons::Glyph::StarFilled
+                            : MenuIcons::Glyph::StarOutline),
+        tr("Favorite"));
     context_menu.addSeparator();
-    QMenu* remove_menu = context_menu.addMenu(tr("Remove"));
+    QAction* start_game =
+        context_menu.addAction(MenuIcons::Make(MenuIcons::Glyph::Play), tr("Start Game"));
+    QMenu* start_options_menu =
+        context_menu.addMenu(MenuIcons::Make(MenuIcons::Glyph::Configure),
+                             tr("Start Game Options"));
+    QAction* start_game_custom =
+        start_options_menu->addAction(tr("Start Game with Custom Configuration"));
+    QAction* start_game_global =
+        start_options_menu->addAction(tr("Start Game without Custom Configuration"));
+    context_menu.addSeparator();
+
+    QMenu* folders_menu =
+        context_menu.addMenu(MenuIcons::Make(MenuIcons::Glyph::Folder), tr("Open Data Folders"));
+    QAction* open_save_location = folders_menu->addAction(
+        MenuIcons::Make(MenuIcons::Glyph::SaveData), tr("Open Save Data Location"));
+    QAction* open_mod_location = folders_menu->addAction(
+        MenuIcons::Make(MenuIcons::Glyph::ModData), tr("Open Mod Data Location"));
+    QAction* open_transferable_shader_cache = folders_menu->addAction(
+        MenuIcons::Make(MenuIcons::Glyph::PipelineCache), tr("Open Transferable Pipeline Cache"));
+    QAction* prepare_shaders = context_menu.addAction(
+        MenuIcons::Make(MenuIcons::Glyph::Sparkles),
+        has_shader_warm ? tr("Pre-compile Shaders Again") : tr("Pre-compile Shaders"));
+    context_menu.addSeparator();
+
+    QMenu* remove_menu =
+        context_menu.addMenu(MenuIcons::Make(MenuIcons::Glyph::Trash), tr("Remove"));
     QAction* remove_update = remove_menu->addAction(tr("Remove Installed Update"));
     QAction* remove_dlc = remove_menu->addAction(tr("Remove All Installed DLC"));
     QAction* remove_custom_config = remove_menu->addAction(tr("Remove Custom Configuration"));
     QAction* remove_cache_storage = remove_menu->addAction(tr("Remove Cache Storage"));
+    remove_menu->addSeparator();
     QAction* remove_gl_shader_cache = remove_menu->addAction(tr("Remove OpenGL Pipeline Cache"));
     QAction* remove_vk_shader_cache = remove_menu->addAction(tr("Remove Vulkan Pipeline Cache"));
-    remove_menu->addSeparator();
     QAction* remove_shader_cache = remove_menu->addAction(tr("Remove All Pipeline Caches"));
+    QAction* delete_shader_warm = nullptr;
+    if (has_shader_warm) {
+        delete_shader_warm = remove_menu->addAction(tr("Remove Pre-compiled Shaders"));
+    }
+    remove_menu->addSeparator();
     QAction* remove_all_content = remove_menu->addAction(tr("Remove All Installed Contents"));
-    QMenu* play_time_menu = context_menu.addMenu(tr("Manage Play Time"));
+
+    QMenu* play_time_menu =
+        context_menu.addMenu(MenuIcons::Make(MenuIcons::Glyph::Clock), tr("Manage Play Time"));
     QAction* set_play_time = play_time_menu->addAction(tr("Edit Play Time Data"));
     QAction* remove_play_time_data = play_time_menu->addAction(tr("Remove Play Time Data"));
-    const bool is_nup_archive =
-        !FileSys::Nup::DumpRootFromMain(path) &&
-        QString::fromStdString(path).endsWith(QStringLiteral(".nup"), Qt::CaseInsensitive);
-    // Music extraction reads the Alto-family Sound tree straight out of a NUP archive or a
-    // loose dump; other content types (installed NSPs, XCI) are not supported.
+
+    QMenu* dump_menu =
+        context_menu.addMenu(MenuIcons::Make(MenuIcons::Glyph::Dump), tr("Dump Assets"));
     QAction* extract_music = nullptr;
-    if (is_nup_archive || FileSys::Nup::DumpRootFromMain(path)) {
-        extract_music = context_menu.addAction(tr("Dump Audio"));
+    if (is_nup_archive || is_nup_dump) {
+        extract_music = dump_menu->addAction(tr("Dump Audio"));
         extract_music->setEnabled(!nup_conversion_running);
     }
     QAction* extract_nup = nullptr;
     if (is_nup_archive) {
-        extract_nup = context_menu.addAction(tr("Dump NUP..."));
+        extract_nup = dump_menu->addAction(tr("Dump NUP..."));
         extract_nup->setEnabled(!nup_conversion_running);
     }
-    QMenu* dump_romfs_menu = context_menu.addMenu(tr("Dump RomFS"));
-    QAction* dump_romfs = dump_romfs_menu->addAction(tr("Dump RomFS"));
-    QAction* dump_romfs_sdmc = dump_romfs_menu->addAction(tr("Dump RomFS to SDMC"));
-    QAction* verify_integrity = context_menu.addAction(tr("Verify Integrity"));
-    QAction* copy_tid = context_menu.addAction(tr("Copy Title ID to Clipboard"));
+    QAction* dump_romfs = dump_menu->addAction(tr("Dump RomFS"));
+    QAction* dump_romfs_sdmc = dump_menu->addAction(tr("Dump RomFS to SDMC"));
+    const auto lower_path = QString::fromStdString(path).toLower();
+    const bool can_dump_exefs =
+        is_nup_dump || is_nup_archive || lower_path.endsWith(QStringLiteral(".nsp")) ||
+        lower_path.endsWith(QStringLiteral(".nsz")) || lower_path.endsWith(QStringLiteral(".xci")) ||
+        lower_path.endsWith(QStringLiteral(".xcz")) || lower_path.endsWith(QStringLiteral(".nca")) ||
+        lower_path.endsWith(QStringLiteral(".nx"));
+    QAction* dump_exefs =
+        can_dump_exefs ? dump_menu->addAction(tr("Dump ExeFS")) : nullptr;
+
+    QAction* verify_integrity =
+        context_menu.addAction(MenuIcons::Make(MenuIcons::Glyph::Verify), tr("Verify Integrity"));
+    QAction* copy_tid = context_menu.addAction(MenuIcons::Make(MenuIcons::Glyph::Copy),
+                                               tr("Copy Title ID to Clipboard"));
+
+#ifdef EGLANTINE_NX_TOOLS
+    const bool can_convert_nx = NxTools::CanConvert(path);
+#else
+    const bool can_convert_nx = false;
+#endif
+    QMenu* convert_menu = nullptr;
+    if (is_nup_dump && can_convert_nx) {
+        convert_menu = context_menu.addMenu(MenuIcons::Make(MenuIcons::Glyph::Convert),
+                                            tr("Convert ROM"));
+    }
+    const auto add_convert_action = [&](const QString& text) {
+        return convert_menu ? convert_menu->addAction(text)
+                            : context_menu.addAction(MenuIcons::Make(MenuIcons::Glyph::Convert),
+                                                     text);
+    };
     QAction* convert_nup = nullptr;
-    if (FileSys::Nup::DumpRootFromMain(path)) {
-        convert_nup = context_menu.addAction(tr("Convert to NUP..."));
+    if (is_nup_dump) {
+        convert_nup = add_convert_action(tr("Convert to NUP..."));
         convert_nup->setEnabled(!nup_conversion_running);
     }
     QAction* convert_nx = nullptr;
@@ -1508,14 +1901,15 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     QAction* remove_from_nx = nullptr;
     QAction* edit_nx_metadata = nullptr;
 #ifdef EGLANTINE_NX_TOOLS
-    if (NxTools::CanConvert(path)) {
-        convert_nx = context_menu.addAction(tr("Convert to NX..."));
+    if (can_convert_nx) {
+        convert_nx = add_convert_action(tr("Convert to NX..."));
         convert_nx->setEnabled(!nx_tool_running);
     }
     if (NxTools::IsNxArchive(path)) {
-        extract_nx = context_menu.addAction(tr("Dump NX..."));
+        extract_nx = dump_menu->addAction(tr("Dump NX..."));
         extract_nx->setEnabled(!nx_tool_running);
-        QMenu* nx_menu = context_menu.addMenu(tr("Manage NX Archive"));
+        QMenu* nx_menu = context_menu.addMenu(MenuIcons::Make(MenuIcons::Glyph::Archive),
+                                              tr("Manage NX Archive"));
         add_to_nx = nx_menu->addAction(tr("Add Update or DLC..."));
         remove_from_nx = nx_menu->addAction(tr("Remove Update or DLC..."));
         nx_menu->addSeparator();
@@ -1524,7 +1918,8 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     }
 #endif
 #if !defined(__APPLE__)
-    QMenu* shortcut_menu = context_menu.addMenu(tr("Create Shortcut"));
+    QMenu* shortcut_menu =
+        context_menu.addMenu(MenuIcons::Make(MenuIcons::Glyph::Shortcut), tr("Create Shortcut"));
     QAction* create_desktop_shortcut = shortcut_menu->addAction(tr("Add to Desktop"));
     QAction* create_applications_menu_shortcut =
         shortcut_menu->addAction(tr("Add to Applications Menu"));
@@ -1532,13 +1927,16 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     context_menu.addSeparator();
     QAction* edit_nup = nullptr;
     if (is_nup_archive) {
-        edit_nup = context_menu.addAction(tr("Edit NUP Metadata..."));
+        edit_nup = context_menu.addAction(MenuIcons::Make(MenuIcons::Glyph::Pencil),
+                                          tr("Edit NUP Metadata..."));
         edit_nup->setEnabled(!nup_conversion_running);
     }
-    QAction* properties = context_menu.addAction(tr("Configure Game"));
+    QAction* properties = context_menu.addAction(MenuIcons::Make(MenuIcons::Glyph::Configure),
+                                                 tr("Configure Game"));
     if (Settings::FindGamePreset(program_id) != nullptr) {
         QAction* reset_settings_prompt =
-            context_menu.addAction(tr("Show Recommended Settings Prompt Again"));
+            context_menu.addAction(MenuIcons::Make(MenuIcons::Glyph::Info),
+                                   tr("Show Recommended Settings Prompt Again"));
         reset_settings_prompt->setToolTip(
             tr("Ask about recommended settings the next time you start this game from the game "
                "list."));
@@ -1547,8 +1945,7 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     }
 
     favorite->setVisible(program_id != 0);
-    favorite->setCheckable(true);
-    favorite->setChecked(UISettings::values.favorited_ids.contains(program_id));
+    folders_menu->menuAction()->setVisible(program_id != 0);
     open_save_location->setVisible(program_id != 0);
     open_mod_location->setVisible(program_id != 0);
     open_transferable_shader_cache->setVisible(program_id != 0);
@@ -1566,6 +1963,8 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
         emit OpenFolderRequested(program_id, GameListOpenTarget::SaveData, path);
     });
     connect(start_game, &QAction::triggered, this,
+            [this, path]() { emit BootGame(QString::fromStdString(path), StartGameType::Normal); });
+    connect(start_game_custom, &QAction::triggered, this,
             [this, path]() { emit BootGame(QString::fromStdString(path), StartGameType::Normal); });
     connect(start_game_global, &QAction::triggered, this,
             [this, path]() { emit BootGame(QString::fromStdString(path), StartGameType::Global); });
@@ -1620,6 +2019,11 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     connect(dump_romfs_sdmc, &QAction::triggered, this, [this, program_id, path]() {
         emit DumpRomFSRequested(program_id, path, DumpRomFSTarget::SDMC);
     });
+    if (dump_exefs) {
+        connect(dump_exefs, &QAction::triggered, this, [this, program_id, path]() {
+            emit DumpExeFSRequested(program_id, path);
+        });
+    }
     connect(verify_integrity, &QAction::triggered, this,
             [this, path]() { emit VerifyIntegrityRequested(path); });
     connect(copy_tid, &QAction::triggered, this,
@@ -1665,9 +2069,6 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
 #endif
     connect(properties, &QAction::triggered, this,
             [this, path]() { emit OpenPerGameGeneralRequested(path); });
-
-    connect(ryujinx, &QAction::triggered, this,
-            [this, program_id]() { emit LinkToRyujinxRequested(program_id); });
 };
 
 void GameList::AddCustomDirPopup(QMenu& context_menu, QModelIndex selected) {
@@ -1686,8 +2087,6 @@ void GameList::AddCustomDirPopup(QMenu& context_menu, QModelIndex selected) {
     });
     connect(delete_dir, &QAction::triggered, this, [this, &game_dir] {
         UISettings::values.game_dirs.removeOne(game_dir);
-        // Repopulate instead of removing the row: a running worker adds games under the
-        // directory rows it created, and the other rows' GameDirRole indices would shift.
         PopulateAsync(UISettings::values.game_dirs);
     });
 }
@@ -1752,9 +2151,6 @@ void GameList::changeEvent(QEvent* event) {
         RetranslateUI();
     } else if (event->type() == QEvent::PaletteChange && background) {
         UpdateViewTransparency();
-        if (customize_button) {
-            RefreshCustomizeButtonIcon();
-        }
     }
 
     QWidget::changeEvent(event);
@@ -1786,6 +2182,26 @@ bool GameList::eventFilter(QObject* obj, QEvent* event) {
     if (!m_currentView) {
         return QWidget::eventFilter(obj, event);
     }
+    if (double_click_timer && double_click_timer->isActive() &&
+        (event->type() == QEvent::MouseButtonPress ||
+         event->type() == QEvent::MouseButtonDblClick)) {
+        const auto* mouse = static_cast<QMouseEvent*>(event);
+        const auto* widget = qobject_cast<QWidget*>(obj);
+        if (widget && mouse->button() == Qt::LeftButton) {
+            const bool same_click = widget->window() == window() &&
+                                    (mouse->globalPosition().toPoint() - clicked_global_pos)
+                                            .manhattanLength() <=
+                                        QApplication::styleHints()->mouseDoubleClickDistance();
+            const QPersistentModelIndex index = clicked_index;
+            double_click_timer->stop();
+            qApp->removeEventFilter(this);
+            clicked_index = QPersistentModelIndex{};
+            if (same_click && index.isValid()) {
+                ValidateEntry(index);
+                return true;
+            }
+        }
+    }
     if (obj == m_currentView && event->type() == QEvent::KeyPress) {
         const auto* key_event = static_cast<QKeyEvent*>(event);
         switch (key_event->key()) {
@@ -1802,14 +2218,12 @@ bool GameList::eventFilter(QObject* obj, QEvent* event) {
                 return true;
             }
             break;
-        // The Menu key, and controller +: the game's options.
         case Qt::Key_Menu:
             if (m_currentView->currentIndex().isValid()) {
                 ShowGameDetails(m_currentView->currentIndex());
                 return true;
             }
             break;
-        // Sent by controller Y and X.
         case Qt::Key_Favorites:
         case Qt::Key_Settings: {
             const QModelIndex current = m_currentView->currentIndex();
@@ -1833,7 +2247,6 @@ bool GameList::eventFilter(QObject* obj, QEvent* event) {
         }
     }
 
-    // The carousel steps between games on the wheel itself.
     if (obj == m_currentView->viewport() && obj != carousel_view->viewport() &&
         event->type() == QEvent::Wheel) {
         QWheelEvent* wheelEvent = static_cast<QWheelEvent*>(event);
@@ -1879,11 +2292,11 @@ bool GameList::eventFilter(QObject* obj, QEvent* event) {
         return true;
     }
 
-    // The carousel reports background clicks itself, so a drag from empty space keeps the
-    // sidebar, and its centered card stays the selection.
     if (obj == m_currentView->viewport() && obj != carousel_view->viewport() &&
         event->type() == QEvent::MouseButtonPress) {
+        clicked_index = QPersistentModelIndex{};
         QMouseEvent* mouseEvent = static_cast<QMouseEvent*>(event);
+        clicked_global_pos = mouseEvent->globalPosition().toPoint();
 
         QModelIndex index = m_currentView->indexAt(mouseEvent->pos());
         if (!index.isValid()) {
@@ -1891,11 +2304,6 @@ bool GameList::eventFilter(QObject* obj, QEvent* event) {
             m_currentView->setCurrentIndex(QModelIndex());
             HideGameDetails();
         }
-    }
-
-    if (obj == grid_view->viewport() && event->type() == QEvent::Resize) {
-        grid_view->UpdateIconSize();
-        return true;
     }
 
     if (obj == carousel_view->viewport() && event->type() == QEvent::Resize) {
@@ -1911,7 +2319,7 @@ GameListPlaceholder::GameListPlaceholder(MainWindow* parent) : QWidget{parent} {
     image = new QLabel;
     text = new QLabel;
     layout->setAlignment(Qt::AlignCenter);
-    image->setPixmap(QIcon::fromTheme(QStringLiteral("plus_folder")).pixmap(200));
+    image->setPixmap(QtCommon::Icons::Pixmap(QStringLiteral("plus_folder"), 200));
 
     RetranslateUI();
     QFont font = text->font();

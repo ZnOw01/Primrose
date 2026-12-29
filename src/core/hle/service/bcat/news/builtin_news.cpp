@@ -4,9 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "common/net/net.h"
-#include "common/scm_rev.h"
 #include "core/hle/service/bcat/news/builtin_news.h"
+#include "core/hle/service/bcat/news/builtin_news_boundary.h"
 #include "core/hle/service/bcat/news/msgpack.h"
 #include "core/hle/service/bcat/news/news_storage.h"
 #include "frontend_common/update_checker.h"
@@ -15,11 +14,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 
-#include <boost/algorithm/string/replace.hpp>
-#include <boost/regex.hpp>
-#include <boost/regex/v5/regex_replace.hpp>
 #include <fmt/format.h>
-#include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <cstring>
@@ -27,12 +22,10 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
-#include <thread>
 
 namespace Service::News {
 namespace {
 
-// Cached logo data
 std::vector<u8> default_logo_small;
 std::vector<u8> default_logo_large;
 bool default_logos_loaded = false;
@@ -61,8 +54,6 @@ u32 HashToNewsId(std::string_view key) {
 }
 
 std::vector<u8> TryLoadFromDisk(const std::filesystem::path& path) {
-    if (!std::filesystem::exists(path)) return {};
-
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return {};
 
@@ -76,8 +67,6 @@ std::vector<u8> TryLoadFromDisk(const std::filesystem::path& path) {
     return data;
 }
 
-// Images are only read from the cache that earlier builds downloaded from eden-emu.dev; that site
-// has none for this project's releases.
 std::vector<u8> LoadDefaultLogo(bool large) {
     return TryLoadFromDisk(GetDefaultLogoPath(large));
 }
@@ -117,7 +106,8 @@ std::vector<u8> GetNewsImage(std::string_view news_id, bool large) {
 
 std::optional<std::string> ReadCachedJson() {
     const auto path = GetCachePath();
-    if (!std::filesystem::exists(path)) return std::nullopt;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return std::nullopt;
 
     auto content = Common::FS::ReadStringFromFile(path, Common::FS::FileType::TextFile);
     return content.empty() ? std::nullopt : std::optional{std::move(content)};
@@ -130,70 +120,13 @@ void WriteCachedJson(std::string_view json) {
     (void)Common::FS::WriteStringToFile(path, Common::FS::FileType::TextFile, json);
 }
 
-// idk but News App does not render Markdown or HTML, so remove some formatting.
-std::string SanitizeMarkdown(std::string_view markdown) {
-    std::string result;
-    result.reserve(markdown.size());
-
-    // our current structure for markdown is after "# Packages" remove everything.
-    std::string text{markdown};
-    if (auto pos = text.find("# Packages"); pos != std::string::npos) {
-        text = text.substr(0, pos);
-    }
-
-    // Fix line endings
-    boost::replace_all(text, "\r", "");
-
-    // Remove backticks
-    boost::replace_all(text, "`", "");
-
-    // Remove excessive newlines
-    static const boost::regex newlines(R"(\n\n\n+)");
-    text = boost::regex_replace(text, newlines, "\n\n");
-
-    // Remove markdown headers
-    static const boost::regex headers(R"(^#+ )");
-    text = boost::regex_replace(text, headers, "");
-
-    // Convert bullet points to something nicer
-    static const boost::regex list1(R"(^- )");
-    text = boost::regex_replace(text, list1, "• ");
-
-    static const boost::regex list2(R"(^  \* )");
-    text = boost::regex_replace(text, list2, "  • ");
-
-    // what
-    static const boost::regex list2_dash(R"(^ - )");
-    text = boost::regex_replace(text, list2_dash, "  • ");
-
-    // Convert bold/italic text into normal text
-    static const boost::regex bold(R"(\*\*(.*?)\*\*)");
-    text = boost::regex_replace(text, bold, "$1");
-
-    static const boost::regex italic(R"(\*(.*?)\*)");
-    text = boost::regex_replace(text, italic, "$1");
-
-    // Remove links and convert to normal text
-    static const boost::regex link(R"(\[([^\]]+)\]\([^)]*\))");
-    text = boost::regex_replace(text, link, "$1");
-
-    // Trim trailing whitespace/newlines
-    while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) {
-        text.pop_back();
-    }
-
-    return text;
-}
-
 std::string FormatBody(std::string body, const std::string_view &title) {
     if (body.empty()) {
         return std::string(title);
     }
 
-    // Sanitize markdown
     body = SanitizeMarkdown(body);
 
-    // Limit body length - News app has character limits
     size_t max_body_length = 4000;
     if (body.size() > max_body_length) {
         size_t cut_pos = body.rfind('\n', max_body_length);
@@ -205,7 +138,6 @@ std::string FormatBody(std::string body, const std::string_view &title) {
         }
         body = body.substr(0, cut_pos);
 
-        // Trim trailing whitespace
         while (!body.empty() && (body.back() == '\n' || body.back() == ' ')) {
             body.pop_back();
         }
@@ -218,7 +150,6 @@ std::string FormatBody(std::string body, const std::string_view &title) {
 
 void ImportReleases(const std::vector<Common::Net::Release> &releases) {
     for (const auto& rel : releases) {
-        // Only tagged releases are news; daily and branch builds are not.
         if (!UpdateChecker::ParseTag(rel.tag)) {
             continue;
         }
@@ -260,14 +191,14 @@ void ImportReleases(const std::vector<Common::Net::Release> &releases) {
     }
 }
 
-} // anonymous namespace
+}
 
 std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
                              std::string_view topic_name, u64 published_at,
                              u64 pickup_limit, u32 priority,
                              const std::vector<std::string>& languages,
                              const std::string& author,
-                             const std::vector<std::pair<std::string, std::string>>& /*assets*/,
+                             const std::vector<std::pair<std::string, std::string>>& ,
                              const std::string& html_url,
                              std::optional<u32> override_id) {
     MsgPack::Writer w;
@@ -280,7 +211,6 @@ std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
 
     w.WriteFixMap(23);
 
-    // Version infos, could exist a 2?
     w.WriteKey("version");
     w.WriteFixMap(2);
     w.WriteKey("format");
@@ -288,7 +218,6 @@ std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
     w.WriteKey("semantics");
     w.WriteUInt(1);
 
-    // Metadata
     w.WriteKey("news_id");
     w.WriteUInt(news_id);
     w.WriteKey("published_at");
@@ -300,29 +229,26 @@ std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
     w.WriteKey("deletion_priority");
     w.WriteUInt(100);
 
-    // Language
     w.WriteKey("language");
     w.WriteString(languages.empty() ? "en" : languages.front());
     w.WriteKey("supported_languages");
     w.WriteFixArray(languages.size());
     for (const auto& lang : languages) w.WriteString(lang);
 
-    // Display settings
     w.WriteKey("display_type");
     w.WriteString("NORMAL");
     w.WriteKey("topic_id");
     w.WriteString("eden");
 
-    w.WriteKey("no_photography"); // still show image
+    w.WriteKey("no_photography");
     w.WriteUInt(0);
-    w.WriteKey("surprise"); // no idea
+    w.WriteKey("surprise");
     w.WriteUInt(0);
-    w.WriteKey("bashotorya"); // no idea
+    w.WriteKey("bashotorya");
     w.WriteUInt(0);
     w.WriteKey("movie");
-    w.WriteUInt(0); // 1 = has video, movie_url must be set but we don't support it yet
+    w.WriteUInt(0);
 
-    // News Subject (Title)
     w.WriteKey("subject");
     w.WriteFixMap(2);
     w.WriteKey("caption");
@@ -330,14 +256,12 @@ std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
     w.WriteKey("text");
     w.WriteString(title.empty() ? "No title" : title);
 
-    // Topic name = who wrote it
     w.WriteKey("topic_name");
     w.WriteString("Eden");
 
     w.WriteKey("list_image");
     w.WriteBinary(img_small);
 
-    // Footer
     w.WriteKey("footer");
     w.WriteFixMap(1);
     w.WriteKey("text");
@@ -346,7 +270,6 @@ std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
     w.WriteKey("allow_domains");
     w.WriteString("^https?://github\\.com(/|$)");
 
-    // More link
     w.WriteKey("more");
     w.WriteFixMap(1);
     w.WriteKey("browser");
@@ -356,7 +279,6 @@ std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
     w.WriteKey("text");
     w.WriteString("Open GitHub");
 
-    // Body
     w.WriteKey("body");
     w.WriteFixMap(4);
     w.WriteKey("text");
@@ -368,7 +290,6 @@ std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
     w.WriteKey("main_image");
     w.WriteBinary(img_large);
 
-    // no clue
     w.WriteKey("contents_descriptors");
     w.WriteString("");
     w.WriteKey("interactive_elements");
@@ -384,23 +305,23 @@ void EnsureBuiltinNewsLoaded() {
 
         if (const auto cached = ReadCachedJson()) {
             const std::string_view body = cached.value();
-            const auto releases = Common::Net::Release::ListFromJson(body, Common::g_build_auto_update_api, Common::g_build_auto_update_repo);
+            const auto releases = ParseNewsReleases(body);
             ImportReleases(releases);
 
             LOG_INFO(Service_BCAT, "news: {} entries loaded from cache", NewsStorage::Instance().ListAll().size());
         }
 
-        std::thread([] {
-            if (const auto fresh = Common::Net::GetReleasesBody()) {
+        StartNewsRefresh([] {
+            if (const auto fresh = FetchNewsReleases()) {
                 const std::string_view body = fresh.value();
                 WriteCachedJson(body);
-                const auto releases = Common::Net::Release::ListFromJson(body, Common::g_build_auto_update_api, Common::g_build_auto_update_repo);
+                const auto releases = ParseNewsReleases(body);
                 ImportReleases(releases);
 
                 LOG_INFO(Service_BCAT, "news: {} entries updated from GitHub", NewsStorage::Instance().ListAll().size());
             }
-        }).detach();
+        });
     });
 }
 
-} // namespace Service::News
+}

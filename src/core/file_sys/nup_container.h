@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <list>
@@ -16,32 +17,58 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include "common/common_types.h"
 #include "common/fs/file.h"
+#include "common/scratch_buffer.h"
 #include "core/file_sys/vfs/vfs_types.h"
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/loader/loader.h"
 
 namespace FileSys {
 
-/// A zstd member too large for the in-memory cache, decompressed once into a temporary file.
+class ZstdSeekReader;
+
 struct NupSpillFile {
     ~NupSpillFile();
 
+    void Cancel();
+
     std::mutex mutex;
+    std::condition_variable changed;
     std::filesystem::path path;
     Common::FS::IOFile file;
-    bool attempted{};
+    std::shared_ptr<ZstdSeekReader> seek;
+    u64 written{};
+    u32 waiting{};
+    bool started{};
+    bool done{};
+    bool failed{};
+    bool cancelled{};
+    std::jthread worker;
 };
 
-/// LRU over decompressed zstd extents, shared by the files of one container.
-struct NupDecompressCache {
-    static constexpr std::size_t DefaultCap = 512 * 1024 * 1024;
+struct NupLoadingFile {
+    ~NupLoadingFile();
 
-    using Entry = std::pair<std::size_t, std::vector<u8>>;
+    std::mutex mutex;
+    std::condition_variable changed;
+    Common::ScratchBuffer<u8> data;
+    std::size_t written{};
+    bool done{};
+    bool failed{};
+    std::jthread worker;
+};
+
+struct NupDecompressCache {
+    static constexpr std::size_t DefaultCap = 128 * 1024 * 1024;
+    static constexpr std::size_t HeadCap = 16 * 1024 * 1024;
+
+    using Buffer = Common::ScratchBuffer<u8>;
+    using Entry = std::pair<std::size_t, Buffer>;
 
     std::mutex mutex;
     std::list<Entry> lru;
@@ -49,9 +76,30 @@ struct NupDecompressCache {
     std::size_t bytes{};
     std::size_t cap{DefaultCap};
     std::filesystem::path spill_dir;
+    u64 keep_limit{};
+    bool random_access{true};
+    bool cancelled{};
     std::unordered_map<std::size_t, std::shared_ptr<NupSpillFile>> spills;
+    std::unordered_map<std::size_t, std::shared_ptr<const std::vector<u8>>> heads;
+    std::size_t head_bytes{};
+    std::unordered_map<std::size_t, std::shared_ptr<NupLoadingFile>> loading;
 
-    std::vector<u8>* Find(std::size_t file_index) {
+    std::shared_ptr<const std::vector<u8>> FindHead(std::size_t file_index) const {
+        const auto it = heads.find(file_index);
+        return it == heads.end() ? nullptr : it->second;
+    }
+
+    void InsertHead(std::size_t file_index, std::shared_ptr<const std::vector<u8>> head) {
+        if (head_bytes + head->size() > HeadCap) {
+            heads.clear();
+            head_bytes = 0;
+        }
+        auto& entry = heads[file_index];
+        head_bytes += head->size() - (entry ? entry->size() : 0);
+        entry = std::move(head);
+    }
+
+    Buffer* Find(std::size_t file_index) {
         const auto it = index.find(file_index);
         if (it == index.end()) {
             return nullptr;
@@ -60,8 +108,7 @@ struct NupDecompressCache {
         return &it->second->second;
     }
 
-    /// Takes ownership of `data` only when it is inserted.
-    void Insert(std::size_t file_index, std::vector<u8>& data) {
+    void Insert(std::size_t file_index, Buffer& data) {
         if (index.contains(file_index)) {
             return;
         }
@@ -78,26 +125,33 @@ struct NupDecompressCache {
         index.emplace(file_index, lru.begin());
     }
 
+    std::vector<std::shared_ptr<NupLoadingFile>> TakeLoaded() {
+        std::vector<std::shared_ptr<NupLoadingFile>> ended;
+        for (auto it = loading.begin(); it != loading.end();) {
+            std::scoped_lock lock{it->second->mutex};
+            if (!it->second->done && !it->second->failed) {
+                ++it;
+                continue;
+            }
+            if (it->second->done) {
+                Insert(it->first, it->second->data);
+            }
+            ended.push_back(it->second);
+            it = loading.erase(it);
+        }
+        return ended;
+    }
+
     std::shared_ptr<NupSpillFile> GetSpill(std::size_t file_index) {
         auto& spill = spills[file_index];
         if (!spill) {
             spill = std::make_shared<NupSpillFile>();
+            spill->cancelled = cancelled;
         }
         return spill;
     }
 };
 
-/**
- * NUP (NX Package) container: stores loose ExeFS/RomFS trees for a base program,
- * its updates and add-on content in one file. Layout:
- *
- *   Superblock (0x80 bytes, magic "NUP\x01")
- *   Table of Contents (packages, dir/file nodes, children array, string pool)
- *   Blob region (per-file extents, raw or zstd codec, 16-byte aligned)
- *
- * Per-package meta TLVs carry NPDM bytes, title names (default + localized),
- * icons and a display version. All integers little-endian.
- */
 class NupContainer {
 public:
     static constexpr std::array<u8, 4> HeaderMagic{'N', 'U', 'P', 0x01};
@@ -114,7 +168,6 @@ public:
         u32 version{};
         PackageKind kind{};
         bool standalone_update{};
-        /// The program to start in a container holding several programs (SPEC §3.1.2).
         bool launch_program{};
         u32 root_dir{};
         u32 exefs_dir{};
@@ -133,23 +186,20 @@ public:
         std::string display_version;
     };
 
-    /// Quick magic check without a full parse.
     static bool IsNupFile(const VirtualFile& file);
 
-    /// Deletes spill files in `dir` whose owning process ended (and old-format ones over an
-    /// hour old). Runs once per process for the default spill directory.
     static void RemoveLeftoverSpills(const std::filesystem::path& dir);
-    /// The process ID spill file names start with.
     static u64 CurrentProcessIdForSpills();
 
-    /// Recursively merges overlay into a copy of base; overlay paths win.
+    static constexpr u64 DefaultKeepLimit = u64{32} << 30;
+    void KeepUnpackedFiles(u64 limit = DefaultKeepLimit);
+    void CancelReads();
+
     static VirtualDir MergeShadowDirs(const VirtualDir& base, const VirtualDir& overlay);
 
-    /// Zstd members larger than half of `memory_cache_cap` are decompressed to a temporary file
-    /// in `spill_dir` (the cache directory by default) instead of being held in memory.
     explicit NupContainer(VirtualFile file_,
                           std::size_t memory_cache_cap = NupDecompressCache::DefaultCap,
-                          std::filesystem::path spill_dir_ = {});
+                          std::filesystem::path spill_dir_ = {}, bool random_access = true);
     ~NupContainer();
 
     Loader::ResultStatus GetStatus() const {
@@ -162,48 +212,43 @@ public:
 
     std::optional<std::size_t> FindPackage(PackageKind kind,
                                            std::optional<u64> title_id = std::nullopt) const;
-    /// The programs of the application in this container, by program ID: every base package,
-    /// and the standalone updates of programs without one. One entry for single-program dumps.
     std::vector<u64> GetProgramIds() const;
-    /// The program to start: the one marked launch_program, else the requested program index,
-    /// else the lowest program index.
     std::optional<u64> FindLaunchProgram(std::size_t program_index = 0) const;
-    /// The base package of `program_id` (default: the launch program).
     std::optional<std::size_t> FindBasePackage(std::optional<u64> program_id = std::nullopt) const;
-    /// Highest version among the Update packages of `program_id` (default: the launch program).
-    /// A single-program container applies every update, as v1 readers did.
     std::optional<std::size_t> FindBestUpdatePackage(
         std::optional<u64> program_id = std::nullopt) const;
-    /// The RomFS tree `program_id` sees: its base with its newest update overlaid.
+    std::optional<std::size_t> FindUpgradePack(u64 program_id);
     VirtualDir GetProgramRomFSDir(u64 program_id);
 
-    /// Opens a member file by node index; raw extents are zero-copy views into
-    /// the container, zstd extents are lazily decompressed, cached in memory
-    /// or, when large, in a temporary file.
     VirtualFile OpenFile(std::size_t file_index);
 
     VirtualDir GetExeFSDir(std::size_t package_index);
     VirtualDir GetRomFSDir(std::size_t package_index);
     VirtualDir GetPackageDir(std::size_t package_index);
 
-    /// One usable add-on package: the newest version of a DLC title in this container.
     struct AddonPackage {
         u64 title_id{};
         u32 version{};
     };
 
-    /// Add-on packages belonging to this application, newest per DLC title, without mounting.
-    [[nodiscard]] std::vector<AddonPackage> GetAddonPackages(u64 program_id) const;
+    [[nodiscard]] std::vector<AddonPackage> GetAddonPackages(u64 program_id,
+                                                           u64 alternate_id = 0) const;
 
-    /// Newest usable add-on RomFS per title belonging to this application.
-    std::vector<std::pair<u64, VirtualFile>> GetAddonRomFS(u64 program_id);
+    std::vector<std::pair<u64, VirtualFile>> GetAddonRomFS(u64 program_id, u64 alternate_id = 0);
 
-    /// Stream-hashes every member file against its stored SHA-256.
     Loader::ResultStatus VerifyIntegrity(
         std::function<bool(std::size_t, std::size_t)> progress_callback) const;
 
     std::size_t GetFileCount() const {
         return files.size();
+    }
+
+    using TreeVisitor = std::function<bool(std::span<const std::string> path,
+                                           std::optional<std::size_t> file_index)>;
+    bool WalkPackageTree(std::size_t package_index, const TreeVisitor& visit) const;
+
+    const std::array<u8, 0x20>& GetFileSha256(std::size_t file_index) const {
+        return files[file_index].sha256;
     }
 
 private:
@@ -223,19 +268,19 @@ private:
     };
 
     bool Parse();
+    std::optional<u64> FindSwitch2Program();
     bool ParseMeta(PackageInfo& package);
     bool ValidateDirTree() const;
-    /// Package index of the newest usable add-on per DLC title belonging to program_id.
-    [[nodiscard]] std::map<u64, std::size_t> SelectAddonPackages(u64 program_id) const;
-    /// With serve_stand_ins, a .zs member with no zstd header is served from a sound sibling.
+    void ResolveSiblingRomFS();
+    [[nodiscard]] std::map<u64, std::size_t> SelectAddonPackages(u64 program_id,
+                                                                u64 alternate_id) const;
     void BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins);
     VirtualFile OpenFileAs(std::size_t file_index, const std::string& name);
-    /// Whether a member starts with the zstd frame magic; nothing when it cannot be read.
     std::optional<bool> HasZstdMagic(std::size_t file_index) const;
-    /// A sound sibling to serve in place of a damaged .zs member, if any.
     std::optional<std::size_t> FindStandIn(std::size_t damaged,
                                            std::span<const std::size_t> siblings) const;
     VirtualDir BuildPackageDir(u32 dir_index, bool serve_stand_ins);
+    bool WalkDir(u32 dir_index, std::vector<std::string>& path, const TreeVisitor& visit) const;
     std::vector<u8> ReadExtentRaw(const FileNode& node) const;
 
     VirtualFile file;
@@ -250,6 +295,7 @@ private:
     std::vector<FileNode> files;
     std::vector<u32> children;
     std::vector<PackageInfo> packages;
+    std::optional<u64> switch2_program;
 
     std::vector<VirtualDir> exefs_dir_cache;
     std::vector<VirtualDir> romfs_dir_cache;
@@ -257,4 +303,4 @@ private:
     std::shared_ptr<NupDecompressCache> cache;
 };
 
-} // namespace FileSys
+}

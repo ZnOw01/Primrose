@@ -7,20 +7,23 @@
 // SPDX-FileCopyrightText: 2016 The University of North Carolina at Chapel Hill
 // SPDX-License-Identifier: Apache-2.0
 
-// Please send all BUG REPORTS to <pavel@cs.unc.edu>.
-// <http://gamma.cs.unc.edu/FasTC/>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <boost/container/static_vector.hpp>
 
 #include "common/alignment.h"
 #include "common/common_types.h"
+#include "common/swap.h"
 #include <ranges>
 #include "video_core/textures/astc.h"
 #include "video_core/textures/workers.h"
@@ -101,14 +104,11 @@ private:
 
         const u32 mask = 1 << next_bit++;
 
-        // clear the bit
         *cur_byte &= static_cast<u8>(~mask);
 
-        // Write the bit, if necessary
         if (b)
             *cur_byte |= static_cast<u8>(mask);
 
-        // Next byte?
         if (next_bit >= 8) {
             cur_byte += 1;
             next_bit = 0;
@@ -162,7 +162,6 @@ struct IntegerEncodedValue {
         return encoding == other.encoding && num_bits == other.num_bits;
     }
 
-    // Returns the number of bits required to encode num_vals values.
     u32 GetBitLength(u32 num_vals) const {
         u32 total_bits = num_bits * num_vals;
         if (encoding == IntegerEncoding::Trit) {
@@ -182,29 +181,22 @@ struct IntegerEncodedValue {
     };
 };
 
-// Returns a new instance of this struct that corresponds to the
-// can take no more than mav_value values
 static constexpr IntegerEncodedValue CreateEncoding(u32 mav_value) {
     while (mav_value > 0) {
         u32 check = mav_value + 1;
 
-        // Is mav_value a power of two?
         if (!(check & (check - 1))) {
             return IntegerEncodedValue(IntegerEncoding::JustBits, std::popcount(mav_value));
         }
 
-        // Is mav_value of the type 3*2^n - 1?
         if ((check % 3 == 0) && !((check / 3) & ((check / 3) - 1))) {
             return IntegerEncodedValue(IntegerEncoding::Trit, std::popcount(check / 3 - 1));
         }
 
-        // Is mav_value of the type 5*2^n - 1?
         if ((check % 5 == 0) && !((check / 5) & ((check / 5) - 1))) {
             return IntegerEncodedValue(IntegerEncoding::Quint, std::popcount(check / 5 - 1));
         }
 
-        // Apparently it can't be represented with a bounded integer sequence...
-        // just iterate.
         mav_value--;
     }
     return IntegerEncodedValue(IntegerEncoding::JustBits, 0);
@@ -228,13 +220,10 @@ using IntegerEncodedVector = boost::container::static_vector<
         boost::container::throw_on_overflow<false>>::type>;
 
 static void DecodeTritBlock(InputBitStream& bits, IntegerEncodedVector& result, u32 nBitsPerValue) {
-    // Implement the algorithm in section C.2.12
     std::array<u32, 5> m;
     std::array<u32, 5> t;
     u32 T;
 
-    // Read the trit encoded block according to
-    // table C.2.14
     m[0] = bits.ReadBits(nBitsPerValue);
     T = bits.ReadBits<2>();
     m[1] = bits.ReadBits(nBitsPerValue);
@@ -287,13 +276,10 @@ static void DecodeTritBlock(InputBitStream& bits, IntegerEncodedVector& result, 
 
 static void DecodeQuintBlock(InputBitStream& bits, IntegerEncodedVector& result,
                              u32 nBitsPerValue) {
-    // Implement the algorithm in section C.2.12
     u32 m[3];
     u32 q[3];
     u32 Q;
 
-    // Read the trit encoded block according to
-    // table C.2.15
     m[0] = bits.ReadBits(nBitsPerValue);
     Q = bits.ReadBits<3>();
     m[1] = bits.ReadBits(nBitsPerValue);
@@ -332,15 +318,10 @@ static void DecodeQuintBlock(InputBitStream& bits, IntegerEncodedVector& result,
     }
 }
 
-// Fills result with the values that are encoded in the given
-// bitstream. We must know beforehand what the maximum possible
-// value is, and how many values we're decoding.
 static void DecodeIntegerSequence(IntegerEncodedVector& result, InputBitStream& bits, u32 maxRange,
                                   u32 nValues) {
-    // Determine encoding parameters
     IntegerEncodedValue val = ASTC_ENCODINGS_VALUES[maxRange];
 
-    // Start decoding
     u32 nValsDecoded = 0;
     while (nValsDecoded < nValues) {
         switch (val.encoding) {
@@ -373,7 +354,6 @@ struct TexelWeightParams {
     bool m_bVoidExtentHDR = false;
 
     u32 GetPackedBitSize() const {
-        // How many indices do we have?
         u32 nIdxs = m_Height * m_Width;
         if (m_bDualPlane) {
             nIdxs *= 2;
@@ -394,10 +374,8 @@ struct TexelWeightParams {
 static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
     TexelWeightParams params;
 
-    // Read the entire block mode all at once
     u16 modeBits = static_cast<u16>(strm.ReadBits<11>());
 
-    // Does this match the void extent block mode?
     if ((modeBits & 0x01FF) == 0x1FC) {
         if (modeBits & 0x200) {
             params.m_bVoidExtentHDR = true;
@@ -405,7 +383,6 @@ static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
             params.m_bVoidExtentLDR = true;
         }
 
-        // Next two bits must be one.
         if (!(modeBits & 0x400) || !strm.ReadBit()) {
             params.m_bError = true;
         }
@@ -413,31 +390,21 @@ static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
         return params;
     }
 
-    // First check if the last four bits are zero
     if ((modeBits & 0xF) == 0) {
         params.m_bError = true;
         return params;
     }
 
-    // If the last two bits are zero, then if bits
-    // [6-8] are all ones, this is also reserved.
     if ((modeBits & 0x3) == 0 && (modeBits & 0x1C0) == 0x1C0) {
         params.m_bError = true;
         return params;
     }
 
-    // Otherwise, there is no error... Figure out the layout
-    // of the block mode. Layout is determined by a number
-    // between 0 and 9 corresponding to table C.2.8 of the
-    // ASTC spec.
     u32 layout = 0;
 
     if ((modeBits & 0x1) || (modeBits & 0x2)) {
-        // layout is in [0-4]
         if (modeBits & 0x8) {
-            // layout is in [2-4]
             if (modeBits & 0x4) {
-                // layout is in [3-4]
                 if (modeBits & 0x100) {
                     layout = 4;
                 } else {
@@ -447,7 +414,6 @@ static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
                 layout = 2;
             }
         } else {
-            // layout is in [0-1]
             if (modeBits & 0x4) {
                 layout = 1;
             } else {
@@ -455,11 +421,8 @@ static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
             }
         }
     } else {
-        // layout is in [5-9]
         if (modeBits & 0x100) {
-            // layout is in [7-9]
             if (modeBits & 0x80) {
-                // layout is in [7-8]
                 assert((modeBits & 0x40) == 0U);
                 if (modeBits & 0x20) {
                     layout = 8;
@@ -470,7 +433,6 @@ static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
                 layout = 9;
             }
         } else {
-            // layout is in [5-6]
             if (modeBits & 0x80) {
                 layout = 6;
             } else {
@@ -481,7 +443,6 @@ static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
 
     assert(layout < 10);
 
-    // Determine R
     u32 R = !!(modeBits & 0x10);
     if (layout < 5) {
         R |= (modeBits & 0x3) << 1;
@@ -490,7 +451,6 @@ static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
     }
     assert(2 <= R && R <= 7);
 
-    // Determine width & height
     switch (layout) {
     case 0: {
         u32 A = (modeBits >> 5) & 0x3;
@@ -572,8 +532,6 @@ static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
         break;
     }
 
-    // Determine whether or not we're using dual planes
-    // and/or high precision layouts.
     bool D = (layout != 9) && (modeBits & 0x400);
     bool H = (layout != 9) && (modeBits & 0x200);
 
@@ -590,8 +548,6 @@ static TexelWeightParams DecodeBlockInfo(InputBitStream& strm) {
     return params;
 }
 
-// Replicates low num_bits such that [(to_bit - 1):(to_bit - 1 - from_bit)]
-// is the same as [(num_bits - 1):0] and repeats all the way down.
 template <typename IntType>
 static constexpr IntType Replicate(IntType val, u32 num_bits, u32 to_bit) {
     if (num_bits == 0 || to_bit == 0) {
@@ -650,8 +606,6 @@ static constexpr auto REPLICATE_5_BIT_TO_8_TABLE = MakeReplicateTable<u32, 5, 8>
 static constexpr auto REPLICATE_6_BIT_TO_8_TABLE = MakeReplicateTable<u32, 6, 8>();
 static constexpr auto REPLICATE_7_BIT_TO_8_TABLE = MakeReplicateTable<u32, 7, 8>();
 static constexpr auto REPLICATE_8_BIT_TO_8_TABLE = MakeReplicateTable<u32, 8, 8>();
-/// Use a precompiled table with the most common usages, if it's not in the expected range, fallback
-/// to the runtime implementation
 static constexpr u32 FastReplicateTo8(u32 value, u32 num_bits) {
     switch (num_bits) {
     case 1:
@@ -710,11 +664,6 @@ public:
           color{static_cast<ChannelType>(a), static_cast<ChannelType>(r),
                 static_cast<ChannelType>(g), static_cast<ChannelType>(b)} {}
 
-    // Changes the depth of each pixel. This scales the values to
-    // the appropriate bit depth by either truncating the least
-    // significant bits when going from larger to smaller bit depth
-    // or by repeating the most significant bits when going from
-    // smaller to larger bit depths.
     void ChangeBitDepth() {
         for (u32 i = 0; i < 4; i++) {
             Component(i) = ChangeBitDepth(Component(i), m_BitDepth[i]);
@@ -728,20 +677,16 @@ public:
         return static_cast<float>(channel) / denominator;
     }
 
-    // Changes the bit depth of a single component. See the comment
-    // above for how we do this.
     static ChannelType ChangeBitDepth(Pixel::ChannelType val, u8 oldDepth) {
         assert(oldDepth <= 8);
 
         if (oldDepth == 8) {
-            // Do nothing
             return val;
         } else if (oldDepth == 0) {
             return static_cast<ChannelType>((1 << 8) - 1);
         } else if (8 > oldDepth) {
             return static_cast<ChannelType>(FastReplicateTo8(static_cast<u32>(val), oldDepth));
         } else {
-            // oldDepth > newDepth
             const u8 bitsWasted = static_cast<u8>(oldDepth - 8);
             u16 v = static_cast<u16>(val);
             v = static_cast<u16>((v + (1 << (bitsWasted - 1))) >> bitsWasted);
@@ -790,10 +735,6 @@ public:
         }
     }
 
-    // Take all of the components, transform them to their 8-bit variants,
-    // and then pack each channel into an R8G8B8A8 32-bit integer. We assume
-    // that the architecture is little-endian, so the alpha channel will end
-    // up in the most-significant byte.
     u32 Pack() const {
         Pixel eightBit(*this);
         eightBit.ChangeBitDepth();
@@ -809,7 +750,6 @@ public:
         return r;
     }
 
-    // Clamps the pixel to the range [0,255]
     void ClampByte() {
         for (u32 i = 0; i < 4; i++) {
             color[i] = (color[i] < 0) ? 0 : ((color[i] > 255) ? 255 : color[i]);
@@ -821,22 +761,21 @@ public:
     }
 };
 
-static void DecodeColorValues(u32* out, std::span<u8> data, const u32* modes, const u32 nPartitions,
+static bool DecodeColorValues(u32* out, std::span<u8> data, const u32* modes, const u32 nPartitions,
                               const u32 nBitsForColorData) {
-    // First figure out how many color values we have
     u32 nValues = 0;
     for (u32 i = 0; i < nPartitions; i++) {
         nValues += ((modes[i] >> 2) + 1) << 1;
     }
+    if (nValues > 18 || ASTC_ENCODINGS_VALUES[5].GetBitLength(nValues) > nBitsForColorData) {
+        return false;
+    }
 
-    // Then based on the number of values and the remaining number of bits,
-    // figure out the max value for each of them...
     u32 range = 256;
     while (--range > 0) {
         IntegerEncodedValue val = ASTC_ENCODINGS_VALUES[range];
         u32 bitLength = val.GetBitLength(nValues);
         if (bitLength <= nBitsForColorData) {
-            // Find the smallest possible range that matches the given encoding
             while (--range > 0) {
                 IntegerEncodedValue newval = ASTC_ENCODINGS_VALUES[range];
                 if (!newval.MatchesEncoding(val)) {
@@ -844,23 +783,18 @@ static void DecodeColorValues(u32* out, std::span<u8> data, const u32* modes, co
                 }
             }
 
-            // Return to last matching range.
             range++;
             break;
         }
     }
 
-    // We now have enough to decode our integer sequence.
     IntegerEncodedVector decodedColorValues;
 
     InputBitStream colorStream(data, 0);
     DecodeIntegerSequence(decodedColorValues, colorStream, range, nValues);
 
-    // Once we have the decoded values, we need to dequantize them to the 0-255 range
-    // This procedure is outlined in ASTC spec C.2.13
     u32 outIdx = 0;
     for (auto itr = decodedColorValues.begin(); itr != decodedColorValues.end(); ++itr) {
-        // Have we already decoded all that we need?
         if (outIdx >= nValues) {
             break;
         }
@@ -872,16 +806,13 @@ static void DecodeColorValues(u32* out, std::span<u8> data, const u32* modes, co
         assert(bitlen >= 1);
 
         u32 A = 0, B = 0, C = 0, D = 0;
-        // A is just the lsb replicated 9 times.
         A = ReplicateBitTo9(bitval & 1);
 
         switch (val.encoding) {
-        // Replicate bits
         case IntegerEncoding::JustBits:
             out[outIdx++] = FastReplicateTo8(bitval, bitlen);
             break;
 
-        // Use algorithm in C.2.13
         case IntegerEncoding::Trit: {
 
             D = val.trit_value;
@@ -893,35 +824,30 @@ static void DecodeColorValues(u32* out, std::span<u8> data, const u32* modes, co
 
             case 2: {
                 C = 93;
-                // B = b000b0bb0
                 u32 b = (bitval >> 1) & 1;
                 B = (b << 8) | (b << 4) | (b << 2) | (b << 1);
             } break;
 
             case 3: {
                 C = 44;
-                // B = cb000cbcb
                 u32 cb = (bitval >> 1) & 3;
                 B = (cb << 7) | (cb << 2) | cb;
             } break;
 
             case 4: {
                 C = 22;
-                // B = dcb000dcb
                 u32 dcb = (bitval >> 1) & 7;
                 B = (dcb << 6) | dcb;
             } break;
 
             case 5: {
                 C = 11;
-                // B = edcb000ed
                 u32 edcb = (bitval >> 1) & 0xF;
                 B = (edcb << 5) | (edcb >> 2);
             } break;
 
             case 6: {
                 C = 5;
-                // B = fedcb000f
                 u32 fedcb = (bitval >> 1) & 0x1F;
                 B = (fedcb << 4) | (fedcb >> 4);
             } break;
@@ -929,8 +855,8 @@ static void DecodeColorValues(u32* out, std::span<u8> data, const u32* modes, co
             default:
                 assert(false && "Unsupported trit encoding for color values!");
                 break;
-            } // switch(bitlen)
-        }     // case IntegerEncoding::Trit
+            }
+        }
         break;
 
         case IntegerEncoding::Quint: {
@@ -944,28 +870,24 @@ static void DecodeColorValues(u32* out, std::span<u8> data, const u32* modes, co
 
             case 2: {
                 C = 54;
-                // B = b0000bb00
                 u32 b = (bitval >> 1) & 1;
                 B = (b << 8) | (b << 3) | (b << 2);
             } break;
 
             case 3: {
                 C = 26;
-                // B = cb0000cbc
                 u32 cb = (bitval >> 1) & 3;
                 B = (cb << 7) | (cb << 1) | (cb >> 1);
             } break;
 
             case 4: {
                 C = 13;
-                // B = dcb0000dc
                 u32 dcb = (bitval >> 1) & 7;
                 B = (dcb << 6) | (dcb >> 1);
             } break;
 
             case 5: {
                 C = 6;
-                // B = edcb0000e
                 u32 edcb = (bitval >> 1) & 0xF;
                 B = (edcb << 5) | (edcb >> 3);
             } break;
@@ -973,10 +895,10 @@ static void DecodeColorValues(u32* out, std::span<u8> data, const u32* modes, co
             default:
                 assert(false && "Unsupported quint encoding for color values!");
                 break;
-            } // switch(bitlen)
-        }     // case IntegerEncoding::Quint
+            }
+        }
         break;
-        } // switch(val.encoding)
+        }
 
         if (val.encoding != IntegerEncoding::JustBits) {
             u32 T = D * C + B;
@@ -986,10 +908,10 @@ static void DecodeColorValues(u32* out, std::span<u8> data, const u32* modes, co
         }
     }
 
-    // Make sure that each of our values is in the proper range...
     for (u32 i = 0; i < nValues; i++) {
         assert(out[i] <= 255);
     }
+    return true;
 }
 
 static u32 UnquantizeTexelWeight(const IntegerEncodedValue& val) {
@@ -1065,7 +987,6 @@ static u32 UnquantizeTexelWeight(const IntegerEncodedValue& val) {
     }
 
     if (val.encoding != IntegerEncoding::JustBits && bitlen > 0) {
-        // Decode the value...
         result = D * C + B;
         result ^= A;
         result = (A & 0x20) | (result >> 2);
@@ -1073,7 +994,6 @@ static u32 UnquantizeTexelWeight(const IntegerEncodedValue& val) {
 
     assert(result < 64);
 
-    // Change from [0,63] to [0,64]
     if (result > 32) {
         result += 1;
     }
@@ -1102,7 +1022,6 @@ static void UnquantizeTexelWeights(u32 out[2][144], const IntegerEncodedVector& 
             break;
     }
 
-    // Do infill if necessary (Section C.2.18) ...
     u32 Ds = (1024 + (blockWidth / 2)) / (blockWidth - 1);
     u32 Dt = (1024 + (blockHeight / 2)) / (blockHeight - 1);
 
@@ -1149,7 +1068,6 @@ static void UnquantizeTexelWeights(u32 out[2][144], const IntegerEncodedVector& 
             }
 }
 
-// Transfers a bit as described in C.2.14
 static inline void BitTransferSigned(int& a, int& b) {
     b >>= 1;
     b |= a & 0x80;
@@ -1159,15 +1077,11 @@ static inline void BitTransferSigned(int& a, int& b) {
         a -= 0x40;
 }
 
-// Adds more precision to the blue channel as described
-// in C.2.14
 static inline Pixel BlueContract(s32 a, s32 r, s32 g, s32 b) {
     return Pixel(static_cast<s16>(a), static_cast<s16>((r + b) >> 1),
                  static_cast<s16>((g + b) >> 1), static_cast<s16>(b));
 }
 
-// Partition selection functions as specified in
-// C.2.21
 static inline u32 hash52(u32 p) {
     p ^= p >> 15;
     p -= p << 17;
@@ -1475,7 +1389,6 @@ static HDREndpointRGB DecodeHDREndpointMode11(u32 v0, u32 v1, u32 v2, u32 v3, u3
     return result;
 }
 
-// Section C.2.14
 static void ComputeEndpoints(Pixel& ep1, Pixel& ep2, const u32*& colorValues,
                              u32 colorEndpointMode) {
 #define READ_UINT_VALUES(N)                                                                        \
@@ -1675,12 +1588,6 @@ static void ComputeEndpoints(Pixel& ep1, Pixel& ep2, const u32*& colorValues,
 
 static void FillVoidExtentLDR(InputBitStream& strm, std::span<u32> outBuf, u32 blockWidth,
                               u32 blockHeight) {
-    // Don't actually care about the void extent, just read the bits...
-    for (s32 i = 0; i < 4; ++i) {
-        strm.ReadBits<13>();
-    }
-
-    // Decode the RGBA components and renormalize them to the range [0, 255]
     u16 r = static_cast<u16>(strm.ReadBits<16>());
     u16 g = static_cast<u16>(strm.ReadBits<16>());
     u16 b = static_cast<u16>(strm.ReadBits<16>());
@@ -1696,112 +1603,76 @@ static void FillVoidExtentLDR(InputBitStream& strm, std::span<u32> outBuf, u32 b
     }
 }
 
-static float HalfToFloat(u16 h) {
-    const u32 sign = static_cast<u32>(h & 0x8000) << 16;
-    u32 exp = (h & 0x7C00) >> 10;
-    u32 mant = h & 0x3FF;
-    u32 bits;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            s32 e = 127 - 15 + 1;
-            while ((mant & 0x400) == 0) {
-                mant <<= 1;
-                --e;
-            }
-            mant &= 0x3FF;
-            bits = sign | (static_cast<u32>(e) << 23) | (mant << 13);
-        }
-    } else if (exp == 0x1F) {
-        bits = sign | 0x7F800000 | (mant << 13);
-    } else {
-        bits = sign | ((exp - 15 + 127) << 23) | (mant << 13);
-    }
-    float result;
-    std::memcpy(&result, &bits, sizeof(result));
-    return result;
+static void FillError(std::span<const u8, 16> block, std::span<u32> outBuf,
+                      u32 blockWidth, u32 blockHeight) {
+    const bool empty = std::ranges::all_of(block, [](u8 byte) { return byte == 0; });
+    std::ranges::fill(outBuf.first(blockWidth * blockHeight), empty ? 0u : 0xffff00ffu);
 }
 
-static u16 HalfToClampedByte(u16 half_bits) {
-    const float value = HalfToFloat(half_bits);
-    const float clamped = std::clamp(value, 0.0f, 1.0f);
-    return static_cast<u16>(clamped * 255.0f + 0.5f);
-}
-
-static void FillError(std::span<u32> outBuf, u32 blockWidth, u32 blockHeight) {
-    for (u32 j = 0; j < blockHeight; j++) {
-        for (u32 i = 0; i < blockWidth; i++) {
-            outBuf[j * blockWidth + i] = 0x00000000;
-        }
-    }
+static constexpr bool ValidVoidExtent(u32 low_s, u32 high_s, u32 low_t, u32 high_t) {
+    return (low_s & high_s & low_t & high_t) == 0x1fff || (low_s < high_s && low_t < high_t);
 }
 
 static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
-                            const u32 blockHeight, std::span<u32, 12 * 12> outBuf) {
+                            const u32 blockHeight, std::span<u32, 12 * 12> outBuf, bool srgb) {
     InputBitStream strm(inBuf);
     TexelWeightParams weightParams = DecodeBlockInfo(strm);
 
-    // Was there an error?
     if (weightParams.m_bError) {
-        assert(false && "Invalid block mode");
-        FillError(outBuf, blockWidth, blockHeight);
+        FillError(inBuf, outBuf, blockWidth, blockHeight);
         return;
     }
 
     if (weightParams.m_bVoidExtentLDR) {
+        const u32 low_s = strm.ReadBits<13>();
+        const u32 high_s = strm.ReadBits<13>();
+        const u32 low_t = strm.ReadBits<13>();
+        const u32 high_t = strm.ReadBits<13>();
+        if (!ValidVoidExtent(low_s, high_s, low_t, high_t)) {
+            FillError(inBuf, outBuf, blockWidth, blockHeight);
+            return;
+        }
         FillVoidExtentLDR(strm, outBuf, blockWidth, blockHeight);
         return;
     }
 
     if (weightParams.m_bVoidExtentHDR) {
-        assert(false && "HDR void extent blocks are unsupported!");
-        FillError(outBuf, blockWidth, blockHeight);
+        FillError(inBuf, outBuf, blockWidth, blockHeight);
         return;
     }
 
     if (weightParams.m_Width > blockWidth) {
-        assert(false && "Texel weight grid width should be smaller than block width");
-        FillError(outBuf, blockWidth, blockHeight);
+        FillError(inBuf, outBuf, blockWidth, blockHeight);
         return;
     }
 
     if (weightParams.m_Height > blockHeight) {
-        assert(false && "Texel weight grid height should be smaller than block height");
-        FillError(outBuf, blockWidth, blockHeight);
+        FillError(inBuf, outBuf, blockWidth, blockHeight);
         return;
     }
 
     if (weightParams.GetNumWeightValues() > 64) {
-        assert(false && "Too many weights in the weight grid");
-        FillError(outBuf, blockWidth, blockHeight);
+        FillError(inBuf, outBuf, blockWidth, blockHeight);
         return;
     }
 
-    // Read num partitions
     u32 nPartitions = strm.ReadBits<2>() + 1;
     assert(nPartitions <= 4);
 
     if (nPartitions == 4 && weightParams.m_bDualPlane) {
-        assert(false && "Dual plane mode is incompatible with four partition blocks");
-        FillError(outBuf, blockWidth, blockHeight);
+        FillError(inBuf, outBuf, blockWidth, blockHeight);
         return;
     }
 
-    // Based on the number of partitions, read the color endpoint mode for
-    // each partition.
 
-    // Determine partitions, partition index, and color endpoint modes
     u32 planeIdx{UINT32_MAX};
     u32 partitionIndex{};
     u32 colorEndpointMode[4] = {0, 0, 0, 0};
 
-    // Define color data.
     u8 colorEndpointData[16];
     memset(colorEndpointData, 0, sizeof(colorEndpointData));
     OutputBitStream colorEndpointStream(colorEndpointData, 16 * 8, 0);
 
-    // Read extra config data...
     u32 baseCEM = 0;
     if (nPartitions == 1) {
         colorEndpointMode[0] = strm.ReadBits<4>();
@@ -1812,16 +1683,13 @@ static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
     }
     u32 baseMode = (baseCEM & 3);
 
-    // Remaining bits are color endpoint data...
     u32 nWeightBits = weightParams.GetPackedBitSize();
     if (nWeightBits < 24 || nWeightBits > 96) {
-        assert(false && "Invalid weight bit count");
-        FillError(outBuf, blockWidth, blockHeight);
+        FillError(inBuf, outBuf, blockWidth, blockHeight);
         return;
     }
     s32 remainingBits = 128 - nWeightBits - static_cast<int>(strm.GetBitsRead());
 
-    // Consider extra bits prior to texel data...
     u32 extraCEMbits = 0;
     if (baseMode) {
         switch (nPartitions) {
@@ -1841,14 +1709,16 @@ static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
     }
     remainingBits -= extraCEMbits;
 
-    // Do we have a dual plane situation?
     u32 planeSelectorBits = 0;
     if (weightParams.m_bDualPlane) {
         planeSelectorBits = 2;
     }
     remainingBits -= planeSelectorBits;
+    if (remainingBits < 0) {
+        FillError(inBuf, outBuf, blockWidth, blockHeight);
+        return;
+    }
 
-    // Read color data...
     u32 colorDataBits = remainingBits;
     while (remainingBits > 0) {
         u32 nb = (std::min)(remainingBits, 8);
@@ -1857,10 +1727,8 @@ static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
         remainingBits -= 8;
     }
 
-    // Read the plane selection bits
     planeIdx = strm.ReadBits(planeSelectorBits);
 
-    // Read the rest of the CEM
     if (baseMode) {
         u32 extraCEM = strm.ReadBits(extraCEMbits);
         u32 CEM = (extraCEM << 6) | baseCEM;
@@ -1893,16 +1761,17 @@ static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
         }
     }
 
-    // Make sure everything up till here is sane.
     for (u32 i = 0; i < nPartitions; i++) {
         assert(colorEndpointMode[i] < 16);
     }
     assert(strm.GetBitsRead() + weightParams.GetPackedBitSize() == 128);
 
-    // Decode both color data and texel weight data
-    u32 colorValues[32]; // Four values, two endpoints, four maximum partitions
-    DecodeColorValues(colorValues, colorEndpointData, colorEndpointMode, nPartitions,
-                      colorDataBits);
+    u32 colorValues[32];
+    if (!DecodeColorValues(colorValues, colorEndpointData, colorEndpointMode, nPartitions,
+                           colorDataBits)) {
+        FillError(inBuf, outBuf, blockWidth, blockHeight);
+        return;
+    }
 
     Pixel endpoints[4][2];
     const u32* colorValuesPtr = colorValues;
@@ -1910,13 +1779,10 @@ static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
         ComputeEndpoints(endpoints[i][0], endpoints[i][1], colorValuesPtr, colorEndpointMode[i]);
     }
 
-    // Read the texel weight data..
     std::array<u8, 16> texelWeightData;
     std::ranges::copy(inBuf, texelWeightData.begin());
 
-    // Reverse everything
     for (u32 i = 0; i < 8; i++) {
-// Taken from http://graphics.stanford.edu/~seander/bithacks.html#ReverseByteWith64Bits
 #define REVERSE_BYTE(b) (((b)*0x80200802ULL) & 0x0884422110ULL) * 0x0101010101ULL >> 32
         u8 a = static_cast<u8>(REVERSE_BYTE(texelWeightData[i]));
         u8 b = static_cast<u8>(REVERSE_BYTE(texelWeightData[15 - i]));
@@ -1926,7 +1792,6 @@ static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
         texelWeightData[15 - i] = a;
     }
 
-    // Make sure that higher non-texel bits are set to zero
     const u32 clearByteStart = (weightParams.GetPackedBitSize() >> 3) + 1;
     if (clearByteStart > 0 && clearByteStart <= texelWeightData.size()) {
         texelWeightData[clearByteStart - 1] &=
@@ -1942,17 +1807,18 @@ static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
     DecodeIntegerSequence(texelWeightValues, weightStream, weightParams.m_MaxWeight,
                           weightParams.GetNumWeightValues());
 
-    // Blocks can be at most 12x12, so we can have as many as 144 weights
     u32 weights[2][144];
     UnquantizeTexelWeights(weights, texelWeightValues, weightParams, blockWidth, blockHeight);
 
-    // Now that we have endpoints and weights, we can interpolate and generate
-    // the proper decoding...
     for (u32 j = 0; j < blockHeight; j++)
         for (u32 i = 0; i < blockWidth; i++) {
             u32 partition = Select2DPartition(partitionIndex, i, j, nPartitions,
                                               (blockHeight * blockWidth) < 32);
             assert(partition < nPartitions);
+            if (IsHDRColorEndpointMode(colorEndpointMode[partition])) {
+                outBuf[j * blockWidth + i] = 0xffff00ff;
+                continue;
+            }
 
             Pixel p;
             for (u32 c = 0; c < 4; c++) {
@@ -1965,37 +1831,10 @@ static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
                 }
                 u32 weight = weights[plane][j * blockWidth + i];
 
-                const bool is_hdr = IsHDRColorEndpointMode(colorEndpointMode[partition]) &&
-                                    !(colorEndpointMode[partition] == 14 && c == 0);
-
-                if (is_hdr) {
-                    C0 <<= 4;
-                    C1 <<= 4;
-                    const u32 C = (C0 * (64 - weight) + C1 * weight + 32) / 64;
-                    const u32 E = (C & 0xF800) >> 11;
-                    const u32 M = C & 0x7FF;
-                    u32 Mt;
-                    if (M < 512) {
-                        Mt = 3 * M;
-                    } else if (M >= 1536) {
-                        Mt = 5 * M - 2048;
-                    } else {
-                        Mt = 4 * M - 512;
-                    }
-                    const u32 Cf = (E << 10) + (Mt >> 3);
-                    const u16 half_bits = (Cf >= 0x7C00) ? u16{0x7BFF} : static_cast<u16>(Cf);
-                    p.Component(c) = HalfToClampedByte(half_bits);
-                } else {
-                    C0 = ReplicateByteTo16(C0);
-                    C1 = ReplicateByteTo16(C1);
-                    const u32 C = (C0 * (64 - weight) + C1 * weight + 32) / 64;
-                    if (C == 65535) {
-                        p.Component(c) = 255;
-                    } else {
-                        double Cf = static_cast<double>(C);
-                        p.Component(c) = static_cast<u16>(255.0 * (Cf / 65536.0) + 0.5);
-                    }
-                }
+                C0 = srgb ? (C0 << 8) | 0x80 : ReplicateByteTo16(C0);
+                C1 = srgb ? (C1 << 8) | 0x80 : ReplicateByteTo16(C1);
+                const u32 interpolated = (C0 * (64 - weight) + C1 * weight + 32) / 64;
+                p.Component(c) = static_cast<u16>(interpolated >> 8);
             }
 
             outBuf[j * blockWidth + i] = p.Pack();
@@ -2003,55 +1842,61 @@ static void DecompressBlock(std::span<const u8, 16> inBuf, const u32 blockWidth,
 }
 
 void Decompress(std::span<const uint8_t> data, uint32_t width, uint32_t height, uint32_t depth,
-                uint32_t block_width, uint32_t block_height, std::span<uint8_t> output) {
+                uint32_t block_width, uint32_t block_height, std::span<uint8_t> output, bool srgb,
+                bool parallel) {
     const u32 rows = Common::DivideUp(height, block_height);
     const u32 cols = Common::DivideUp(width, block_width);
 
-    Common::ThreadWorker& workers{GetThreadWorkers()};
-
-    for (u32 z = 0; z < depth; ++z) {
+    const auto decode_row = [=](u32 z, u32 y_index) {
         const u32 depth_offset = z * height * width * 4;
-        for (u32 y_index = 0; y_index < rows; ++y_index) {
-            auto decompress_stride = [data, width, height, block_width, block_height, output, rows,
-                                      cols, z, depth_offset, y_index] {
-                const u32 y = y_index * block_height;
-                for (u32 x_index = 0; x_index < cols; ++x_index) {
-                    const u32 block_index = (z * rows * cols) + (y_index * cols) + x_index;
-                    const u32 x = x_index * block_width;
+        const u32 y = y_index * block_height;
+        for (u32 x_index = 0; x_index < cols; ++x_index) {
+            const u32 block_index = (z * rows * cols) + (y_index * cols) + x_index;
+            const u32 x = x_index * block_width;
 
-                    const std::span<const u8, 16> blockPtr{data.subspan(block_index * 16, 16)};
+            const std::span<const u8, 16> block_data{data.subspan(block_index * 16, 16)};
 
-                    // Blocks can be at most 12x12
-                    std::array<u32, 12 * 12> uncompData;
-                    DecompressBlock(blockPtr, block_width, block_height, uncompData);
+            std::array<u32, 12 * 12> texels;
+            DecompressBlock(block_data, block_width, block_height, texels, srgb);
 
-                    u32 decompWidth = (std::min)(block_width, width - x);
-                    u32 decompHeight = (std::min)(block_height, height - y);
+            const u32 decoded_width = (std::min)(block_width, width - x);
+            const u32 decoded_height = (std::min)(block_height, height - y);
 
-                    const std::span<u8> outRow = output.subspan(depth_offset + (y * width + x) * 4);
-                    for (u32 h = 0; h < decompHeight; ++h) {
-                        std::memcpy(outRow.data() + h * width * 4,
-                                    uncompData.data() + h * block_width, decompWidth * 4);
-                    }
-                }
-            };
-            workers.QueueWork(std::move(decompress_stride));
+            const std::span<u8> out_row = output.subspan(depth_offset + (y * width + x) * 4);
+            for (u32 h = 0; h < decoded_height; ++h) {
+                std::memcpy(out_row.data() + h * width * 4, texels.data() + h * block_width,
+                            decoded_width * 4);
+            }
+        }
+    };
+
+    constexpr u64 INLINE_TEXELS = 72 * 72;
+    const u64 texels = static_cast<u64>(rows) * cols * block_width * block_height;
+    if (!parallel || (depth == 1 && texels <= INLINE_TEXELS)) {
+        for (u32 z = 0; z < depth; ++z) {
+            for (u32 y = 0; y < rows; ++y) {
+                decode_row(z, y);
+            }
+        }
+        return;
+    }
+
+    Common::ThreadWorker& workers{GetThreadWorkers()};
+    for (u32 z = 0; z < depth; ++z) {
+        for (u32 y = 0; y < rows; ++y) {
+            workers.QueueWork([decode_row, z, y] { decode_row(z, y); });
         }
         workers.WaitForRequests();
     }
 }
 
-// What IsOpaque and ClassifyChannels need from a block's 11 mode bits, which are all
-// DecodeBlockInfo reads (a void extent block also needs bits 10 and 11 set, checked per block).
 struct BlockModeInfo {
     bool error;
     bool void_extent;
     bool void_extent_hdr;
     bool dual_plane;
-    /// More than 64 weights: both decoders fill the block with the error colour.
     bool too_many_weights;
     u16 weight_bits;
-    /// The weight grid; one larger than the block's footprint decodes to the error colour.
     u8 grid_width;
     u8 grid_height;
 };
@@ -2059,7 +1904,6 @@ struct BlockModeInfo {
 static std::array<BlockModeInfo, 2048> MakeBlockModeInfos() {
     std::array<BlockModeInfo, 2048> infos{};
     for (u32 mode = 0; mode < infos.size(); ++mode) {
-        // Bit 11 set, so a void extent mode decodes without its reserved-bit error.
         const std::array<u8, 16> block{static_cast<u8>(mode), static_cast<u8>((mode >> 8) | 0x8)};
         InputBitStream strm(block);
         const TexelWeightParams params = DecodeBlockInfo(strm);
@@ -2077,18 +1921,11 @@ static std::array<BlockModeInfo, 2048> MakeBlockModeInfos() {
     return infos;
 }
 
-// Decoding each block's mode bit by bit took ~12% of title 1's long frames, where every new ASTC
-// texture is scanned (its title screen streams them in by the thousand).
 static const std::array<BlockModeInfo, 2048>& BlockModeInfos() {
     static const std::array<BlockModeInfo, 2048> mode_infos = MakeBlockModeInfos();
     return mode_infos;
 }
 
-// The colour endpoint modes of a block's partitions, bit n for mode n. `extra_bits` is set to the
-// number of mode bits that sit just below the weights (DecompressBlock); reading them needs a
-// `weight_bits` of 24 to 96.
-// `endpoint_values` (optional): the colour endpoint integers all partitions need together (a
-// mode m endpoint pair takes (m / 4 + 1) * 2 of them).
 static u32 PartitionModes(std::span<const u8> block, u32 low, u32 partitions, u32 weight_bits,
                           u32& extra_bits, u32* endpoint_values = nullptr) {
     const auto values_of = [](u32 mode) { return ((mode >> 2) + 1) * 2; };
@@ -2103,7 +1940,6 @@ static u32 PartitionModes(std::span<const u8> block, u32 low, u32 partitions, u3
         }
         return 1U << mode;
     }
-    // Bits 13-22 are the partition index.
     const u32 base_cem = (low >> 23) & 0x3F;
     const u32 base_mode = base_cem & 3;
     if (base_mode == 0) {
@@ -2134,9 +1970,77 @@ static u32 PartitionModes(std::span<const u8> block, u32 low, u32 partitions, u3
     return modes;
 }
 
+namespace {
+
+constexpr u8 CLASSIFY_FALLBACK = 0xFF;
+constexpr u32 CLASSIFY_TABLE_SIZE = 1U << 17;
+using ClassifyTable = std::array<u8, CLASSIFY_TABLE_SIZE>;
+
+ClassifyTable BuildClassifyTable(u32 block_width, u32 block_height) {
+    constexpr u32 ColourModes = 0xFFC0;
+    constexpr u32 AlphaModes = (1U << 4) | (1U << 5) | (1U << 10) | (1U << 12) | (1U << 13);
+    constexpr u32 HdrModes = (1U << 2) | (1U << 3) | (1U << 7) | (1U << 11) | (1U << 14) | (1U << 15);
+    constexpr u32 Everything = static_cast<u32>(Channels::Rgba);
+    ClassifyTable table;
+    table.fill(CLASSIFY_FALLBACK);
+    const std::array<BlockModeInfo, 2048>& mode_infos = BlockModeInfos();
+    for (u32 low = 0; low < CLASSIFY_TABLE_SIZE; ++low) {
+        if ((low & 0x1800U) != 0) {
+            continue;
+        }
+        const BlockModeInfo& info = mode_infos[low & 0x7FF];
+        if (info.error || info.void_extent || info.dual_plane) {
+            continue;
+        }
+        if (info.too_many_weights || info.grid_width > block_width ||
+            info.grid_height > block_height || info.weight_bits < 24 || info.weight_bits > 96) {
+            table[low] = Everything;
+            continue;
+        }
+        const u32 mode = (low >> 13) & 0xFU;
+        const u32 modes = 1U << mode;
+        const u32 endpoint_values = ((mode >> 2) + 1) * 2;
+        const u32 colour_bits = 128 - 17 - info.weight_bits;
+        if ((modes & HdrModes) != 0 || endpoint_values > 18 || 17 + info.weight_bits > 128 ||
+            colour_bits < (13 * endpoint_values + 4) / 5) {
+            table[low] = Everything;
+            continue;
+        }
+        u8 mask = 0;
+        if ((modes & ColourModes) != 0) {
+            mask |= static_cast<u8>(Channels::Rgb);
+        }
+        if ((modes & AlphaModes) != 0) {
+            mask |= static_cast<u8>(Channels::LuminanceAlpha);
+        }
+        table[low] = mask;
+    }
+    return table;
+}
+
+const ClassifyTable& ClassifyTableFor(u32 block_width, u32 block_height) {
+    struct Entry {
+        u32 key;
+        std::unique_ptr<ClassifyTable> table;
+    };
+    static std::mutex mutex;
+    static std::vector<Entry> entries;
+    const u32 key = (block_width << 8) | block_height;
+    std::lock_guard lock{mutex};
+    for (const Entry& entry : entries) {
+        if (entry.key == key) {
+            return *entry.table;
+        }
+    }
+    auto table = std::make_unique<ClassifyTable>(BuildClassifyTable(block_width, block_height));
+    const ClassifyTable& result = *table;
+    entries.push_back({key, std::move(table)});
+    return result;
+}
+
+}
+
 bool IsOpaque(std::span<const uint8_t> data) {
-    // Endpoint modes with an alpha channel: LDR luminance+alpha (4, 5), RGB scale + two alpha
-    // (10), LDR RGBA (12, 13) and HDR RGBA (14, 15).
     constexpr u32 AlphaModes = (1U << 4) | (1U << 5) | (1U << 10) | (1U << 12) | (1U << 13) |
                                (1U << 14) | (1U << 15);
     const std::array<BlockModeInfo, 2048>& mode_infos = BlockModeInfos();
@@ -2146,13 +2050,12 @@ bool IsOpaque(std::span<const uint8_t> data) {
         std::memcpy(&low, block.data(), sizeof(low));
         const BlockModeInfo& info = mode_infos[low & 0x7FF];
         if (info.error) {
-            continue; // decodes to the opaque error colour
+            continue;
         }
         if (info.void_extent) {
             if ((low & 0xC00) != 0xC00) {
-                continue; // reserved bits clear: the error colour too
+                continue;
             }
-            // One RGBA16 colour in bits 64-127: UNORM16, or FP16 for HDR.
             const u32 alpha = block[14] | (u32{block[15]} << 8);
             if (alpha != (info.void_extent_hdr ? 0x3C00U : 0xFFFFU)) {
                 return false;
@@ -2177,8 +2080,6 @@ bool IsOpaque(std::span<const uint8_t> data) {
 
 Channels ClassifyChannels(std::span<const uint8_t> data, uint32_t block_width,
                           uint32_t block_height, bool* empty) {
-    // Luminance (0, 1) and luminance+alpha (4, 5) endpoints decode to R = G = B; LDR alpha comes
-    // from 4, 5, 10, 12 and 13. HDR endpoints (2, 3, 7, 11, 14, 15) count as RGBA.
     constexpr u32 ColourModes = 0xFFC0;
     constexpr u32 AlphaModes = (1U << 4) | (1U << 5) | (1U << 10) | (1U << 12) | (1U << 13);
     constexpr u32 HdrModes =
@@ -2187,6 +2088,7 @@ Channels ClassifyChannels(std::span<const uint8_t> data, uint32_t block_width,
     constexpr u32 Alpha = static_cast<u32>(Channels::LuminanceAlpha);
     constexpr u32 Everything = static_cast<u32>(Channels::Rgba);
     const std::array<BlockModeInfo, 2048>& mode_infos = BlockModeInfos();
+    const ClassifyTable& table = ClassifyTableFor(block_width, block_height);
     if (empty != nullptr) {
         *empty = false;
     }
@@ -2196,12 +2098,17 @@ Channels ClassifyChannels(std::span<const uint8_t> data, uint32_t block_width,
         const std::span<const u8> block = data.subspan(offset, 16);
         u32 low;
         std::memcpy(&low, block.data(), sizeof(low));
+        const u8 fast = table[low & (CLASSIFY_TABLE_SIZE - 1)];
+        if (fast != CLASSIFY_FALLBACK) {
+            any_block = true;
+            found |= fast;
+            if (found == Everything) {
+                return Channels::Rgba;
+            }
+            continue;
+        }
         const BlockModeInfo& info = mode_infos[low & 0x7FF];
         if (info.error) {
-            // All zero: the padding of a block-linear layout (rows to whole GOBs, levels and
-            // layers to their alignment), which nothing samples. Other blocks a decoder fills with
-            // the error colour (0, 0, 0, 0), or that the two decoders may read differently, are
-            // RGBA: encoders do not write them.
             u64 high;
             u32 middle;
             std::memcpy(&middle, block.data() + 4, sizeof(middle));
@@ -2216,7 +2123,14 @@ Channels ClassifyChannels(std::span<const uint8_t> data, uint32_t block_width,
             if ((low & 0xC00) != 0xC00 || info.void_extent_hdr) {
                 return Channels::Rgba;
             }
-            // One RGBA16 UNORM colour in bits 64-127.
+            u64_le header;
+            std::memcpy(&header, block.data(), sizeof(header));
+            const u64 coordinates = static_cast<u64>(header) >> 12;
+            constexpr u64 mask = 0x1fff;
+            if (!ValidVoidExtent(coordinates & mask, (coordinates >> 13) & mask,
+                                 (coordinates >> 26) & mask, (coordinates >> 39) & mask)) {
+                return Channels::Rgba;
+            }
             std::array<u16, 4> rgba;
             std::memcpy(rgba.data(), block.data() + 8, sizeof(rgba));
             if (rgba[0] != rgba[1] || rgba[1] != rgba[2]) {
@@ -2237,15 +2151,12 @@ Channels ClassifyChannels(std::span<const uint8_t> data, uint32_t block_width,
             u32 endpoint_values;
             const u32 modes =
                 PartitionModes(block, low, partitions, weight_bits, extra_bits, &endpoint_values);
-            // Mode, partition count and CEM fields, then the colour data below the weights.
             const u32 header_bits = partitions == 1 ? 17 : 29;
             const u32 selector_bits = info.dual_plane ? 2 : 0;
             if ((modes & HdrModes) != 0 || endpoint_values > 18 ||
                 header_bits + extra_bits + selector_bits + weight_bits > 128) {
                 return Channels::Rgba;
             }
-            // Error blocks: the colour bits cannot hold the endpoints even at the smallest
-            // endpoint range (6 levels, 13 bits per 5 values).
             const u32 colour_bits = 128 - header_bits - extra_bits - selector_bits - weight_bits;
             if (colour_bits < (13 * endpoint_values + 4) / 5) {
                 return Channels::Rgba;
@@ -2257,8 +2168,6 @@ Channels ClassifyChannels(std::span<const uint8_t> data, uint32_t block_width,
                 found |= Alpha;
             }
             if (info.dual_plane && (found & Colour) == 0) {
-                // The second weight plane on R, G or B splits luminance endpoints into colours;
-                // on alpha (selector 3) the three stay equal.
                 const u32 position = 128 - weight_bits - extra_bits - selector_bits;
                 u32 selector = 0;
                 for (u32 bit = 0; bit < 2; ++bit) {
@@ -2280,4 +2189,4 @@ Channels ClassifyChannels(std::span<const uint8_t> data, uint32_t block_width,
     return static_cast<Channels>(found);
 }
 
-} // namespace Tegra::Texture::ASTC
+}

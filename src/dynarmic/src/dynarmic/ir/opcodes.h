@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <array>
 #include <string>
 
 #include <fmt/format.h>
@@ -20,8 +21,6 @@ namespace Dynarmic::IR {
 
 enum class Type : u16;
 
-/// @brief The Opcodes of our intermediate representation.
-/// Type signatures for each opcode can be found in opcodes.inc
 enum class Opcode {
 #define OPCODE(name, type, ...) name,
 #define A32OPC(name, type, ...) A32##name,
@@ -35,25 +34,35 @@ enum class Opcode {
 
 constexpr size_t OpcodeCount = static_cast<size_t>(Opcode::NUM_OPCODE);
 
-Type GetTypeOf(Opcode op) noexcept;
-size_t GetNumArgsOf(Opcode op) noexcept;
-Type GetArgTypeOf(Opcode op, size_t arg_index) noexcept;
+struct OpcodeMeta {
+    std::array<Type, 5> arg_types;
+    Type type;
+    u16 num_args;
+};
+extern const std::array<OpcodeMeta, OpcodeCount> opcode_info;
+
+inline Type GetTypeOf(Opcode op) noexcept {
+    return opcode_info[size_t(op)].type;
+}
+inline size_t GetNumArgsOf(Opcode op) noexcept {
+    return opcode_info[size_t(op)].num_args;
+}
+inline Type GetArgTypeOf(Opcode op, size_t arg_index) noexcept {
+    return opcode_info[size_t(op)].arg_types[arg_index];
+}
 std::string_view GetNameOf(Opcode op) noexcept;
 
-/// @brief Determines whether or not this instruction performs an arithmetic shift.
 constexpr bool IsArithmeticShift(const Opcode op) noexcept {
     return op == Opcode::ArithmeticShiftRight32
         || op == Opcode::ArithmeticShiftRight64;
 }
 
-/// @brief Determines whether or not this instruction performs a logical shift.
 constexpr bool IsCircularShift(const Opcode op) noexcept {
     return op == Opcode::BitRotateRight32
         || op == Opcode::BitRotateRight64
         || op == Opcode::RotateRightExtended;
 }
 
-/// @brief Determines whether or not this instruction performs a circular shift.
 constexpr bool IsLogicalShift(const Opcode op) noexcept {
     switch (op) {
     case Opcode::LogicalShiftLeft32:
@@ -67,12 +76,10 @@ constexpr bool IsLogicalShift(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction performs any kind of shift.
 constexpr bool IsShift(const Opcode op) noexcept {
     return IsArithmeticShift(op) || IsCircularShift(op) || IsLogicalShift(op);
 }
 
-/// @brief Determines whether or not this instruction is a form of barrier.
 constexpr bool IsBarrier(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32DataMemoryBarrier:
@@ -88,7 +95,6 @@ constexpr bool IsBarrier(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction performs a shared memory read.
 constexpr bool IsSharedMemoryRead(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32ReadMemory8:
@@ -107,7 +113,6 @@ constexpr bool IsSharedMemoryRead(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction performs a shared memory write.
 constexpr bool IsSharedMemoryWrite(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32WriteMemory8:
@@ -126,12 +131,10 @@ constexpr bool IsSharedMemoryWrite(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction performs a shared memory read or write.
 constexpr bool IsSharedMemoryReadOrWrite(const Opcode op) noexcept {
     return IsSharedMemoryRead(op) || IsSharedMemoryWrite(op);
 }
 
-/// @brief Determines whether or not this instruction performs an atomic memory read.
 constexpr bool IsExclusiveMemoryRead(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32ExclusiveReadMemory8:
@@ -150,7 +153,6 @@ constexpr bool IsExclusiveMemoryRead(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction performs an atomic memory write.
 constexpr bool IsExclusiveMemoryWrite(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32ExclusiveWriteMemory8:
@@ -169,22 +171,18 @@ constexpr bool IsExclusiveMemoryWrite(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction performs any kind of memory read.
 constexpr bool IsMemoryRead(const Opcode op) noexcept {
     return IsSharedMemoryRead(op) || IsExclusiveMemoryRead(op);
 }
 
-/// @brief Determines whether or not this instruction performs any kind of memory write.
 constexpr bool IsMemoryWrite(const Opcode op) noexcept {
     return IsSharedMemoryWrite(op) || IsExclusiveMemoryWrite(op);
 }
 
-/// @brief Determines whether or not this instruction performs any kind of memory access.
 constexpr bool IsMemoryReadOrWrite(const Opcode op) noexcept {
     return IsMemoryRead(op) || IsMemoryWrite(op);
 }
 
-/// @brief Determines whether or not this instruction reads from the CPSR.
 constexpr bool ReadsFromCPSR(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32GetCpsr:
@@ -203,7 +201,6 @@ constexpr bool ReadsFromCPSR(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction writes to the CPSR.
 constexpr bool WritesToCPSR(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32SetCpsr:
@@ -225,7 +222,6 @@ constexpr bool WritesToCPSR(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction writes to a system register.
 constexpr bool WritesToSystemRegister(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A64SetTPIDR:
@@ -235,7 +231,6 @@ constexpr bool WritesToSystemRegister(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction reads from a core register.
 constexpr bool ReadsFromCoreRegister(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32GetRegister:
@@ -255,7 +250,6 @@ constexpr bool ReadsFromCoreRegister(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction writes to a core register.
 constexpr bool WritesToCoreRegister(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32SetRegister:
@@ -277,7 +271,6 @@ constexpr bool WritesToCoreRegister(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction reads from the FPCR.
 constexpr bool ReadsFromFPCR(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32GetFpscr:
@@ -290,7 +283,6 @@ constexpr bool ReadsFromFPCR(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction writes to the FPCR.
 constexpr bool WritesToFPCR(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32SetFpscr:
@@ -303,7 +295,6 @@ constexpr bool WritesToFPCR(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction both reads from and writes to the FPSR cumulative exception bits.
 constexpr bool ReadsFromAndWritesToFPSRCumulativeExceptionBits(const Opcode op) noexcept {
     switch (op) {
     case Opcode::FPAdd32:
@@ -432,22 +423,18 @@ constexpr bool ReadsFromAndWritesToFPSRCumulativeExceptionBits(const Opcode op) 
     }
 }
 
-/// @brief Determines whether or not this instruction reads from the FPSR cumulative saturation bit.
 constexpr bool ReadsFromFPSRCumulativeSaturationBit([[maybe_unused]] const Opcode op) noexcept {
     return false;
 }
 
-/// @brief Determines whether or not this instruction writes to the FPSR cumulative saturation bit.
 constexpr bool ReadsFromFPSRCumulativeExceptionBits(const Opcode op) noexcept {
     return ReadsFromAndWritesToFPSRCumulativeExceptionBits(op);
 }
 
-/// @brief Determines whether or not this instruction writes to the FPSR cumulative exception bits.
 constexpr bool WritesToFPSRCumulativeExceptionBits(const Opcode op) noexcept {
     return ReadsFromAndWritesToFPSRCumulativeExceptionBits(op);
 }
 
-/// @brief Determines whether or not this instruction writes to the FPSR cumulative saturation bit.
 constexpr bool WritesToFPSRCumulativeSaturationBit(const Opcode op) noexcept {
     switch (op) {
     case Opcode::SignedSaturatedAdd8:
@@ -542,7 +529,6 @@ constexpr bool WritesToFPSRCumulativeSaturationBit(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction reads from the FPSR.
 constexpr bool ReadsFromFPSR(const Opcode op) noexcept {
     return op == Opcode::A32GetFpscr
         || op == Opcode::A32GetFpscrNZCV
@@ -551,7 +537,6 @@ constexpr bool ReadsFromFPSR(const Opcode op) noexcept {
         || ReadsFromFPSRCumulativeSaturationBit(op);
 }
 
-/// @brief Determines whether or not this instruction writes to the FPSR.
 constexpr bool WritesToFPSR(const Opcode op) noexcept {
     return op == Opcode::A32SetFpscr
         || op == Opcode::A32SetFpscrNZCV
@@ -560,7 +545,6 @@ constexpr bool WritesToFPSR(const Opcode op) noexcept {
         || WritesToFPSRCumulativeSaturationBit(op);
 }
 
-/// @brief Determines whether or not this instruction causes a CPU exception.
 constexpr bool CausesCPUException(const Opcode op) noexcept {
     return op == Opcode::Breakpoint
         || op == Opcode::A32CallSupervisor
@@ -569,7 +553,6 @@ constexpr bool CausesCPUException(const Opcode op) noexcept {
         || op == Opcode::A64ExceptionRaised;
 }
 
-/// @brief Determines whether or not this instruction alters memory-exclusivity.
 constexpr bool AltersExclusiveState(const Opcode op) noexcept {
     return op == Opcode::A32ClearExclusive
         || op == Opcode::A64ClearExclusive
@@ -577,7 +560,6 @@ constexpr bool AltersExclusiveState(const Opcode op) noexcept {
         || IsExclusiveMemoryWrite(op);
 }
 
-/// @brief Determines whether or not this instruction accesses a coprocessor.
 constexpr bool IsCoprocessorInstruction(const Opcode op) noexcept {
     switch (op) {
     case Opcode::A32CoprocInternalOperation:
@@ -594,13 +576,11 @@ constexpr bool IsCoprocessorInstruction(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction is a SetCheckBit operation.
 constexpr bool IsSetCheckBitOperation(const Opcode op) noexcept {
     return op == Opcode::A32SetCheckBit
         || op == Opcode::A64SetCheckBit;
 }
 
-/// @brief Determines whether or not this instruction may have side-effects.
 constexpr bool MayHaveSideEffects(const Opcode op) noexcept {
     return op == Opcode::PushRSB
         || op == Opcode::CallHostFunction
@@ -619,8 +599,6 @@ constexpr bool MayHaveSideEffects(const Opcode op) noexcept {
         || IsCoprocessorInstruction(op);
 }
 
-/// @brief Determines whether or not this instruction is a pseduo-instruction.
-/// @note Pseudo-instructions depend on their parent instructions for their semantics.
 constexpr bool IsAPseudoOperation(const Opcode op) noexcept {
     switch (op) {
     case Opcode::GetCarryFromOp:
@@ -640,7 +618,6 @@ constexpr bool IsAPseudoOperation(const Opcode op) noexcept {
     }
 }
 
-/// @brief Determines whether or not this instruction supports the GetNZCVFromOp pseudo-operation.
 constexpr bool MayGetNZCVFromOp(const Opcode op) noexcept {
     switch (op) {
     case Opcode::Add32:
@@ -664,7 +641,7 @@ constexpr bool MayGetNZCVFromOp(const Opcode op) noexcept {
     }
 }
 
-}  // namespace Dynarmic::IR
+}
 
 template<>
 struct fmt::formatter<Dynarmic::IR::Opcode> : fmt::formatter<std::string_view> {

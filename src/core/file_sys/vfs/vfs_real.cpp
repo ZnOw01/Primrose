@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <iterator>
 #include <utility>
@@ -19,13 +20,12 @@
 #include "core/file_sys/vfs/vfs.h"
 #include "core/file_sys/vfs/vfs_real.h"
 
-// For FileTimeStampRaw
 #include <sys/stat.h>
 
 #ifdef _WIN32
-#include <cstdio> // _getmaxstdio
+#include <cstdio>
 #else
-#include <sys/resource.h> // getrlimit
+#include <sys/resource.h>
 #endif
 
 #ifdef _MSC_VER
@@ -42,10 +42,9 @@ namespace FS = Common::FS;
 
 namespace {
 
-// Files the cache keeps open. It has to stay below the process's open-file limit (the C runtime's
-// on Windows, RLIMIT_NOFILE elsewhere) with room to spare: at the limit every other open fails
-// (saves, shader caches, and the cache's own next file, which it only evicts for once it reaches
-// its cap).
+constexpr u64 SharedReadMinimumSize = 16ULL << 20;
+constexpr std::size_t MaxIdleHandles = 4;
+
 size_t MaxOpenFiles() {
 #ifdef _WIN32
     static const size_t limit = static_cast<size_t>((std::max)(_getmaxstdio() - 512, 64));
@@ -85,7 +84,7 @@ constexpr FS::FileAccessMode ModeFlagsToFileAccessMode(OpenMode mode) {
     }
 }
 
-} // Anonymous namespace
+}
 
 RealVfsFilesystem::RealVfsFilesystem() : VfsFilesystem(nullptr) {}
 RealVfsFilesystem::~RealVfsFilesystem() {
@@ -151,7 +150,6 @@ VirtualFile RealVfsFilesystem::CreateFile(std::string_view path_, OpenMode perms
         cache.erase(path);
     }
 
-    // Current usages of CreateFile expect to delete the contents of an existing file.
     if (FS::IsFile(path)) {
         FS::IOFile temp{path, FS::FileAccessMode::Write, FS::FileType::BinaryFile};
 
@@ -172,7 +170,6 @@ VirtualFile RealVfsFilesystem::CreateFile(std::string_view path_, OpenMode perms
 }
 
 VirtualFile RealVfsFilesystem::CopyFile(std::string_view old_path_, std::string_view new_path_) {
-    // Unused
     return nullptr;
 }
 
@@ -214,7 +211,6 @@ VirtualDir RealVfsFilesystem::CreateDirectory(std::string_view path_, OpenMode p
 
 VirtualDir RealVfsFilesystem::CopyDirectory(std::string_view old_path_,
                                             std::string_view new_path_) {
-    // Unused
     return nullptr;
 }
 
@@ -239,10 +235,8 @@ std::unique_lock<std::mutex> RealVfsFilesystem::RefreshReference(const std::stri
                                                                  FileReference& reference) {
     std::unique_lock lk{list_lock};
 
-    // Temporarily remove from list.
     this->RemoveReferenceFromListLocked(reference);
 
-    // Restore file if needed.
     if (!reference.file) {
         this->EvictSingleReferenceLocked();
 
@@ -253,7 +247,6 @@ std::unique_lock<std::mutex> RealVfsFilesystem::RefreshReference(const std::stri
         }
     }
 
-    // Reinsert into list.
     this->InsertReferenceIntoListLocked(reference);
 
     return lk;
@@ -266,15 +259,12 @@ void RealVfsFilesystem::DropReference(std::unique_ptr<FileReference>&& reference
 
     std::scoped_lock lk{list_lock};
 
-    // Remove from list.
     this->RemoveReferenceFromListLocked(*reference);
 
-    // Forget the path, unless it was opened again since this file's last reference went away.
     if (const auto it = cache.find(path); it != cache.end() && it->second.expired()) {
         cache.erase(it);
     }
 
-    // Close the file.
     if (reference->file) {
         reference->file.reset();
         num_open_files--;
@@ -286,17 +276,14 @@ void RealVfsFilesystem::EvictSingleReferenceLocked() {
         return;
     }
 
-    // Get and remove from list.
     auto& reference = open_references.back();
     this->RemoveReferenceFromListLocked(reference);
 
-    // Close the file.
     if (reference.file) {
         reference.file.reset();
         num_open_files--;
     }
 
-    // Reinsert into closed list.
     this->InsertReferenceIntoListLocked(reference);
 }
 
@@ -330,7 +317,6 @@ std::string RealVfsFile::GetName() const {
         return FS::Android::GetFilename(path);
     }
 #endif
-    // The last path component.
     const auto end = path.find_last_not_of("\\/");
     if (end == std::string::npos) {
         return "";
@@ -366,7 +352,59 @@ bool RealVfsFile::IsReadable() const {
     return True(perms & OpenMode::Read);
 }
 
+bool RealVfsFile::SupportsConcurrentReads() const {
+    std::call_once(shared_reads_once, [this] {
+        shared_reads = perms == OpenMode::Read && GetSize() >= SharedReadMinimumSize;
+    });
+    return shared_reads;
+}
+
+std::optional<std::size_t> RealVfsFile::ReadShared(std::span<u8> out, std::size_t offset) const {
+    std::shared_ptr<FS::IOFile> handle;
+    {
+        std::scoped_lock lk{idle_handles_mutex};
+        if (!idle_handles.empty()) {
+            handle = std::move(idle_handles.back());
+            idle_handles.pop_back();
+        }
+    }
+    if (!handle) {
+        handle = FS::FileOpen(path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
+    }
+    if (!handle || !handle->IsOpen()) {
+        return std::nullopt;
+    }
+    std::size_t read = 0;
+    if (handle->Seek(static_cast<s64>(offset))) {
+        std::size_t part = read_part.load(std::memory_order_relaxed);
+        while (read < out.size()) {
+            const auto piece = out.subspan(read, std::min(part, out.size() - read));
+            const auto start = std::chrono::steady_clock::now();
+            const std::size_t got = handle->ReadSpan(piece);
+            read += got;
+            if (got != piece.size()) {
+                break;
+            }
+            if (got == part) {
+                part = NextReadPart(part, std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() - start));
+                read_part.store(part, std::memory_order_relaxed);
+            }
+        }
+    }
+    std::scoped_lock lk{idle_handles_mutex};
+    if (idle_handles.size() < MaxIdleHandles) {
+        idle_handles.push_back(std::move(handle));
+    }
+    return read;
+}
+
 std::size_t RealVfsFile::Read(u8* data, std::size_t length, std::size_t offset) const {
+    if (SupportsConcurrentReads()) {
+        if (const auto read = ReadShared(std::span{data, length}, offset)) {
+            return *read;
+        }
+    }
     auto lk = base.RefreshReference(path, perms, *reference);
     if (!reference->file || !reference->file->Seek(static_cast<s64>(offset))) {
         return 0;
@@ -387,8 +425,6 @@ bool RealVfsFile::Rename(std::string_view name) {
     return base.MoveFile(path, FS::GetParentPath(path) + '/' + std::string(name)) != nullptr;
 }
 
-// TODO(DarkLordZach): MSVC would not let me combine the following two functions using 'if
-// constexpr' because there is a compile error in the branch not used.
 
 template <>
 std::vector<VirtualFile> RealVfsDirectory::IterateEntries<RealVfsFile, VfsFile>() const {
@@ -590,4 +626,4 @@ std::map<std::string, VfsEntryType, std::less<>> RealVfsDirectory::GetEntries() 
     return out;
 }
 
-} // namespace FileSys
+}

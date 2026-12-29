@@ -7,6 +7,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include "common/assert.h"
@@ -27,14 +28,12 @@ namespace FileSys {
 RomFSFactory::RomFSFactory(Loader::AppLoader& app_loader, ContentProvider& provider,
                            Service::FileSystem::FileSystemController& controller)
     : content_provider{provider}, filesystem_controller{controller} {
-    // Load the RomFS from the app
     if (app_loader.ReadRomFS(file) != Loader::ResultStatus::Success) {
         LOG_WARNING(Service_FS, "Unable to read base RomFS");
     }
 
     updatable = app_loader.IsRomFSUpdatable();
 
-    // Containers with several programs serve the others to OpenDataStorageWithProgramIndex.
     std::vector<u64> program_ids;
     if (app_loader.ReadProgramIds(program_ids) == Loader::ResultStatus::Success &&
         program_ids.size() > 1) {
@@ -56,9 +55,6 @@ void RomFSFactory::SetPackedUpdate(VirtualFile update_raw_file) {
 
 VirtualFile RomFSFactory::OpenCurrentProcess(u64 current_process_title_id) const {
     if (!updatable) {
-        // LOCAL TEST (Zelda): a RomFS with the update already merged (NUP containers) still takes
-        // LayeredFS mods (romfs folders of the title's mods); without, they were never applied.
-        // No update is looked up (no base NCA). Built once.
         std::scoped_lock lock{layered_mutex};
         if (!layered_file) {
             const PatchManager patch_manager{current_process_title_id, filesystem_controller,
@@ -98,11 +94,9 @@ VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 prog
         return OpenPatchedRomFS(res_title_id, type);
     }
 
-    // A program of the running game file (multi-program NUP or .nx), else installed content.
     const auto open_program = [this, type](u64 id) -> VirtualFile {
         for (const auto& [program, romfs] : program_romfs) {
             if (program == id) {
-                // Updates are already applied by the container; this adds LayeredFS mods.
                 const PatchManager patch_manager{id, filesystem_controller, content_provider};
                 auto layered = patch_manager.PatchRomFS(nullptr, romfs, type, nullptr);
                 return layered != nullptr ? layered : romfs;
@@ -114,8 +108,6 @@ VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 prog
         return romfs;
     }
 
-    // A Switch 2 Edition is program index 1 or later of its application; the index 0 it asks
-    // for is the Switch 1 game (as Lichii and Orchid map it).
     const u64 switch1_id = GetSwitch1ApplicationID(res_title_id);
     if (program_index != 0 || (title_id & 0xF) == 0 || switch1_id == res_title_id) {
         return nullptr;
@@ -127,7 +119,6 @@ VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 prog
                  res_title_id, switch1_id, title_id);
         return romfs;
     }
-    // Dumps of a Switch 2 Edition usually carry the game data in the edition's own RomFS.
     auto own = OpenCurrentProcess(title_id);
     if (own != nullptr) {
         LOG_WARNING(Service_FS,
@@ -140,20 +131,44 @@ VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 prog
 }
 
 namespace {
-// One global set, cleared on every boot and shutdown; only one title runs at a time.
 std::mutex loose_aoc_mutex;
 std::vector<std::pair<u64, VirtualFile>> loose_aoc;
-} // namespace
+std::vector<std::pair<u64, VirtualFile>> loose_aoc_aliases;
+}
 
-void SetLooseAOC(std::vector<std::pair<u64, VirtualFile>> entries) {
+void SetLooseAOC(std::vector<std::pair<u64, VirtualFile>> entries, u64 program_id) {
     std::scoped_lock lk{loose_aoc_mutex};
     loose_aoc = std::move(entries);
+    loose_aoc_aliases.clear();
+
+    const u64 native_base = GetBaseTitleID(program_id);
+    const u64 legacy_base = GetSwitch1ApplicationID(native_base);
+    if (native_base == legacy_base || (program_id & 0xF) == 0) {
+        return;
+    }
+
+    for (const auto& [id, romfs] : loose_aoc) {
+        const u64 base = GetBaseTitleID(id);
+        if ((base != native_base && base != legacy_base) ||
+            id != GetAOCBaseTitleID(base) + GetAOCID(id)) {
+            continue;
+        }
+        const u64 counterpart =
+            GetAOCBaseTitleID(base == native_base ? legacy_base : native_base) + GetAOCID(id);
+        if (std::ranges::find(loose_aoc, counterpart,
+                              &std::pair<u64, VirtualFile>::first) == loose_aoc.end()) {
+            loose_aoc_aliases.emplace_back(counterpart, romfs);
+        }
+    }
 }
 
 std::vector<u64> GetLooseAOCTitleIDs() {
     std::scoped_lock lk{loose_aoc_mutex};
     std::vector<u64> ids;
     for (const auto& [id, romfs] : loose_aoc) {
+        ids.push_back(id);
+    }
+    for (const auto& [id, romfs] : loose_aoc_aliases) {
         ids.push_back(id);
     }
     return ids;
@@ -171,11 +186,23 @@ VirtualFile RomFSFactory::Open(u64 title_id, StorageId storage, ContentRecordTyp
     }
 
     const std::shared_ptr<NCA> res = GetEntry(title_id, storage, type);
-    if (res == nullptr) {
-        return nullptr;
+    if (res != nullptr) {
+        if (auto romfs = res->GetRomFS()) {
+            return romfs;
+        }
     }
 
-    return res->GetRomFS();
+    if (type == ContentRecordType::Data) {
+        std::scoped_lock lk{loose_aoc_mutex};
+        for (const auto& [id, romfs] : loose_aoc_aliases) {
+            if (id == title_id) {
+                LOG_INFO(Service_FS, "Serving Switch 2 Edition add-on content {:016X} via alias",
+                         title_id);
+                return romfs;
+            }
+        }
+    }
+    return nullptr;
 }
 
 std::shared_ptr<NCA> RomFSFactory::GetEntry(u64 title_id, StorageId storage,
@@ -197,4 +224,4 @@ std::shared_ptr<NCA> RomFSFactory::GetEntry(u64 title_id, StorageId storage,
     }
 }
 
-} // namespace FileSys
+}

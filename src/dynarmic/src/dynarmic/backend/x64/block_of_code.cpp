@@ -25,6 +25,7 @@
 #endif
 
 #include <array>
+#include <algorithm>
 #include <cstring>
 
 #include "common/assert.h"
@@ -40,6 +41,7 @@
 namespace Dynarmic::Backend::X64 {
 
 const Xbyak::Reg64 BlockOfCode::ABI_JIT_PTR = HostLocToReg64(Dynarmic::Backend::X64::ABI_JIT_PTR);
+const Xbyak::RegExp BlockOfCode::JIT_STATE = ABI_JIT_PTR - JIT_STATE_BIAS;
 #ifdef _WIN32
 const Xbyak::Reg64 BlockOfCode::ABI_RETURN = HostLocToReg64(Dynarmic::Backend::X64::ABI_RETURN);
 const Xbyak::Reg64 BlockOfCode::ABI_PARAM1 = HostLocToReg64(Dynarmic::Backend::X64::ABI_PARAM1);
@@ -63,12 +65,10 @@ namespace {
 
 constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
 constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;
+constexpr size_t MINIMUM_SPLIT_SIZE = 4 * 1024 * 1024;
 #ifdef _WIN32
 constexpr size_t COMMIT_STEP = 4 * 1024 * 1024;
 
-// Reserves the code space; EnsureMemoryCommitted commits it as code is emitted. Xbyak's default
-// allocator commits all of it up front: 512 MiB per core, 3 GiB of commit charge for six cores
-// of which a game fills a fraction.
 struct ReservingAllocator final : Xbyak::Allocator {
     uint8_t* alloc(size_t size) override {
         return static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
@@ -82,7 +82,6 @@ struct ReservingAllocator final : Xbyak::Allocator {
 };
 
 Xbyak::Allocator* CodeAllocator() {
-    // Never destroyed: code blocks may outlive static destruction.
     static auto* const allocator = new ReservingAllocator;
     return allocator;
 }
@@ -136,9 +135,6 @@ static const HostFeature features = []() {
     if (cpu_info.has(Cpu::tGFNI)) f |= HostFeature::GFNI;
     if (cpu_info.has(Cpu::tWAITPKG)) f |= HostFeature::WAITPKG;
     if (cpu_info.has(Cpu::tBMI2)) {
-        // BMI2 instructions such as pdep and pext have been very slow up until Zen 3.
-        // Check for Zen 3 or newer by its family (0x19).
-        // See also: https://en.wikichip.org/wiki/amd/cpuid
         if (cpu_info.has(Cpu::tAMD)) {
             std::array<u32, 4> data{};
             cpu_info.getCpuid(1, data.data());
@@ -171,14 +167,14 @@ bool IsUnderRosetta() {
 }
 #endif
 
-}  // anonymous namespace
+}
 
 BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp)
     : Xbyak::CodeGenerator(total_code_size
 #ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
         , Xbyak::DontSetProtectRWE
 #else
-        , nullptr //Allow RWE
+        , nullptr
 #endif
         , CodeAllocator())
     , constant_pool(*this, CONSTANT_POOL_SIZE)
@@ -186,7 +182,9 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
     , cb(std::move(cb))
 {
     EnableWriting();
-    EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
+    if (!EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE)) {
+        throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
+    }
     GenRunCode(rcp);
 }
 
@@ -194,9 +192,14 @@ bool BlockOfCode::HasHostFeature(HostFeature feature) const noexcept {
     return (GetHostFeatures() & feature) == feature;
 }
 
-void BlockOfCode::PreludeComplete() {
+void BlockOfCode::PreludeComplete(bool separate_far_code) {
     prelude_complete = true;
     code_begin = getCurr();
+    far_begin = maxSize_;
+    if (separate_far_code && maxSize_ - size_ >= MINIMUM_SPLIT_SIZE) {
+        far_begin -= (maxSize_ - size_) / 8 * 3;
+        far_begin &= ~size_t{0xFFFF};
+    }
     ClearCache();
     DisableWriting();
 }
@@ -205,6 +208,9 @@ void BlockOfCode::EnableWriting() {
 #ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
 #    ifdef _WIN32
     ProtectMemory(getCode(), committed_size, false);
+    if (far_committed_size != 0) {
+        ProtectMemory(top_ + far_begin, far_committed_size, false);
+    }
 #    else
     ProtectMemory(getCode(), maxSize_, false);
 #    endif
@@ -215,6 +221,9 @@ void BlockOfCode::DisableWriting() {
 #ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
 #    ifdef _WIN32
     ProtectMemory(getCode(), committed_size, true);
+    if (far_committed_size != 0) {
+        ProtectMemory(top_ + far_begin, far_committed_size, true);
+    }
 #    else
     ProtectMemory(getCode(), maxSize_, true);
 #    endif
@@ -223,30 +232,84 @@ void BlockOfCode::DisableWriting() {
 
 void BlockOfCode::ClearCache() {
     ASSERT(prelude_complete);
-    SetCodePtr(code_begin);
+    size_ = static_cast<const u8*>(code_begin) - getCode();
+    far_size = far_begin;
+    in_far_code = false;
 }
 
 size_t BlockOfCode::SpaceRemaining() const {
     ASSERT(prelude_complete);
-    const u8* current_ptr = getCurr<const u8*>();
-    if (current_ptr >= &top_[maxSize_])
-        return 0;
-    return &top_[maxSize_] - current_ptr;
+    ASSERT(!in_far_code);
+    const size_t near_remaining = size_ < far_begin ? far_begin - size_ : 0;
+    if (far_begin == maxSize_)
+        return near_remaining;
+    return std::min(near_remaining, far_size < maxSize_ ? maxSize_ - far_size : 0);
 }
 
-void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
+size_t BlockOfCode::SpaceUsed() const {
+    ASSERT(prelude_complete && !in_far_code);
+    return size_ + far_size - far_begin;
+}
+
+bool BlockOfCode::IsHalfFull() const {
+    ASSERT(prelude_complete && !in_far_code);
+    return size_ > far_begin / 2 || far_size - far_begin > (maxSize_ - far_begin) / 2;
+}
+
+void BlockOfCode::SwitchToFarCode() {
+    if (far_begin == maxSize_) {
+        return;
+    }
+    ASSERT(prelude_complete && !in_far_code);
+    if (size_ > far_begin) {
+        throw Xbyak::Error(Xbyak::ERR_CODE_IS_TOO_BIG);
+    }
+    near_size = size_;
+    size_ = far_size;
+    in_far_code = true;
+}
+
+void BlockOfCode::SwitchToNearCode() {
+    if (far_begin == maxSize_) {
+        return;
+    }
+    ASSERT(in_far_code);
+    far_size = size_;
+    size_ = near_size;
+    in_far_code = false;
+}
+
 #ifdef _WIN32
-    if (committed_size < size_ + codesize) {
-        // The code space is only reserved (CodeAllocator), so everything up to the end of the next
-        // emission has to be committed; in steps, as each VirtualAlloc call is a kernel call.
-        committed_size = std::min<size_t>(maxSize_, (std::max)(committed_size + COMMIT_STEP, size_ + codesize));
+bool BlockOfCode::Commit(size_t begin, size_t& committed, size_t needed, size_t limit) {
+    if (committed >= needed) {
+        return true;
+    }
+    const size_t new_size = std::min<size_t>(limit, std::max(committed + COMMIT_STEP, needed));
 #    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
-        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_READWRITE);
+    constexpr DWORD protection = PAGE_READWRITE;
 #    else
-        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    constexpr DWORD protection = PAGE_EXECUTE_READWRITE;
 #    endif
+    if (new_size > committed && !VirtualAlloc(top_ + begin, new_size, MEM_COMMIT, protection)) {
+        return false;
+    }
+    committed = new_size;
+    return true;
+}
+#endif
+
+bool BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
+#ifdef _WIN32
+    if (!Commit(0, committed_size, size_ + codesize, prelude_complete ? far_begin : maxSize_)) {
+        return false;
+    }
+    if (prelude_complete && far_begin != maxSize_) {
+        ASSERT(!in_far_code);
+        return Commit(far_begin, far_committed_size, far_size - far_begin + codesize,
+                      maxSize_ - far_begin);
     }
 #endif
+    return true;
 }
 
 HaltReason BlockOfCode::RunCode(void* jit_state, CodePtr code_ptr) const {
@@ -271,20 +334,22 @@ void BlockOfCode::ForceReturnFromRunCode(bool mxcsr_already_exited) {
     jmp(return_from_run_code[index]);
 }
 
+void BlockOfCode::SetFramePointer() {
+    mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, abi_base_pointer)], rbp);
+    lea(rbp, ptr[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, abi_base_pointer) - 8]);
+}
+
 void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     Xbyak::Label return_to_caller, return_to_caller_mxcsr_already_exited;
 
     align();
     run_code = getCurr<RunCodeFuncType>();
 
-    // This serves two purposes:
-    // 1. It saves all the registers we as a callee need to save.
-    // 2. It aligns the stack so that the code the JIT emits can assume
-    //    that the stack is appropriately aligned for CALLs.
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
 
-    mov(ABI_JIT_PTR, ABI_PARAM1);
-    mov(rbx, ABI_PARAM2); // save temporarily in non-volatile register
+    lea(ABI_JIT_PTR, ptr[ABI_PARAM1 + JIT_STATE_BIAS]);
+    mov(rbx, ABI_PARAM2);
+    SetFramePointer();
 
     if (cb.enable_cycle_counting) {
         cb.GetTicksRemaining.EmitCall(*this);
@@ -292,11 +357,9 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
         mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], ABI_RETURN);
     }
 
-    // r14 = page table
-    // r13 = fastmem pointer
     rcp(*this);
 
-    cmp(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], 0);
+    cmp(dword[JIT_STATE + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
 
     SwitchMxcsrOnEntry();
@@ -307,7 +370,8 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
 
-    mov(ABI_JIT_PTR, ABI_PARAM1);
+    lea(ABI_JIT_PTR, ptr[ABI_PARAM1 + JIT_STATE_BIAS]);
+    SetFramePointer();
 
     if (cb.enable_cycle_counting) {
         mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], 1);
@@ -316,19 +380,18 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     rcp(*this);
 
-    cmp(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], 0);
+    cmp(dword[JIT_STATE + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
-    lock(); or_(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], u32(HaltReason::Step));
+    lock(); or_(dword[JIT_STATE + jsi.offsetof_halt_reason], u32(HaltReason::Step));
 
     SwitchMxcsrOnEntry();
     jmp(ABI_PARAM2);
 
-    // Dispatcher loop
 
     align();
     return_from_run_code[0] = getCurr<const void*>();
 
-    cmp(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], 0);
+    cmp(dword[JIT_STATE + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
@@ -340,7 +403,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     align();
     return_from_run_code[MXCSR_ALREADY_EXITED] = getCurr<const void*>();
 
-    cmp(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], 0);
+    cmp(dword[JIT_STATE + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
@@ -368,7 +431,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     }
 
     xor_(eax, eax);
-    xchg(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], eax);
+    xchg(dword[JIT_STATE + jsi.offsetof_halt_reason], eax);
 
     ABI_PopCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
     ret();
@@ -378,22 +441,22 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
 void BlockOfCode::SwitchMxcsrOnEntry() {
     stmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
-    ldmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_guest_MXCSR]);
+    ldmxcsr(dword[JIT_STATE + jsi.offsetof_guest_MXCSR]);
 }
 
 void BlockOfCode::SwitchMxcsrOnExit() {
-    stmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_guest_MXCSR]);
+    stmxcsr(dword[JIT_STATE + jsi.offsetof_guest_MXCSR]);
     ldmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
 }
 
 void BlockOfCode::EnterStandardASIMD() {
-    stmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_guest_MXCSR]);
-    ldmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_asimd_MXCSR]);
+    stmxcsr(dword[JIT_STATE + jsi.offsetof_guest_MXCSR]);
+    ldmxcsr(dword[JIT_STATE + jsi.offsetof_asimd_MXCSR]);
 }
 
 void BlockOfCode::LeaveStandardASIMD() {
-    stmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_asimd_MXCSR]);
-    ldmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_guest_MXCSR]);
+    stmxcsr(dword[JIT_STATE + jsi.offsetof_asimd_MXCSR]);
+    ldmxcsr(dword[JIT_STATE + jsi.offsetof_guest_MXCSR]);
 }
 
 void BlockOfCode::UpdateTicks() {
@@ -420,31 +483,29 @@ void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
     static const bool is_rosetta = IsUnderRosetta();
 #endif
 
-    // sahf restores SF, ZF, CF
-    // add al, 0x7F restores OF
 
     switch (cond) {
-    case IR::Cond::EQ:  // z
-    case IR::Cond::NE:  // !z
-    case IR::Cond::CS:  // c
-    case IR::Cond::CC:  // !c
-    case IR::Cond::MI:  // n
-    case IR::Cond::PL:  // !n
+    case IR::Cond::EQ:
+    case IR::Cond::NE:
+    case IR::Cond::CS:
+    case IR::Cond::CC:
+    case IR::Cond::MI:
+    case IR::Cond::PL:
         sahf();
         break;
-    case IR::Cond::VS:  // v
-    case IR::Cond::VC:  // !v
+    case IR::Cond::VS:
+    case IR::Cond::VC:
         cmp(al, 0x81);
         break;
-    case IR::Cond::HI:  // c & !z
-    case IR::Cond::LS:  // !c | z
+    case IR::Cond::HI:
+    case IR::Cond::LS:
         sahf();
         cmc();
         break;
-    case IR::Cond::GE:  // n == v
-    case IR::Cond::LT:  // n != v
-    case IR::Cond::GT:  // !z & (n == v)
-    case IR::Cond::LE:  // z | (n != v)
+    case IR::Cond::GE:
+    case IR::Cond::LT:
+    case IR::Cond::GT:
+    case IR::Cond::LE:
 #ifdef __APPLE__
         if (is_rosetta) {
             shl(al, 3);
@@ -483,7 +544,9 @@ void* BlockOfCode::AllocateFromCodeSpace(size_t alloc_size) {
         XBYAK_THROW(Xbyak::ERR_CODE_IS_TOO_BIG);
     }
 
-    EnsureMemoryCommitted(alloc_size);
+    if (!EnsureMemoryCommitted(alloc_size)) {
+        throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
+    }
 
     void* ret = getCurr<void*>();
     size_ += alloc_size;
@@ -492,7 +555,6 @@ void* BlockOfCode::AllocateFromCodeSpace(size_t alloc_size) {
 }
 
 void BlockOfCode::SetCodePtr(CodePtr code_ptr) {
-    // The "size" defines where top_, the insertion point, is.
     size_t required_size = reinterpret_cast<const u8*>(code_ptr) - getCode();
     setSize(required_size);
 }
@@ -503,4 +565,4 @@ void BlockOfCode::EnsurePatchLocationSize(CodePtr begin, size_t size) {
     nop(size - current_size);
 }
 
-}  // namespace Dynarmic::Backend::X64
+}

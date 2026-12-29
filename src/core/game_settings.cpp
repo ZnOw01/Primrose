@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 
+#include "common/game_ids.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/renderer_base.h"
@@ -19,36 +20,28 @@ namespace Core::GameSettings {
 static GPUVendor GetGPU(const std::string& gpu_vendor_string) {
     struct Entry { const char* name; GPUVendor vendor; };
     static constexpr Entry GpuVendor[] = {
-        // NVIDIA
         {"NVIDIA",   GPUVendor::Nvidia},
         {"Nouveau",  GPUVendor::Nvidia},
         {"NVK",      GPUVendor::Nvidia},
         {"Tegra",    GPUVendor::Nvidia},
-        // AMD
         {"AMD",       GPUVendor::AMD},
         {"RadeonSI",  GPUVendor::AMD},
         {"RADV",      GPUVendor::AMD},
         {"AMDVLK",    GPUVendor::AMD},
         {"R600",      GPUVendor::AMD},
-        // Intel
         {"Intel",     GPUVendor::Intel},
         {"ANV",       GPUVendor::Intel},
         {"i965",      GPUVendor::Intel},
         {"i915",      GPUVendor::Intel},
         {"OpenSWR",   GPUVendor::Intel},
-        // Apple
         {"Apple",     GPUVendor::Apple},
         {"MoltenVK",  GPUVendor::Apple},
-        // Qualcomm / Adreno
         {"Qualcomm",  GPUVendor::Qualcomm},
         {"Turnip",    GPUVendor::Qualcomm},
-        // ARM / Mali
         {"Mali",      GPUVendor::ARM},
         {"PanVK",     GPUVendor::ARM},
-        // Imagination / PowerVR
         {"PowerVR",   GPUVendor::Imagination},
         {"PVR",       GPUVendor::Imagination},
-        // Microsoft / WARP / D3D12 GL
         {"D3D12",     GPUVendor::Microsoft},
         {"Microsoft", GPUVendor::Microsoft},
         {"WARP",      GPUVendor::Microsoft},
@@ -60,7 +53,6 @@ static GPUVendor GetGPU(const std::string& gpu_vendor_string) {
         }
     }
 
-    // legacy (shouldn't be needed anymore, but just in case)
     std::string gpu = gpu_vendor_string;
     std::transform(gpu.begin(), gpu.end(), gpu.begin(), [](unsigned char c){ return (char)std::tolower(c); });
     if (gpu.find("geforce") != std::string::npos) {
@@ -122,12 +114,12 @@ EnvironmentInfo DetectEnvironment(const VideoCore::RendererBase& renderer) {
 void LoadOverrides(std::uint64_t program_id, const VideoCore::RendererBase& renderer) {
     const auto env = DetectEnvironment(renderer);
 
-    switch (static_cast<TitleID>(program_id)) {
-        case TitleID::NinjaGaidenRagebound:
-            Settings::values.use_squashed_iterated_blend = true;
-            break;
-        default:
-            break;
+    switch (program_id) {
+    case Common::GameIds::NinjaGaidenRageboundProgramId:
+        Settings::values.use_squashed_iterated_blend = true;
+        break;
+    default:
+        break;
     }
 
     LOG_INFO(Core, "Applied game settings for title ID {:016X} on OS {}, GPU vendor {} ({})",
@@ -137,4 +129,4 @@ void LoadOverrides(std::uint64_t program_id, const VideoCore::RendererBase& rend
              env.vendor_string);
 }
 
-} // namespace Core::GameSettings
+}

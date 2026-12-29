@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The replay side of the debug server draw methods `nvn_draws`, `nvn_draw_skip` and
-// `nvn_draw_dump` (video_core/nvn_draw_probe.h).
 
 #include <algorithm>
 #include <cstring>
@@ -13,6 +11,8 @@
 #include <fmt/format.h>
 
 #include "common/logging.h"
+#include "video_core/nvn/state_layouts.h"
+#include "video_core/nvn/submit_hashes.h"
 #include "video_core/nvn_draw_probe.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 
@@ -25,7 +25,6 @@ namespace Probe = VideoCommon::NvnDrawProbe;
 constexpr const char* StageNames[Probe::StageCount] = {
     "vertex", "fragment", "geometry", "tess_control", "tess_eval", "compute", "task", "mesh"};
 
-/// Bytes of a game uniform buffer and of a storage buffer a dump shows.
 constexpr u64 DumpUniformBytes = 0x1000;
 constexpr u64 DumpStorageBytes = 0x100;
 
@@ -76,15 +75,12 @@ const char* BackingName(Pool::Backing backing) {
     }
 }
 
-} // Anonymous namespace
+}
 
 void DrawContext::AppendBindingDump(std::string& text, const PipelineBase& pipe) {
     const VC::DescriptorLayout& layout = pipe.descriptors;
     text += fmt::format("descriptor bindings: {}\n", layout.bindings.size());
 
-    // One buffer binding: the range the game bound, where the descriptor points (the plan and
-    // the patched descriptor infos of BuildDescriptors), then the bytes the GPU reads as far as
-    // the CPU can see them.
     const auto buffer = [&](const std::string& label, const BufferBinding& game, bool uniform,
                             bool written, size_t info_index, u64 max_bytes) {
         text += fmt::format("{} guest {:#x} size {:#x}{}", label, game.address, game.size,
@@ -119,8 +115,6 @@ void DrawContext::AppendBindingDump(std::string& text, const PipelineBase& pipe)
         };
         std::string where;
         if (uniform && use == nullptr) {
-            // BuildDescriptors' private arena copy (inline updates or a misaligned range) or the
-            // uniform snapshot: the bytes are rebuilt the same way.
             if (snapshot != UniformSnapshotView::npos) {
                 std::memcpy(bytes.data(), usnap.Bytes(snapshot, game.address), bytes.size());
                 readable = true;
@@ -171,7 +165,10 @@ void DrawContext::AppendBindingDump(std::string& text, const PipelineBase& pipe)
             where = "unknown";
             read_guest();
         }
-        text += fmt::format(" bound {:#x}: {}\n", size, where);
+        text += fmt::format(" bound {:#x}: {} [buffer {:#x} + {:#x} range {:#x}]\n", size, where,
+                            static_cast<u64>(reinterpret_cast<uintptr_t>(info->buffer)),
+                            info->offset, info->range);
+        AppendSubmitHash(text, game.address, game.size);
         if (!readable) {
             text += "  (not CPU-readable)\n";
             return;
@@ -182,7 +179,7 @@ void DrawContext::AppendBindingDump(std::string& text, const PipelineBase& pipe)
         Probe::AppendRows(text, bytes);
     };
 
-    size_t info_index = 0; // BuildDescriptors' order: one info per uniform / storage element
+    size_t info_index = 0;
     for (const VC::DescriptorBinding& binding : layout.bindings) {
         const u32 stage = static_cast<u32>(binding.stage);
         const char* stage_name = stage < Probe::StageCount ? StageNames[stage] : "?";
@@ -266,11 +263,12 @@ void DrawContext::AppendBindingDump(std::string& text, const PipelineBase& pipe)
             const bool is_image = binding.kind == VC::DescriptorKind::StorageImage;
             for (u32 i = 0; i < binding.count; ++i) {
                 const VC::HandleRef texture_ref = VC::HandleElement(binding.texture, i);
-                const VC::HandleRef sampler_ref = VC::HandleElement(binding.sampler, i);
+                const VC::HandleRef sampler_ref = VC::SeparateSamplerElement(binding, i);
                 const u32 texture_word =
                     ReadBindingHandleWord(layout, binding, texture_ref,
                                           is_image ? VC::HandleWordKind::Image
-                                                   : VC::HandleWordKind::Texture)
+                                                   : VC::HandleWordKind::Texture,
+                                          i)
                         .value_or(0);
                 const u32 sampler_word =
                     sampler_ref.source != VC::HandleSource::None
@@ -342,11 +340,15 @@ void DrawContext::AppendBindingDump(std::string& text, const PipelineBase& pipe)
             break;
         }
         case VC::DescriptorKind::UniformTexelBuffer:
-            // BuildDescriptors binds a copy of the texture buffer's bytes (TexelBufferView).
+        case VC::DescriptorKind::StorageTexelBuffer:
             for (u32 i = 0; i < binding.count; ++i) {
                 const VC::HandleRef texture_ref = VC::HandleElement(binding.texture, i);
                 const u32 texture_word =
-                    ReadBindingHandleWord(layout, binding, texture_ref, VC::HandleWordKind::Texture)
+                    ReadBindingHandleWord(layout, binding, texture_ref,
+                                          binding.kind == VC::DescriptorKind::StorageTexelBuffer
+                                              ? VC::HandleWordKind::Image
+                                              : VC::HandleWordKind::Texture,
+                                              i)
                         .value_or(0);
                 text += fmt::format("{} texel buffer slot {} handle {:#x}", head, texture_ref.slot,
                                     texture_word);
@@ -363,12 +365,17 @@ void DrawContext::AppendBindingDump(std::string& text, const PipelineBase& pipe)
             }
             break;
         default:
-            text += fmt::format("{} texel buffer slot {}: not supported, not bound\n", head,
+            text += fmt::format("{} descriptor slot {}: unknown kind, not bound\n", head,
                                 binding.slot);
             break;
         }
     }
-    // Game uniform slots no descriptor reads (folded away or unused): only listed.
+    for (const VC::DescriptorBinding& binding : layout.bindings) {
+        if (binding.texture.source == VC::HandleSource::Program) {
+            text += fmt::format("binding {} handle program {}: {}\n", binding.binding,
+                                binding.texture.slot, fmt::join(binding.handle_program, " "));
+        }
+    }
     for (u32 stage = 0; stage < BIND_STAGES; ++stage) {
         if (stages[stage].program_serial == 0 || !pipe.stages[stage].present) {
             continue;
@@ -400,13 +407,31 @@ void DrawContext::AppendBindingDump(std::string& text, const PipelineBase& pipe)
     }
 }
 
+void DrawContext::AppendSubmitHash(std::string& text, u64 address, u64 size) const {
+    if (submission == nullptr || !submission->submit_hashes || address == 0 || size == 0) {
+        return;
+    }
+    u64 expected = 0;
+    if (!VC::FindSubmitHash(*submission->submit_hashes, address, size, expected)) {
+        text += "  submit hash: not captured (over the per-range cap or unreadable at submit)\n";
+        return;
+    }
+    VC::GuestMemory* memory = impl.guest.load(std::memory_order_acquire);
+    u64 now = 0;
+    if (memory == nullptr || !VC::HashGuestRange(*memory, address, size, now)) {
+        text += fmt::format("  submit hash {:016x}, replay bytes unreadable\n", expected);
+        return;
+    }
+    text += fmt::format("  submit hash {:016x}, replay hash {:016x} {}\n", expected, now,
+                        now == expected ? "SAME" : "CHANGED since submit");
+}
+
 bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_count,
                             const IndexRange* index,
                             const std::array<BufferRef, MAX_VERTEX_STREAMS>& vertex,
                             u32 used_streams, bool mesh) {
     Probe::DrawInfo info;
     for (u32 stage = 0; stage < Probe::StageCount; ++stage) {
-        // A draw runs no compute stage: the one still bound belongs to the last dispatch.
         info.hashes[stage] = stages[stage].program_serial != 0 && stage != STAGE_COMPUTE
                                  ? ProfStageHash(stage)
                                  : 0;
@@ -416,11 +441,12 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
     info.indexed = index != nullptr;
     info.mesh = mesh;
     info.indirect = element_count == 0 && !mesh;
-    // The same test PrepareDraw applies when it binds a staged copy.
-    const auto staged = [&](u64 address, u64 size, const Pool* pool) {
-        if (staged_vertex.empty() || pass_shader_writes || pool == nullptr ||
-            pool->backing != Pool::Backing::Imported) {
+    const auto staged = [&](u64 address, u64 size, Pool* pool, u64 pool_offset) {
+        if (pass_shader_writes || pool == nullptr || pool->backing != Pool::Backing::Imported) {
             return false;
+        }
+        if (VertexMirrorServes(*pool, pool_offset, size)) {
+            return true;
         }
         const auto it = staged_vertex.find(address);
         return it != staged_vertex.end() && it->second.size >= size;
@@ -438,15 +464,18 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
             out.pool_offset = vertex[s].pool_offset;
             out.pool_address = range.address - vertex[s].pool_offset;
         }
-        out.staged = staged(range.address, range.size, vertex[s].pool);
+        out.staged = staged(range.address, range.size, vertex[s].pool,
+                            vertex[s].pool_offset);
     }
     if (index) {
         info.index_address = index->address;
         info.index_bytes = index->bytes;
         info.index_type = index->type;
-        info.index_staged = !staged_vertex.empty() && !pass_shader_writes &&
-                            staged_vertex.contains(index->address) &&
-                            staged_vertex.find(index->address)->second.size >= index->bytes;
+        Pool* pool = nullptr;
+        u64 pool_offset = 0;
+        info.index_staged =
+            impl.ResolveBuffer(index->address, index->bytes, pool, pool_offset) &&
+            staged(index->address, index->bytes, pool, pool_offset);
     }
     const bool skip = Probe::OnDraw(info);
     const auto ticket = Probe::DumpRequested(info);
@@ -454,8 +483,8 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
         return skip;
     }
 
-    std::string text = fmt::format("NVN draw dump {} of {}\nhashes:", ticket->index + 1,
-                                   ticket->count);
+    std::string text = fmt::format("NVN draw dump {} of {} (draw {} of this program in its frame)\nhashes:",
+                                   ticket->index + 1, ticket->count, ticket->ordinal);
     for (u32 stage = 0; stage < Probe::StageCount; ++stage) {
         if (info.hashes[stage] != 0) {
             text += fmt::format(" {}={:016x}", StageNames[stage], info.hashes[stage]);
@@ -463,10 +492,54 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
     }
     text += fmt::format("\nmode={} count={} indexed={} indirect={} mesh={} skipped={}\n", mode,
                         element_count, info.indexed, info.indirect, mesh, skip);
+    if (submission != nullptr) {
+        const u64 completed = impl.completed_seq.load(std::memory_order_acquire);
+        const u64 lag = submission->seq > completed ? submission->seq - completed : 0;
+        text += fmt::format("submission seq {} completed seq {} lag {}; submit hash check {}\n",
+                            submission->seq, completed, lag,
+                            submission->submit_hashes ? "on" : "off (enable submit_hashes)");
+    }
+    const auto describe_target = [&](const char* name, const TargetBinding& target) {
+        if (target.game_ref.texture.serial == 0 && target.ref.texture.serial == 0) {
+            return;
+        }
+        text += fmt::format("{}: game texture {:#x} level {} layer {} -> bound {:#x} level {} "
+                            "layer {}{}",
+                            name, target.game_ref.texture.serial, target.game_ref.texture.level,
+                            target.game_ref.texture.layer, target.ref.texture.serial,
+                            target.ref.texture.level, target.ref.texture.layer,
+                            target.alias ? " (alias)" : "");
+        if (target.texture) {
+            const VC::TextureDesc& desc = target.texture->desc;
+            text += fmt::format(" target {} {}x{}x{} format {:#x} pool {:#x} + {:#x} view_of {:#x}",
+                                desc.target, desc.width, desc.height, desc.depth, desc.format,
+                                desc.pool_serial, desc.pool_offset, desc.view_of);
+        }
+        text += "\n";
+    };
+    for (u32 i = 0; i < color_target_count && i < MAX_COLOR_TARGETS; ++i) {
+        describe_target(fmt::format("color target {}", i).c_str(), color_targets[i]);
+    }
+    describe_target("depth target", depth_target);
+    if (viewports_set != 0) {
+        text += fmt::format("viewport 0: {} {} {}x{}\n", viewports[0].x, viewports[0].y,
+                            viewports[0].width, viewports[0].height);
+        text += fmt::format("depth range 0: {}..{}\n", depth_ranges[0].near_plane,
+                            depth_ranges[0].far_plane);
+    }
+    {
+        const u64 ds = fixed.depth_stencil;
+        using DS = VC::DepthStencilState;
+        text += fmt::format("depth state: test={} write={} func={} relax_equal_lequal={} clamp={} "
+                            "offset_enables={}\n",
+                            DS::DepthTestEnable(ds), DS::DepthWriteEnable(ds), DS::DepthFunc(ds),
+                            Debug::Get().equal_lequal, fixed.depth_clamp,
+                            VC::PolygonState::OffsetEnables(fixed.polygon));
+    }
     text += "Bytes are the CPU view of guest memory when the draw was recorded (the GPU may read a "
             "staged copy or a VRAM mirror instead, see staged= and each binding's placement; it "
             "runs later).\n";
-    for (u32 b = 0; b < vertex_input.binding_count && b < MAX_VERTEX_STREAMS; ++b) {
+    for (u32 b = 0; b < vertex_input.binding_count; ++b) {
         const auto& binding = vertex_input.bindings[b];
         text += fmt::format("binding {} stride {} rate {} divisor {}\n", binding.binding,
                             binding.stride, static_cast<u32>(binding.inputRate), binding.divisor);
@@ -481,7 +554,7 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
     for (u32 i = 0; i < info.stream_count; ++i) {
         const Probe::Stream& stream = info.streams[i];
         u32 stride = 0;
-        for (u32 b = 0; b < vertex_input.binding_count && b < MAX_VERTEX_STREAMS; ++b) {
+        for (u32 b = 0; b < vertex_input.binding_count; ++b) {
             if (vertex_input.bindings[b].binding == stream.slot) {
                 stride = vertex_input.bindings[b].stride;
             }
@@ -493,13 +566,13 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
                             "stride {}: first {} bytes\n",
                             stream.slot, stream.address, stream.size, stream.pool_address,
                             stream.pool_offset, stream.staged, stride, bytes);
+        AppendSubmitHash(text, stream.address, stream.size);
         const u8* data = impl.GuestPointer(stream.address, bytes);
         if (data == nullptr) {
             text += "  (not CPU-readable)\n";
             continue;
         }
         AppendHex(text, data, bytes, 32);
-        // 32-bit float attributes of this stream, first 32 vertices.
         for (u32 a = 0; a < vertex_input.attribute_count && a < MAX_VERTEX_ATTRIBUTES; ++a) {
             const auto& attribute = vertex_input.attributes[a];
             const u32 components = FloatComponents(attribute.format);
@@ -524,11 +597,11 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
     }
     if (index) {
         const u32 size = index->type == 0 ? 1 : (index->type == 1 ? 2 : 4);
-        text += fmt::format("index guest {:#x} bytes {:#x} type {} staged={}", index->address,
+        text += fmt::format("index guest {:#x} bytes {:#x} type {} staged={}\n", index->address,
                             index->bytes, index->type, info.index_staged);
+        AppendSubmitHash(text, index->address, index->bytes);
         const u8* data = impl.GuestPointer(index->address, index->bytes);
         if (data != nullptr && index->bytes >= size) {
-            // The restart marker (all ones in the index type, as the host binds it) is no vertex.
             const bool restart = fixed.primitive_restart != 0;
             const u32 marker = size == 4 ? ~0u : (1u << (size * 8)) - 1;
             u32 lo = ~0u;
@@ -546,19 +619,21 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
             }
             if (any) {
                 text += fmt::format(
-                    " min {} max {} (bytes needed per stream at max stride {}: {})\n", lo, hi,
+                    "  min {} max {} (bytes needed per stream at max stride {}: {})\n", lo, hi,
                     max_stride, (u64{hi} + 1) * max_stride);
             } else {
-                text += " (no vertex indices)\n";
+                text += "  (no vertex indices)\n";
             }
         } else {
-            text += " (not CPU-readable)\n";
+            text += "  (not CPU-readable)\n";
         }
     }
     AppendBindingDump(text, pipe);
     text += '\n';
     Probe::WriteDump(*ticket, text);
-    ProbeNoteImages(fmt::format("{}-{}", ticket->path, ticket->index + 1), u64{2048} * 2048);
+    if (ticket->index < 8) {
+        ProbeNoteImages(fmt::format("{}-{}", ticket->path, ticket->index + 1), u64{2048} * 2048);
+    }
     LOG_INFO(Render_Vulkan, "[diag-draw] dump {} of {} of a draw with {:016x}: {}",
              ticket->index + 1, ticket->count, info.hashes[mesh ? 7 : 0], ticket->path);
     return skip;
@@ -572,7 +647,6 @@ void DrawContext::ProbeDispatchDump(const Probe::DumpTicket& ticket, const Pipel
                                    hash);
     if (arguments != nullptr) {
         text += fmt::format("groups: indirect at {:#x}", p.indirect);
-        // The CPU view: arguments an earlier GPU command of this submission writes are not there.
         if (const u8* data = impl.GuestPointer(p.indirect, 3 * sizeof(u32))) {
             std::array<u32, 3> groups;
             std::memcpy(groups.data(), data, sizeof(groups));
@@ -597,10 +671,10 @@ void DrawContext::ProbeDispatchDump(const Probe::DumpTicket& ticket, const Pipel
             "table). Each names where the GPU reads it from; bytes are what it reads as the CPU "
             "sees them when the dispatch is recorded (it runs later).\n";
     const size_t push_bytes = (std::min<size_t>)(u64{control.compute.push_constant_words} * 4,
-                                                  push_constants[1].size());
+                                                  PushConstants(true).size());
     if (push_bytes != 0) {
         text += fmt::format("push constants ({} bytes, in c0 too):\n", push_bytes);
-        Probe::AppendRows(text, std::span{push_constants[1]}.first(push_bytes));
+        Probe::AppendRows(text, PushConstants(true).first(push_bytes));
     }
     AppendBindingDump(text, pipe);
     text += '\n';
@@ -622,11 +696,19 @@ void DrawContext::ProbeNoteImages(const std::string& prefix, u64 max_texels) {
         if (width * height > max_texels || (s.aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
             continue;
         }
-        probe_images.push_back({b.texture->storage, b.key.base_level, b.key.base_layer,
-                                fmt::format("{}-b{}-{}{}-t{:x}-l{}-m{}.tga", prefix, index,
-                                            b.is_image ? "image" : "texture",
-                                            b.scratch ? "-copy" : "", b.texture->serial,
-                                            b.key.base_layer, b.key.base_level)});
+        constexpr u64 MaxVolumeTexels = u64{1} << 20;
+        const u64 depth = (std::max)(s.extent.depth >> b.key.base_level, 1u);
+        const bool every_slice =
+            s.type == VK_IMAGE_TYPE_3D && width * height * depth <= MaxVolumeTexels;
+        const u32 first = b.key.base_layer;
+        const u32 last = every_slice ? static_cast<u32>(depth) : first + 1;
+        for (u32 layer = first; layer < last; ++layer) {
+            probe_images.push_back({b.texture->storage, b.key.base_level, layer,
+                                    fmt::format("{}-b{}-{}{}-t{:x}-l{}-m{}.tga", prefix, index,
+                                                b.is_image ? "image" : "texture",
+                                                b.scratch ? "-copy" : "", b.texture->serial, layer,
+                                                b.key.base_level)});
+        }
     }
 }
 
@@ -642,4 +724,4 @@ void DrawContext::ProbeFlushImages() {
     probe_images.clear();
 }
 
-} // namespace Vulkan::Nvn
+}

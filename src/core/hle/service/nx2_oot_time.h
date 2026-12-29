@@ -7,48 +7,82 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstring>
+#include <span>
+#include <string_view>
 
 #include "common/common_types.h"
 
 namespace Service::Nx2OotTime {
 
-// Ocarina of Time's frame loop (main+0x6e6be0) computes each frame's delta as 60 / target fps and
-// never looks at the clock, so everything runs in slow motion below that rate. The built-in patch
-// in patch_manager.cpp makes the loop load the delta from a word in the zeros after .text, and the
-// present path writes the measured frame time there.
-inline constexpr u64 ProgramId = 0x0400486024DEC000ULL;
-inline constexpr u64 DeltaOffset = 0x3C461E0;
-inline constexpr u64 LoadDeltaOffset = 0x3C461E4;
-inline constexpr u64 ReturnOffset = 0x3C461E8;
-inline constexpr u64 HookOffset = 0x6E6CC4;
-inline constexpr u32 HookInstruction = 0x14D57D48; // b 0x3c461e4
+struct HookSite {
+    std::string_view build_id;
+    u64 delta_offset;
+    u64 hook_offset;
+    u32 hook_instruction;
+};
 
-/// The game's delta (1.0 = one 60th of a second) for the frame that follows a present.
+inline constexpr HookSite LaunchHook{
+    .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+    .delta_offset = 0x3C461E0,
+    .hook_offset = 0x6E6CC4,
+    .hook_instruction = 0x14D57D48,
+};
+
+inline constexpr HookSite Version113Hook{
+    .build_id = "B28817987AEBB30DD74F48B5868D084771B9FCFA",
+    .delta_offset = 0x3C276C0,
+    .hook_offset = 0x6A4038,
+    .hook_instruction = 0x14D60DA3,
+};
+
+inline constexpr std::array HookSites{LaunchHook, Version113Hook};
+
+[[nodiscard]] inline u64 FindDeltaOffset(std::span<const u8> image, std::string_view build_id) {
+    for (const HookSite& site : HookSites) {
+        u32 word = 0;
+        if (!build_id.starts_with(site.build_id) ||
+            image.size() < site.hook_offset + sizeof(word)) {
+            continue;
+        }
+        std::memcpy(&word, image.data() + site.hook_offset, sizeof(word));
+        if (word == site.hook_instruction) {
+            return site.delta_offset;
+        }
+    }
+    return 0;
+}
+
 class FrameDelta {
 public:
     using Clock = std::chrono::steady_clock;
 
     [[nodiscard]] float Update(Clock::time_point now) {
         if (last != Clock::time_point{}) {
-            // A pause or a shader stall isn't time the game should catch up on.
             const float seconds = std::chrono::duration<float>(now - last).count();
-            average_seconds += ((std::min)(seconds, MaxFrameSeconds) - average_seconds) * Smoothing;
+            last = now;
+            if (seconds > StallSeconds) {
+                return delta;
+            }
+            average_seconds += (seconds - average_seconds) * Smoothing;
         }
         last = now;
-        const float delta = std::clamp(average_seconds * 60.0f, 1.0f, MaxDelta);
-        // Near 60 fps, keep the game's own fixed step instead of following timing jitter.
-        return delta < SnapBelow ? 1.0f : delta;
+        const float measured = std::clamp(average_seconds * 60.0f, 1.0f, MaxDelta);
+        delta = measured < SnapBelow ? 1.0f : measured;
+        return delta;
     }
 
 private:
-    static constexpr float MaxFrameSeconds = 0.1f;
+    static constexpr float StallSeconds = 2.0f;
     static constexpr float Smoothing = 0.125f;
-    static constexpr float MaxDelta = 4.0f;
-    static constexpr float SnapBelow = 1.1f;
+    static constexpr float MaxDelta = 3.0f;
+    static constexpr float SnapBelow = 1.03f;
 
     Clock::time_point last{};
     float average_seconds = 1.0f / 60.0f;
+    float delta = 1.0f;
 };
 
-} // namespace Service::Nx2OotTime
+}

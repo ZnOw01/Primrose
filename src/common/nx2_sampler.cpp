@@ -25,7 +25,6 @@
 #include <fmt/format.h>
 
 #include <windows.h>
-// windows.h first: the other two use its types.
 #include <dbghelp.h>
 #include <tlhelp32.h>
 
@@ -128,18 +127,16 @@ std::vector<Target> FindThreads(const std::vector<std::string>& patterns) {
     return targets;
 }
 
-// Walks a suspended thread's stack from its context. Nothing here may allocate: the thread
-// could be paused holding the heap lock.
-unsigned Walk(CONTEXT context, std::array<DWORD64, MaxDepth>& frames) {
-    unsigned depth = 0;
+#ifdef _MSC_VER
+__declspec(noinline)
+#endif
+void WalkFrames(CONTEXT& context, std::array<DWORD64, MaxDepth>& frames, unsigned& depth) {
     while (depth < MaxDepth && context.Rip != 0) {
         frames[depth++] = context.Rip;
         DWORD64 image_base{};
         const PRUNTIME_FUNCTION function =
             RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
         if (function == nullptr) {
-            // A leaf function (no unwind data): its return address is on top of the stack. JIT
-            // code has none either; past the first frame, stop there.
             if (depth != 1) {
                 break;
             }
@@ -152,7 +149,23 @@ unsigned Walk(CONTEXT context, std::array<DWORD64, MaxDepth>& frames) {
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, context.Rip, function, &context,
                          &handler_data, &establisher_frame, nullptr);
     }
-    return depth;
+}
+
+unsigned Walk(CONTEXT context, std::array<DWORD64, MaxDepth>& frames) {
+    volatile unsigned walked = 0;
+    unsigned depth = 0;
+#ifdef _MSC_VER
+    __try {
+        WalkFrames(context, frames, depth);
+        walked = depth;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        walked = 1;
+    }
+#else
+    WalkFrames(context, frames, depth);
+    walked = depth;
+#endif
+    return walked;
 }
 
 struct Symbolizer {
@@ -257,8 +270,6 @@ std::string Report(const std::vector<Target>& targets, const std::vector<Sample>
         };
         text += fmt::format("=== thread \"{}\": {} samples\n", targets[thread].name, total);
         print("self (where the thread is)", self, 60);
-        // The hottest instructions as module offsets, for llvm-symbolizer --relative-address
-        // (which line of a function, inlined code included).
         std::map<DWORD64, unsigned> addresses;
         for (const Sample& sample : samples) {
             if (sample.thread == thread && sample.depth != 0) {
@@ -296,7 +307,6 @@ std::string Report(const std::vector<Target>& targets, const std::vector<Sample>
         std::fclose(file);
     }
 
-    // <out>.folded: every distinct stack with its count, root first ("thread;a;b;c count").
     std::map<std::string, unsigned> folded;
     for (const Sample& sample : samples) {
         std::string line = targets[sample.thread].name;
@@ -313,7 +323,6 @@ std::string Report(const std::vector<Target>& targets, const std::vector<Sample>
         std::fclose(out);
     }
 
-    // <out>.timeline: "P <qpc>" per present and "S <qpc>\t<thread>\t<root;...;leaf>" per sample.
     if (std::FILE* const out = std::fopen((std::string{path} + ".timeline").c_str(), "w")) {
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
@@ -353,9 +362,7 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
     LARGE_INTEGER start_qpc{}, end_qpc{}, qpc_frequency{};
     QueryPerformanceFrequency(&qpc_frequency);
     QueryPerformanceCounter(&start_qpc);
-    // Sleep(1) lasts a whole 15.6 ms scheduler tick unless something raised the timer
-    // resolution; a high resolution timer keeps the interval near 1 ms either way.
-    constexpr DWORD HighResolutionTimer = 0x2; // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    constexpr DWORD HighResolutionTimer = 0x2;
     const HANDLE timer =
         CreateWaitableTimerExW(nullptr, nullptr, HighResolutionTimer, TIMER_ALL_ACCESS);
     present_count.store(0);
@@ -381,7 +388,7 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
             ResumeThread(handle);
         }
         LARGE_INTEGER due{};
-        due.QuadPart = -10000; // 1 ms, relative
+        due.QuadPart = -10000;
         if (timer != nullptr && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
             WaitForSingleObject(timer, INFINITE);
         } else {
@@ -410,10 +417,14 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
     return text;
 }
 
-} // Anonymous namespace
+}
 
 std::string Sample(const char* names, double seconds, const std::string& out) {
     return SampleThreads(SplitNames(names), seconds, out);
+}
+
+bool Supported() {
+    return true;
 }
 
 void NotePresent() {
@@ -442,7 +453,7 @@ void StartFromEnvironment() {
     }}.detach();
 }
 
-} // namespace Nx2Sampler
+}
 
 #else
 
@@ -452,6 +463,9 @@ std::string Sample(const char*, double, const std::string&) {
     return "the sampler is Windows only";
 }
 void NotePresent() {}
-} // namespace Nx2Sampler
+bool Supported() {
+    return false;
+}
+}
 
 #endif

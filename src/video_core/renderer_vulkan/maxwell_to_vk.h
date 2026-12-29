@@ -29,7 +29,7 @@ VkSamplerAddressMode WrapMode(const Device& device, Tegra::Texture::WrapMode wra
 
 VkCompareOp DepthCompareFunction(Tegra::Texture::DepthCompareFunc depth_compare_func);
 
-} // namespace Sampler
+}
 
 struct FormatInfo {
     VkFormat format;
@@ -37,13 +37,6 @@ struct FormatInfo {
     bool storage;
 };
 
-/**
- * Returns format properties supported in the host
- * @param device       Host device
- * @param format_type  Type of image the buffer will use
- * @param with_srgb    True when the format can be sRGB when converted to another format (ASTC)
- * @param pixel_format Guest pixel format to describe
- */
 [[nodiscard]] FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with_srgb,
                                        PixelFormat pixel_format);
 
@@ -52,7 +45,7 @@ VkShaderStageFlagBits ShaderStage(Shader::Stage stage);
 VkPrimitiveTopology PrimitiveTopology(const Device& device, Maxwell::PrimitiveTopology topology);
 
 VkFormat VertexFormat(const Device& device, Maxwell::VertexAttribute::Type type,
-                      Maxwell::VertexAttribute::Size size);
+                      Maxwell::VertexAttribute::Size size, bool bgra);
 
 VkCompareOp ComparisonOp(Maxwell::ComparisonOp comparison);
 
@@ -78,4 +71,7 @@ VkSamplerReductionMode SamplerReduction(Tegra::Texture::SamplerReduction reducti
 
 VkSampleCountFlagBits MsaaMode(Tegra::Texture::MsaaMode msaa_mode);
 
-} // namespace Vulkan::MaxwellToVK
+Tegra::Texture::MsaaMode RasterSampleMode(const Device& device, Tegra::Texture::MsaaMode color,
+                                         Maxwell::AntiAliasRaster raster, bool depth);
+
+}

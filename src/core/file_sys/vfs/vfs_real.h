@@ -9,13 +9,17 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
+#include <vector>
 #include "common/intrusive_list.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/vfs/vfs.h"
+#include "core/file_sys/vfs/vfs_read_part.h"
 
 namespace Common::FS {
 class IOFile;
@@ -58,7 +62,6 @@ private:
     ReferenceListType closed_references;
     std::mutex list_lock;
     size_t num_open_files{};
-    // TODO: Workaround for improper dtor() ordering on clang + FreeBSD
     bool in_dtor = false;
 
 private:
@@ -78,7 +81,6 @@ private:
     void RemoveReferenceFromListLocked(FileReference& reference);
 };
 
-// An implementation of VfsFile that represents a file on the user's computer.
 class RealVfsFile : public VfsFile {
     friend class RealVfsDirectory;
     friend class RealVfsFilesystem;
@@ -98,18 +100,23 @@ public:
     std::size_t Read(u8* data, std::size_t length, std::size_t offset) const override;
     std::size_t Write(const u8* data, std::size_t length, std::size_t offset) override;
     bool Rename(std::string_view name) override;
+    bool SupportsConcurrentReads() const override;
 
 private:
+    std::optional<std::size_t> ReadShared(std::span<u8> out, std::size_t offset) const;
 
     RealVfsFilesystem& base;
     std::unique_ptr<FileReference> reference;
-    // Only the path: a loose RomFS keeps one of these per file (title 1: 206k).
     std::string path;
     std::optional<u64> size;
     OpenMode perms;
+    mutable std::once_flag shared_reads_once;
+    mutable bool shared_reads{};
+    mutable std::atomic<std::size_t> read_part{MinimumReadPart};
+    mutable std::mutex idle_handles_mutex;
+    mutable std::vector<std::shared_ptr<Common::FS::IOFile>> idle_handles;
 };
 
-// An implementation of VfsDirectory that represents a directory on the user's computer.
 class RealVfsDirectory : public VfsDirectory {
     friend class RealVfsFilesystem;
 
@@ -151,4 +158,4 @@ private:
     OpenMode perms;
 };
 
-} // namespace FileSys
+}

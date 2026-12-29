@@ -1,21 +1,6 @@
 # SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# nxformat (https://github.com/fab918/nxformat) reads and writes .nx game
-# archives. The core uses its header-only C++ reader, vendored in
-# externals/nxformat. The Qt frontend's NX converter calls its C library to
-# convert games to .nx and to edit them. The pinned release of that library is
-# downloaded and checked here; EGLANTINE_NXFORMAT_ROOT may instead point at an
-# unpacked release, such as a local build packed by nxformat's
-# tools/package_release.py. When neither is available, the frontend is built
-# without the converter.
-#
-# The static library is linked into the executable, so there is no shared
-# library to ship: a missing one stopped Eglantine from starting. Its variant
-# without Zstandard is used, so the converter runs on Eglantine's own bundled zstd
-# and the executable holds a single copy of it.
-#
-# Defines nxformat::static_nozstd when the converter is built.
 set(EGLANTINE_NXFORMAT_ROOT "" CACHE PATH "Unpacked nxformat release (empty: download the pinned one)")
 
 function(eglantine_find_nxformat)
@@ -24,16 +9,6 @@ function(eglantine_find_nxformat)
     set(root "${EGLANTINE_NXFORMAT_ROOT}")
     if (NOT root)
         if (WIN32 AND ARCHITECTURE_x86_64)
-            # The pinned Windows archive is built with MSVC. Its static Rust library needs the
-            # MSVC CRT and RTTI, which MinGW cannot link, so the frontend's converter is left out
-            # of MinGW builds. EGLANTINE_NXFORMAT_ROOT can point at a MinGW-compatible release.
-            if (MINGW)
-                message(WARNING "NX converter disabled: the pinned nxformat Windows library is "
-                                "MSVC-only and cannot be linked into a MinGW build. Loading .nx "
-                                "games is not affected. Set EGLANTINE_NXFORMAT_ROOT to an unpacked "
-                                "MinGW nxformat release to build it.")
-                return()
-            endif()
             set(platform windows-x64)
             set(sha256 198ec14d236d7219fcab0a46ebe1a118f945917e142b51c995da5d1f4809053f)
         elseif (APPLE)
@@ -61,8 +36,6 @@ function(eglantine_find_nxformat)
         if (NOT EXISTS "${root}/lib/cmake/nxformat/nxformatConfig.cmake")
             set(url "https://github.com/fab918/nxformat/releases/download/${tag}/${name}.${ext}")
             set(archive "${CMAKE_BINARY_DIR}/externals/${name}.${ext}")
-            # The hash is checked here rather than by file(DOWNLOAD), which reports a failed
-            # download as a configure error.
             file(DOWNLOAD "${url}" "${archive}" TLS_VERIFY ON STATUS status)
             list(GET status 0 code)
             if (code EQUAL 0)
@@ -85,13 +58,14 @@ function(eglantine_find_nxformat)
     endif()
 
     find_package(nxformat ${version} REQUIRED CONFIG PATHS "${root}/lib/cmake/nxformat" NO_DEFAULT_PATH)
+    add_library(eglantine_nxformat INTERFACE)
     set_target_properties(nxformat::static_nozstd PROPERTIES IMPORTED_GLOBAL TRUE)
     set_property(TARGET nxformat::static_nozstd APPEND PROPERTY INTERFACE_LINK_LIBRARIES zstd::zstd)
     if (MSVC)
-        # The library is built against the release DLL runtime (/MD); Debug builds use /MDd.
         set_property(TARGET nxformat::static_nozstd APPEND PROPERTY INTERFACE_LINK_OPTIONS
             "$<$<CONFIG:Debug>:/NODEFAULTLIB:msvcrt>")
     endif()
+    target_link_libraries(eglantine_nxformat INTERFACE nxformat::static_nozstd)
     message(STATUS "nxformat ${nxformat_VERSION}: ${root}")
 endfunction()
 

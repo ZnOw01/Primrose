@@ -10,10 +10,12 @@
 #pragma once
 
 #include <chrono>
+#include <mutex>
 
 #include "core/file_sys/vfs/vfs.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/filesystem/filesystem.h"
+#include "core/hle/service/filesystem/fsp/fs_service_lock.h"
 #include "core/hle/service/service.h"
 
 namespace Service::FileSystem {
@@ -24,16 +26,21 @@ public:
 
 private:
     FileSys::VirtualFile backend;
+    const bool concurrent_reads;
 
-    static constexpr s64 ReadBytesPerSecond = 40'000'000;
-    static constexpr s64 Switch2ReadBytesPerSecond = 100'000'000;
-    static constexpr s64 MaxChargedReadSize = 64 * 1024;
+    std::mutex pacing_mutex;
     std::chrono::steady_clock::time_point next_read_tick{};
+    s64 det_next_free_ns{};
 
     Result Read(
         OutBuffer<BufferAttr_HipcMapAlias | BufferAttr_HipcMapTransferAllowsNonSecure> out_bytes,
         s64 offset, s64 length);
     Result GetSize(Out<u64> out_size);
+
+protected:
+    std::unique_lock<std::mutex> LockService() noexcept override {
+        return concurrent_reads ? std::unique_lock<std::mutex>{} : LockFileServices();
+    }
 };
 
-} // namespace Service::FileSystem
+}

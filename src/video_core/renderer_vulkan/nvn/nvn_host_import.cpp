@@ -2,8 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
+#include <system_error>
+#include <thread>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <fmt/format.h>
 
@@ -13,7 +22,9 @@
 
 namespace Vulkan::Nvn {
 
-void HostImporter::MakeResident(const u8* ptr, VkDeviceSize size) {
+namespace {
+
+void TouchPages(const u8* ptr, VkDeviceSize size) {
     constexpr VkDeviceSize PageSize = 4096;
     const auto touch = [](const u8* begin, const u8* end) {
         for (const u8* page = begin; page < end; page += PageSize) {
@@ -40,6 +51,56 @@ void HostImporter::MakeResident(const u8* ptr, VkDeviceSize size) {
     }
 #else
     touch(ptr, ptr + size);
+#endif
+}
+
+}
+
+void HostImporter::MakeResident(const u8* ptr, VkDeviceSize size) {
+    constexpr VkDeviceSize ParallelSize = VkDeviceSize{64} << 20;
+    constexpr VkDeviceSize PartAlignment = VkDeviceSize{1} << 20;
+    if (size < ParallelSize) {
+        TouchPages(ptr, size);
+        return;
+    }
+    std::array<std::thread, 3> helpers;
+    const VkDeviceSize part = size / (helpers.size() + 1) / PartAlignment * PartAlignment;
+    VkDeviceSize offset = 0;
+    for (std::thread& helper : helpers) {
+        try {
+            helper = std::thread(TouchPages, ptr + offset, part);
+        } catch (const std::system_error&) {
+            break;
+        }
+        offset += part;
+    }
+    TouchPages(ptr + offset, size - offset);
+    for (std::thread& helper : helpers) {
+        if (helper.joinable()) {
+            helper.join();
+        }
+    }
+}
+
+HostImporter::PhysicalMemory HostImporter::QueryPhysicalMemory() noexcept {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) {
+        return {};
+    }
+    return {.total = status.ullTotalPhys, .available = status.ullAvailPhys};
+#elif defined(__linux__)
+    const long page = sysconf(_SC_PAGESIZE);
+    const long total = sysconf(_SC_PHYS_PAGES);
+    const long available = sysconf(_SC_AVPHYS_PAGES);
+    if (page <= 0 || total <= 0 || available <= 0) {
+        return {};
+    }
+    return {.total = static_cast<u64>(total) * static_cast<u64>(page),
+            .available = static_cast<u64>(available) * static_cast<u64>(page)};
+#else
+    return {};
 #endif
 }
 
@@ -127,8 +188,6 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags u
         error = "vkCreateBuffer failed";
         return result;
     }
-    // Wrapped right away so every early exit below destroys it. The allocator is only the owner
-    // recorded for destruction: with a null allocation vmaDestroyBuffer just calls vkDestroyBuffer.
     vk::Buffer buffer{raw_buffer, logical, allocator, VK_NULL_HANDLE, {}, false, {}, dld};
 
     const VkMemoryRequirements requirements =
@@ -159,7 +218,6 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags u
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    // Buffers with SHADER_DEVICE_ADDRESS usage need their memory allocated with the flag.
     const VkMemoryAllocateFlagsInfo address_flags{
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
         .pNext = nullptr,
@@ -235,7 +293,6 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         error = "vkGetMemoryHostPointerPropertiesEXT failed";
         return result;
     }
-    // Buffer memory requirements do not depend on the size for type bits: probe with a small one.
     const VkExternalMemoryBufferCreateInfo external_info{
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .pNext = nullptr,
@@ -275,7 +332,6 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         error = "no host-coherent memory type for the imported chunk";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    // Buffers with SHADER_DEVICE_ADDRESS usage need their memory allocated with the flag.
     const VkMemoryAllocateFlagsInfo address_flags{
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
         .pNext = nullptr,
@@ -358,4 +414,49 @@ VkResult HostImporter::CreateBufferInChunk(const ImportedChunk& chunk, VkDeviceS
     return VK_SUCCESS;
 }
 
-} // namespace Vulkan::Nvn
+bool HostImporter::ProbeSharedMapping(VkBufferUsageFlags usage, std::string& error,
+                                      VkResult& out_result) const {
+    if (!Available()) {
+        error = "VK_EXT_external_memory_host is not available";
+        out_result = VK_ERROR_EXTENSION_NOT_PRESENT;
+        return false;
+    }
+#if defined(__linux__) && defined(__NR_memfd_create)
+#ifndef MFD_CLOEXEC
+    constexpr unsigned int MFD_CLOEXEC = 0x0001U;
+#endif
+    const VkDeviceSize size = min_alignment;
+    const long raw_fd = syscall(__NR_memfd_create, "nvn-import-probe", MFD_CLOEXEC);
+    if (raw_fd < 0) {
+        out_result = VK_SUCCESS;
+        return true;
+    }
+    const int fd = static_cast<int>(raw_fd);
+    if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
+        close(fd);
+        out_result = VK_SUCCESS;
+        return true;
+    }
+    void* const ptr = mmap(nullptr, static_cast<size_t>(size), PROT_READ | PROT_WRITE, MAP_SHARED,
+                           fd, 0);
+    if (ptr == MAP_FAILED) {
+        close(fd);
+        out_result = VK_SUCCESS;
+        return true;
+    }
+    static_cast<volatile u8*>(ptr)[0] = 0;
+    ImportedBuffer probe_buf;
+    const VkResult result = Import(ptr, size, usage, probe_buf, error);
+    probe_buf = {};
+    munmap(ptr, static_cast<size_t>(size));
+    close(fd);
+    out_result = result;
+    return result == VK_SUCCESS;
+#else
+    error.clear();
+    out_result = VK_SUCCESS;
+    return true;
+#endif
+}
+
+}

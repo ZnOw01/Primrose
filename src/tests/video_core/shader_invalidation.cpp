@@ -21,15 +21,15 @@ struct ShaderCacheTestAccess {
         return std::unique_ptr<ShaderCache>{new ShaderCache{memory}};
     }
     static void Register(ShaderCache& cache, VAddr address, size_t size, u64 hash) {
-        auto data = std::make_unique<ShaderInfo>();
+        auto data = std::make_shared<ShaderInfo>();
         data->unique_hash = hash;
         cache.Register(std::move(data), address, size);
     }
-    static const ShaderInfo* Find(const ShaderCache& cache, VAddr address) {
+    static auto Find(const ShaderCache& cache, VAddr address) {
         return cache.TryGet(address);
     }
     static void RegisterNative(ShaderCache& cache, VAddr address, u64 hash, u64 key) {
-        auto data = std::make_unique<ShaderInfo>();
+        auto data = std::make_shared<ShaderInfo>();
         data->unique_hash = hash;
         auto lowered = std::make_shared<LoweredNativeCode>();
         lowered->native_program_key = key;
@@ -44,9 +44,26 @@ struct ShaderCacheTestAccess {
         return cache.IsRejected(address);
     }
 };
-} // namespace VideoCommon
+}
 
 using VideoCommon::ShaderCacheTestAccess;
+
+TEST_CASE("Shader invalidation preserves metadata held by an active draw", "[shader_invalidation]") {
+    Core::DeviceMemory memory;
+    Tegra::MaxwellDeviceMemoryManager device_memory{memory};
+    auto cache = ShaderCacheTestAccess::Create(device_memory);
+    constexpr VAddr address = 0x160000;
+    ShaderCacheTestAccess::RegisterNative(*cache, address, 0x11, 0xaaaa);
+    const auto active_shader = ShaderCacheTestAccess::Find(*cache, address);
+    REQUIRE(active_shader);
+
+    cache->InvalidateRegion(address, 0x100);
+    REQUIRE_FALSE(ShaderCacheTestAccess::Find(*cache, address));
+    ShaderCacheTestAccess::RegisterNative(*cache, address, 0x22, 0xbbbb);
+    REQUIRE(active_shader->lowered_native->native_program_key == 0xaaaa);
+    REQUIRE(ShaderCacheTestAccess::Find(*cache, address)->lowered_native->native_program_key ==
+            0xbbbb);
+}
 
 TEST_CASE("Shader batch invalidation matches sequential cache contents", "[shader_invalidation]") {
     Core::DeviceMemory memory;
@@ -127,7 +144,6 @@ TEST_CASE("Debug server rejections drop matching native programs", "[shader_inva
     REQUIRE_FALSE(ShaderCacheTestAccess::Find(*cache, by_key));
     REQUIRE_FALSE(ShaderCacheTestAccess::Find(*cache, by_hash));
     REQUIRE(ShaderCacheTestAccess::Find(*cache, kept));
-    // Only lowered native programs are matched; a Maxwell program with the same hash stays.
     REQUIRE(ShaderCacheTestAccess::Find(*cache, maxwell));
     REQUIRE(ShaderCacheTestAccess::IsRejected(*cache, earlier));
 

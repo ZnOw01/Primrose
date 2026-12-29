@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
@@ -62,7 +64,6 @@ struct TranslatorVisitor {
     Environment& env;
     IR::IREmitter ir;
 
-    /// Selects the register remaps of the instruction at `address` (lowered native programs).
     void SetAddress(u32 address);
 
 #define INST(name, cute, encode) void name(u64 insn);
@@ -118,4 +119,4 @@ private:
     std::span<const Ampere::NativeRegisterRemap> active;
 };
 
-} // namespace Shader::Maxwell
+}

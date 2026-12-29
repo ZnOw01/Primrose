@@ -9,9 +9,6 @@ import java.io.File
 
 object PathUtil {
 
-    /**
-     * Converts a content:// URI from the Storage Access Framework to a real filesystem path.
-     */
     fun getPathFromUri(uri: Uri): String? {
         val docId = try {
             DocumentsContract.getTreeDocumentId(uri)
@@ -25,7 +22,6 @@ object PathUtil {
             return "$primaryStoragePath/$relativePath"
         }
 
-        // external SD cards and other volumes)
         val storageIdString = docId.substringBefore(":")
         val removablePath = getRemovableStoragePath(storageIdString)
         if (removablePath != null) {
@@ -35,10 +31,34 @@ object PathUtil {
         return null
     }
 
-    /**
-     * Validates that a path is a valid, writable directory.
-     * Creates the directory if it doesn't exist.
-     */
+    fun getRealPathFromDocumentUri(uri: Uri): String? {
+        if (uri.scheme == "file") {
+            return uri.path
+        }
+
+        val docId = try {
+            DocumentsContract.getDocumentId(uri)
+        } catch (_: Exception) {
+            try {
+                DocumentsContract.getTreeDocumentId(uri)
+            } catch (_: Exception) {
+                return null
+            }
+        }
+
+        val volume = docId.substringBefore(":", "")
+        val relativePath = docId.substringAfter(":", "")
+        if (relativePath.isEmpty()) {
+            return null
+        }
+
+        val root = when (volume) {
+            "primary" -> android.os.Environment.getExternalStorageDirectory().absolutePath
+            else -> getRemovableStoragePath(volume) ?: return null
+        }
+        return "$root/$relativePath"
+    }
+
     fun validateDirectory(path: String): Boolean {
         val dir = File(path)
 
@@ -51,9 +71,6 @@ object PathUtil {
         return dir.isDirectory && dir.canWrite()
     }
 
-    /**
-     * Copies a directory recursively from source to destination.
-     */
     fun copyDirectory(source: File, destination: File, overwrite: Boolean = true): Boolean {
         return try {
             source.copyRecursively(destination, overwrite)
@@ -63,9 +80,6 @@ object PathUtil {
         }
     }
 
-    /**
-     * Checks if a directory has any content.
-     */
     fun hasContent(path: String): Boolean {
         val dir = File(path)
         return dir.exists() && dir.listFiles()?.isNotEmpty() == true

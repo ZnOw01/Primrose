@@ -111,7 +111,6 @@ Id StorageAtomicU32x2(EmitContext& ctx, const IR::Value& binding, const IR::Valu
     return original_value;
 }
 
-/// VTX-HLE raw global memory: the atomic DefineRawGlobalMemoryFunctions defined for `opcode`.
 Id RawGlobalAtomic(EmitContext& ctx, IR::Opcode opcode, Id type, Id address, Id value) {
     if (!ctx.raw_global_memory) {
         throw NotImplementedException("SPIR-V Instruction");
@@ -142,7 +141,7 @@ Id GlobalAtomic(EmitContext& ctx, EmitContext::GlobalAtomic kind, Id type, Id ad
     }
     return ctx.OpFunctionCall(type, func, address, value);
 }
-} // Anonymous namespace
+}
 
 Id EmitSharedAtomicIAdd32(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU32(ctx, offset, value, &Sirit::Module::OpAtomicIAdd);
@@ -537,12 +536,12 @@ Id EmitGlobalAtomicUMax64(EmitContext& ctx, Id address, Id value) {
     return RawGlobalAtomic(ctx, IR::Opcode::GlobalAtomicUMax64, ctx.U64, address, value);
 }
 
-Id EmitGlobalAtomicInc64(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicInc64(EmitContext& ctx) {
+    return ctx.RejectUnsupportedInstruction();
 }
 
-Id EmitGlobalAtomicDec64(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicDec64(EmitContext& ctx) {
+    return ctx.RejectUnsupportedInstruction();
 }
 
 Id EmitGlobalAtomicAnd64(EmitContext& ctx, Id address, Id value) {
@@ -581,12 +580,12 @@ Id EmitGlobalAtomicUMax32x2(EmitContext& ctx, Id address, Id value) {
     return RawGlobalAtomic(ctx, IR::Opcode::GlobalAtomicUMax32x2, ctx.U32[2], address, value);
 }
 
-Id EmitGlobalAtomicInc32x2(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicInc32x2(EmitContext& ctx) {
+    return ctx.RejectUnsupportedInstruction();
 }
 
-Id EmitGlobalAtomicDec32x2(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicDec32x2(EmitContext& ctx) {
+    return ctx.RejectUnsupportedInstruction();
 }
 
 Id EmitGlobalAtomicAnd32x2(EmitContext& ctx, Id address, Id value) {
@@ -633,4 +632,4 @@ Id EmitGlobalAtomicMaxF32x2(EmitContext& ctx, Id address, Id value) {
     return RawGlobalAtomic(ctx, IR::Opcode::GlobalAtomicMaxF32x2, ctx.U32[1], address, value);
 }
 
-} // namespace Shader::Backend::SPIRV
+}

@@ -76,6 +76,9 @@ add_library(hid_core STATIC
     resources/mouse/mouse.cpp
     resources/mouse/mouse.h
     resources/mouse/mouse_types.h
+    resources/mouse/nmouse.cpp
+    resources/mouse/nmouse.h
+    resources/mouse/synced_pointer.h
     resources/npad/npad.cpp
     resources/npad/npad.h
     resources/npad/npad_data.cpp
@@ -143,11 +146,11 @@ add_library(hid_core STATIC
 
 if (MSVC)
     target_compile_options(hid_core PRIVATE
-        /we4242 # 'identifier': conversion from 'type1' to 'type2', possible loss of data
-        /we4244 # 'conversion': conversion from 'type1' to 'type2', possible loss of data
-        /we4245 # 'conversion': conversion from 'type1' to 'type2', signed/unsigned mismatch
-        /we4254 # 'operator': conversion from 'type1:field_bits' to 'type2:field_bits', possible loss of data
-        /we4800 # Implicit conversion from 'type' to bool. Possible information loss
+        /we4242
+        /we4244
+        /we4245
+        /we4254
+        /we4800
     )
 else()
     target_compile_options(hid_core PRIVATE
@@ -155,6 +158,10 @@ else()
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-sign-conversion>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-cast-function-type>
         $<$<CXX_COMPILER_ID:Clang>:-fsized-deallocation>)
+endif()
+
+if (NOT MSVC)
+    target_compile_options(hid_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 endif()
 
 create_target_directory_groups(hid_core)

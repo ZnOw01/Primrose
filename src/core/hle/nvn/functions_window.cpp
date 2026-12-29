@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <span>
 
 #include "common/boot_counter.h"
@@ -14,9 +17,12 @@
 #include "common/game_presets.h"
 #include "common/hdr.h"
 #include "common/logging.h"
+#include "common/nx2_sampler.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/debugger/det_log.h"
+#include "core/det_mode.h"
 #include "core/hle/kernel/k_hardware_timer.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
@@ -24,23 +30,23 @@
 #include "core/hle/nvn/hle_call.h"
 #include "core/hle/nvn/hle_runtime.h"
 #include "core/hle/nvn/present_pacing.h"
+#include "core/hle/service/nx2_display_rate.h"
+#include "core/hle/service/nx2_frame_interval_driver.h"
+#include "core/hle/service/nx2_oot_time.h"
 #include "core/perf_stats.h"
+#include "video_core/nx2_spikes.h"
 
-// Window family: NVNwindow, its builder (kept in place using the NVN2 SDK layout), acquire and
-// present. The window's host textures are the NVN textures the game registered; a slot is free
-// again once its present has completed on the GPU.
 namespace Core::NvnHle::Hle {
 namespace {
 
-// NVN2 window builder in place. Offsets and defaults are from Donkey Kong Bananza's sdk NSO
-// (nvnWindowBuilder* at 0x5cbcd0..0x5cbea0); the older nxnative win_builder_t has a different ABI.
+Service::Nx2OotTime::FrameDelta oot_frame_delta;
 constexpr u64 WbDevice = 0x08;
 constexpr u64 WbTextureCount = 0x10;
 constexpr u64 WbActiveTextureCount = 0x14;
 constexpr u64 WbNative = 0x18;
-constexpr u64 WbInterval = 0x20; // stored as interval - 1
+constexpr u64 WbInterval = 0x20;
 constexpr u64 WbColorSpace = 0x24;
-constexpr u64 WbTextures = 0x28; // NVNtexture* const* (not an inline array)
+constexpr u64 WbTextures = 0x28;
 constexpr u64 WbHdrDisplayMetadata = 0x30;
 constexpr u64 WbHdrContentMetadata = 0x58;
 constexpr u64 WbSize = 0x60;
@@ -48,8 +54,6 @@ constexpr u64 WindowHdrDisplayMetadata = 0x38;
 constexpr u64 WindowHdrContentMetadata = 0x60;
 constexpr s32 MaxWindowTextures = 4;
 
-// [INFERENCE] NVNcolorSpace is not in the public NVN1 headers. These values match the SDK's
-// HdrColorEncoding accepted by MakeBufferPreference: 0 = SDR, 1 = HDR10/PQ, 0x40 = scRGB.
 Common::Hdr::Encoding DecodeColorSpace(u32 color_space) {
     using Common::Hdr::Encoding;
     switch (color_space) {
@@ -78,10 +82,6 @@ const char* EncodingName(Common::Hdr::Encoding encoding) {
     return "unknown";
 }
 
-/// HDR display metadata in guest memory, SDK order: red, green, blue, white point (x, y each),
-/// then minimum and maximum luminance. nvnWindowBuilderSetDefaults (3.2.0 sdk+0x5efbe0) stores
-/// 0.03 then 1000 there, and the setter (sdk+0x5efc60) stores its 9th and 10th float in that
-/// order.
 Common::Hdr::ContentMetadata LoadMetadata(Call& c, u64 display) {
     Common::Hdr::ContentMetadata metadata;
     const std::array fields = {
@@ -142,8 +142,6 @@ void PublishWindowRequest(Call& c, u64 window, u32 color_space, u64 display) {
 }
 
 void SetDefaultHdrMetadata(Call& c, u64 builder) {
-    // nvnWindowBuilderSetDefaults' constants: Rec.709 primaries, D65, 1000/0.03 nit display,
-    // and 200/60 nit content light levels.
     const Common::Hdr::ContentMetadata metadata{
         .display_primary_red = {0.64f, 0.33f},
         .display_primary_green = {0.30f, 0.60f},
@@ -179,7 +177,6 @@ void nvnWindowBuilderSetNativeWindow(Call& c) {
     c.Store<u64>(builder + WbNative, c.args.NextPointer());
 }
 
-/// The SDK stores the count as given (3.2.0 sdk+0x5efc20); WindowInitialize clamps it.
 void nvnWindowBuilderSetTextures(Call& c) {
     const u64 builder = c.args.NextPointer();
     const s32 count = c.args.NextS32();
@@ -316,7 +313,6 @@ void nvnWindowGetHdrDisplayMetadata(Call& c) {
 void nvnWindowInitialize(Call& c) {
     const u64 window = c.args.NextPointer();
     const u64 builder = c.args.NextPointer();
-    // The SDK takes min(count, 4) as unsigned (3.2.0 sdk+0x5efdc0): a negative count means 4.
     const s32 count = c.Load<s32>(builder + WbTextureCount);
     const u32 used = std::min(static_cast<u32>(count), static_cast<u32>(MaxWindowTextures));
     const s32 interval = c.Load<s32>(builder + WbInterval) + 1;
@@ -336,6 +332,8 @@ void nvnWindowInitialize(Call& c) {
     StoreContentMetadata(c, window + WindowHdrContentMetadata, metadata);
     Runtime::WindowState state;
     state.count = used;
+    const u32 active = c.Load<u32>(builder + WbActiveTextureCount);
+    state.active_count = active > 0 && active <= used ? active : used;
     state.native_window = c.Load<u64>(builder + WbNative);
     state.color_space = c.Load<u32>(builder + WbColorSpace);
     state.present_interval = interval;
@@ -358,12 +356,15 @@ void nvnWindowInitialize(Call& c) {
 void nvnWindowFinalize(Call& c) {
     const u64 window = c.args.NextPointer();
     c.rec.WindowFinalize(window);
-    std::scoped_lock lock{c.runtime.window_mutex};
-    c.runtime.windows.erase(window);
-    if (c.runtime.guest_request_producer == window) {
-        Common::Hdr::PublishGuestRequest({});
-        c.runtime.guest_request_producer = 0;
+    {
+        std::scoped_lock lock{c.runtime.window_mutex};
+        c.runtime.windows.erase(window);
+        if (c.runtime.guest_request_producer == window) {
+            Common::Hdr::PublishGuestRequest({});
+            c.runtime.guest_request_producer = 0;
+        }
     }
+    c.runtime.WakeWaiters();
 }
 
 void nvnWindowSetDebugLabel(Call& c) {
@@ -391,8 +392,11 @@ void nvnWindowSetPresentInterval(Call& c) {
     std::scoped_lock lock{c.runtime.window_mutex};
     if (const auto it = c.runtime.windows.find(window); it != c.runtime.windows.end()) {
         if (it->second.present_interval != interval) {
-            LOG_DEBUG(Core, "[nvn] the game sets present interval {} -> {}",
-                      it->second.present_interval, interval);
+            static Common::BootCounter logged;
+            if (logged.Next() < 32) {
+                LOG_INFO(Core, "[nvn] the game sets present interval {} -> {} at present {}",
+                         it->second.present_interval, interval, it->second.presents);
+            }
         }
         it->second.present_interval = interval;
     }
@@ -405,6 +409,7 @@ void nvnWindowSetCrop(Call& c) {
     const s32 width = c.args.NextS32();
     const s32 height = c.args.NextS32();
     c.rec.WindowSetCrop(window, VideoCommon::Nvn::PresentCrop{x, y, width, height});
+    Common::FrameStats::NotePresentCrop(static_cast<u32>(width), static_cast<u32>(height));
     std::scoped_lock lock{c.runtime.window_mutex};
     if (const auto it = c.runtime.windows.find(window); it != c.runtime.windows.end()) {
         it->second.crop[0] = x;
@@ -414,7 +419,6 @@ void nvnWindowSetCrop(Call& c) {
     }
 }
 
-/// Before any SetCrop the crop is the whole first texture, as NVN starts it.
 void nvnWindowGetCrop(Call& c) {
     const u64 window = c.args.NextPointer();
     const u64 out = c.args.NextPointer();
@@ -441,77 +445,172 @@ void nvnWindowGetNumTextures(Call& c) {
 }
 
 void nvnWindowSetNumActiveTextures(Call& c) {
-    static_cast<void>(c);
+    const u64 window = c.args.NextPointer();
+    const u32 active = c.args.NextU32();
+    {
+        std::scoped_lock lock{c.runtime.window_mutex};
+        if (const auto it = c.runtime.windows.find(window);
+            it != c.runtime.windows.end() && active > 0 && active <= it->second.count) {
+            Runtime::WindowState& state = it->second;
+            if (active != state.active_count) {
+                if (active > state.active_count &&
+                    (state.extra_lead_ns != 0 || state.limited_presents != 0)) {
+                    state.limited_presents = active;
+                }
+                state.extra_lead_ns =
+                    ExtraLeadAfterSwitch(state.last_lead_ns, state.last_display_period_ns,
+                                         state.active_count, active);
+            }
+            state.active_count = active;
+        }
+    }
+    c.runtime.WakeWaiters();
 }
 
-constexpr u64 DisplayPeriodNs = 16'666'667; // 60 Hz; a present interval counts these
-constexpr u64 OnDisplay = ~u64{0};
+void nvnWindowGetNumActiveTextures(Call& c) {
+    const u64 window = c.args.NextPointer();
+    std::scoped_lock lock{c.runtime.window_mutex};
+    const auto it = c.runtime.windows.find(window);
+    c.ret.SetU32(it != c.runtime.windows.end() ? it->second.active_count : 0);
+}
 
-u64 HostNanoseconds() {
+u64 HostNanoseconds(const Call& c) {
+    if (c.system != nullptr && Core::Det::ModeActive()) {
+        return static_cast<u64>(c.system->CoreTiming().GetGlobalTimeNs().count());
+    }
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count());
 }
 
-/// Hands out the free slot whose last present is oldest. A slot is free when the game does not
-/// hold it (acquired and not yet presented), its last present completed on the GPU and its
-/// texture left the display (the next frame replaced it). Sets the slot's acquired bit. When no
-/// slot is free yet only because of the display, `*wait_ns` receives the time until the first one.
-int TryAcquireSlot(Call& c, u64 window, u64* wait_ns) {
+WindowSlotRelease SlotRelease(Call& c, u64 window, const Runtime::WindowState& state, u32 slot) {
+    const bool acquired = ((state.acquired_mask >> slot) & 1) != 0;
+    u64 release = state.avail_ns[slot];
+    if (release == SlotOnDisplay && (acquired || state.active_count == 1)) {
+        release = state.last_display_ns + state.last_display_period_ns;
+    }
+    if (release != SlotOnDisplay) {
+        release = ReleaseWithExtraLead(release, state.last_display_ns,
+                                       state.last_display_period_ns, state.active_count,
+                                       state.extra_lead_ns);
+        if (state.limited_presents != 0 && state.extra_lead_ns == 0) {
+            release = ReleaseWithinLead(release, state.last_display_ns,
+                                        state.last_display_period_ns, state.active_count);
+        }
+    }
+    return {
+        .acquired = acquired,
+        .seq = c.rec.WindowSlotSeq(window, slot),
+        .release_ns = release,
+    };
+}
+
+int TryAcquireSlot(Call& c, u64 window, u64 sync, u64* wait_ns) {
     const u64 completed = c.rec.CompletedSeq();
-    const u64 now = HostNanoseconds();
+    const u64 now = HostNanoseconds(c);
     std::scoped_lock lock{c.runtime.window_mutex};
     const auto it = c.runtime.windows.find(window);
     if (it == c.runtime.windows.end()) {
         return -2;
     }
     Runtime::WindowState& state = it->second;
-    int best = -1;
-    u64 best_seq = 0;
-    for (u32 slot = 0; slot < state.count; ++slot) {
-        if ((state.acquired_mask >> slot) & 1) {
-            continue;
-        }
-        const u64 seq = c.rec.WindowSlotSeq(window, slot);
-        if (seq > completed) {
-            continue;
-        }
-        const u64 avail = state.avail_ns[slot];
-        if (avail > now) {
-            if (avail != OnDisplay && wait_ns != nullptr && (*wait_ns == ~u64{0} || avail - now < *wait_ns)) {
-                *wait_ns = avail - now;
-            }
-            continue;
-        }
-        if (best < 0 || seq < best_seq) {
-            best = static_cast<int>(slot);
-            best_seq = seq;
-        }
+    std::array<WindowSlotRelease, MaxWindowTextures> slots;
+    const u32 count = std::min<u32>(state.active_count, MaxWindowTextures);
+    for (u32 slot = 0; slot < count; ++slot) {
+        slots[slot] = SlotRelease(c, window, state, slot);
     }
-    if (best >= 0) {
-        state.acquired_mask |= 1u << best;
+    const WindowSlotChoice choice =
+        ChooseWindowSlot(std::span{slots}.first(count), completed, now, sync != 0);
+    *wait_ns = choice.wait_ns;
+    if (choice.slot >= 0) {
+        state.acquired_mask |= 1u << choice.slot;
+        state.acquire_sync[choice.slot] = sync;
     }
-    return best;
+    return choice.slot;
 }
 
-bool AcquireTexture(Call& c, u64 window, u64 index_out) {
+template <typename Match>
+std::optional<WindowSlotRelease> FindPendingRelease(Call& c, const Match& match) {
+    std::scoped_lock lock{c.runtime.window_mutex};
+    for (const auto& [window, state] : c.runtime.windows) {
+        for (u32 slot = 0; slot < static_cast<u32>(MaxWindowTextures); ++slot) {
+            if (((state.acquired_mask >> slot) & 1) != 0 && state.acquire_sync[slot] != 0 &&
+                match(window, slot, state.acquire_sync[slot])) {
+                return SlotRelease(c, window, state, slot);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+template <typename Match>
+WindowSyncWait WaitAcquireTextureRelease(Call& c, const Match& match,
+                                         std::chrono::nanoseconds timeout) {
+    using Clock = std::chrono::steady_clock;
+    const auto released = [&] {
+        const auto pending = FindPendingRelease(c, match);
+        return !pending ||
+               WindowSlotReleased(*pending, c.rec.CompletedSeq(), HostNanoseconds(c));
+    };
+    if (released()) {
+        return WindowSyncWait::Ready;
+    }
+    const bool infinite = timeout.count() < 0;
+    const auto deadline = Clock::now() + (infinite ? std::chrono::nanoseconds{0} : timeout);
+    while (true) {
+        std::chrono::nanoseconds wait{-1};
+        bool time_known = false;
+        if (const auto pending = FindPendingRelease(c, match);
+            pending && pending->seq <= c.rec.CompletedSeq()) {
+            const u64 now = HostNanoseconds(c);
+            time_known = true;
+            wait = std::chrono::nanoseconds{
+                pending->release_ns > now ? static_cast<s64>(pending->release_ns - now) : 0};
+        }
+        if (!infinite) {
+            const auto left =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now());
+            if (left.count() <= 0) {
+                return WindowSyncWait::Expired;
+            }
+            wait = time_known ? std::min(wait, left) : left;
+        }
+        const bool woken = c.WaitUntil(
+            [&] {
+                if (released()) {
+                    return true;
+                }
+                const auto pending = FindPendingRelease(c, match);
+                return !time_known && pending && pending->seq <= c.rec.CompletedSeq();
+            },
+            wait);
+        if (released()) {
+            return WindowSyncWait::Released;
+        }
+        if (!woken && !time_known && infinite) {
+            return WindowSyncWait::Expired;
+        }
+        if (c.runtime.HasFailed()) {
+            return WindowSyncWait::Expired;
+        }
+    }
+}
+
+bool AcquireTexture(Call& c, u64 window, u64 sync, u64 index_out) {
     int slot = -1;
     while (true) {
         u64 wait_ns = ~u64{0};
-        slot = TryAcquireSlot(c, window, &wait_ns);
+        slot = TryAcquireSlot(c, window, sync, &wait_ns);
         if (slot != -1) {
             break;
         }
-        // Sleep until a completion frees a slot, or until the display releases one. An indefinite
-        // wait also ends when a display deadline appears (nothing notifies at that time), so the
-        // loop rearms with that deadline.
         u64 next_wait_ns = ~u64{0};
         bool ready;
         {
             ready = c.WaitUntil(
                 [&] {
                     next_wait_ns = ~u64{0};
-                    slot = TryAcquireSlot(c, window, &next_wait_ns);
+                    slot = TryAcquireSlot(c, window, sync, &next_wait_ns);
                     return slot != -1 || (wait_ns == ~u64{0} && next_wait_ns != ~u64{0});
                 },
                 wait_ns == ~u64{0} ? std::chrono::nanoseconds{-1}
@@ -519,55 +618,48 @@ bool AcquireTexture(Call& c, u64 window, u64 index_out) {
         }
         if (ready) {
             if (slot == -1) {
-                continue; // a display deadline appeared: wait for it
+                continue;
             }
             break;
         }
         if (wait_ns == ~u64{0}) {
-            return false; // stopped
+            return false;
         }
     }
     if (slot < 0) {
         return false;
     }
     if (!c.Store<s32>(index_out, slot)) {
-        // The game never learns the index: hand the slot back instead of leaking it.
-        std::scoped_lock lock{c.runtime.window_mutex};
-        if (const auto it = c.runtime.windows.find(window); it != c.runtime.windows.end()) {
-            it->second.acquired_mask &= ~(1u << slot);
+        {
+            std::scoped_lock lock{c.runtime.window_mutex};
+            if (const auto it = c.runtime.windows.find(window); it != c.runtime.windows.end()) {
+                it->second.acquired_mask &= ~(1u << slot);
+            }
         }
+        c.runtime.WakeWaiters();
         return false;
     }
     return true;
 }
 
-/// SDK (3.2.0 sdk+0x5f0320, 1.0.0 sdk+0x5cc420): the acquired slot's 0x20-byte sync is copied
-/// into the game's sync, a signalled sync or the fence of the texture's release by the display
-/// (WindowInitialize sets every slot sync signalled, 3.2.0 sdk+0x5efdc0). The HLE hands a slot
-/// out only once its texture is free, so the game's sync becomes signalled without a GPU fence:
-/// nvnSyncWait answers ALREADY_SIGNALED and a queue wait on it waits for nothing.
 void nvnWindowAcquireTexture(Call& c) {
     const u64 window = c.args.NextPointer();
     const u64 sync = c.args.NextPointer();
     const u64 index_out = c.args.NextPointer();
-    const bool acquired = AcquireTexture(c, window, index_out);
+    const bool acquired = AcquireTexture(c, window, sync, index_out);
     if (acquired && sync != 0) {
         c.rec.SyncSetSignaled(sync);
     }
     c.ret.SetU32(acquired ? AcquireSuccess : AcquireError);
 }
 
-/// The older API: the queue waits for the texture on the GPU; the host waits on the CPU.
 void nvnQueueAcquireTexture(Call& c) {
-    static_cast<void>(c.args.NextPointer()); // queue
+    static_cast<void>(c.args.NextPointer());
     const u64 window = c.args.NextPointer();
     const u64 index_out = c.args.NextPointer();
-    c.ret.SetU32(AcquireTexture(c, window, index_out) ? 0 : 1);
+    c.ret.SetU32(AcquireTexture(c, window, 0, index_out) ? 0 : 1);
 }
 
-/// The legacy nx2:vi2 present service logs the time the guest spends per present every 600
-/// presents; the same cadence here, for the fields this path has (it has no GPU fence wait or
-/// composite on the guest thread).
 void LogPresentStats(std::chrono::steady_clock::time_point entered,
                      std::chrono::steady_clock::time_point paced) {
     struct Stats {
@@ -583,7 +675,7 @@ void LogPresentStats(std::chrono::steady_clock::time_point entered,
     std::scoped_lock lock{mutex};
     static Common::BootCounter boot;
     if (boot.First()) {
-        stats = {}; // the first present of a boot: nothing of the previous game's frames counts
+        stats = {};
     }
     stats.pace_us += to_us(paced - entered);
     if (stats.last_present != std::chrono::steady_clock::time_point{}) {
@@ -601,7 +693,6 @@ void LogPresentStats(std::chrono::steady_clock::time_point entered,
     }
 }
 
-/// The pacing inputs of the settings now (and of the guest's video playback).
 PresentPaceInputs PaceInputsFor(Call& c, s32 present_interval) {
     const bool video = c.system != nullptr && c.system->GetNVDECActive();
     const Kernel::KProcess* const process = c.system ? c.system->ApplicationProcess() : nullptr;
@@ -609,9 +700,16 @@ PresentPaceInputs PaceInputsFor(Call& c, s32 present_interval) {
                               process->GetProgramId() == Settings::MarioKartWorldProgramId &&
                               process->IsMkwDynamicFpsPatchApplied() &&
                               !Settings::values.mkw_30fps.GetValue();
+    const bool fixed_step =
+        process == nullptr || process->GetProgramId() == Settings::MarioKartWorldProgramId;
+    const auto swap = Service::Nx2DisplayRate::g_state.WindowSwap(present_interval);
+    const s32 interval =
+        AdaptivePresentInterval(static_cast<s32>(swap.interval), mkw_adaptive, video);
+    const u32 cap = Settings::FrameRateCap();
     return {
-        .present_interval = AdaptivePresentInterval(present_interval, mkw_adaptive, video),
-        .frame_rate_cap = Settings::FrameRateCap(),
+        .present_interval = interval,
+        .display_hz = EmulatedDisplayHz(cap, interval, fixed_step, video, swap.hz),
+        .frame_rate_cap = cap,
         .use_speed_limit = Settings::values.use_speed_limit.GetValue(),
         .speed_limit_percent = Settings::SpeedLimit(),
         .video_framerate = Settings::values.use_video_framerate.GetValue() && video,
@@ -624,14 +722,13 @@ void PacePresent(Call& c, const PresentPaceInputs& pace) {
         c.system->SpeedLimiter().DoSpeedLimiting(c.system->CoreTiming().GetGlobalTimeUs());
         return;
     }
-    if (plan.mode == PaceMode::None) {
+    if (plan.mode == PaceMode::None || Core::Det::ModeActive()) {
         return;
     }
     const auto interval = plan.interval;
     thread_local std::chrono::steady_clock::time_point next_present{};
     const auto now = std::chrono::steady_clock::now();
     if (now > next_present + interval) {
-        // Running late: show at once and don't bank the lost time.
         next_present = now;
     } else if (now < next_present) {
         auto& kernel = c.system->Kernel();
@@ -642,9 +739,6 @@ void PacePresent(Call& c, const PresentPaceInputs& pace) {
     next_present += interval;
 }
 
-/// EDEN_NX2_MAX_FRAMES_IN_FLIGHT (present_pacing.h PresentDepthLimit): the present returns once
-/// the present `n` frames earlier has completed on the GPU. Unset defaults to 1.
-/// `self` waits for this present itself (n = 0); 0 or off opts out.
 void WaitPresentDepth(Call& c, u64 seq) {
     u64 target = 0;
     {
@@ -653,7 +747,6 @@ void WaitPresentDepth(Call& c, u64 seq) {
             c.runtime.present_depth_read = true;
             const char* value = std::getenv("EDEN_NX2_MAX_FRAMES_IN_FLIGHT");
             if (value == nullptr) {
-                // Compatibility with the candidate switch; the new name wins when both are set.
                 value = std::getenv("EDEN_NX2_TRY_MAX_FRAMES_IN_FLIGHT");
             }
             const Kernel::KProcess* const process =
@@ -685,8 +778,6 @@ void WaitPresentDepth(Call& c, u64 seq) {
     if (target == 0 || c.rec.CompletedSeq() >= target) {
         return;
     }
-    // Bounded: a present the GPU can only finish after a guest signal that follows this return
-    // must not deadlock the game; say so once and let it run ahead.
     if (!c.WaitUntil([&] { return c.rec.CompletedSeq() >= target; }, std::chrono::seconds{1}) &&
         !c.runtime.HasFailed()) {
         static std::atomic<bool> warned{false};
@@ -702,17 +793,23 @@ void nvnQueuePresentTexture(Call& c) {
     const u64 queue = c.args.NextPointer();
     const u64 window = c.args.NextPointer();
     const s32 slot = c.args.NextS32();
+    static_cast<void>(WaitAcquireTextureRelease(
+        c,
+        [window, slot](u64 other, u32 index, u64) {
+            return other == window && static_cast<s32>(index) == slot;
+        },
+        std::chrono::nanoseconds{-1}));
     const u64 present_seq =
         slot < 0 ? 0 : c.rec.QueuePresentTexture(queue, window, static_cast<u32>(slot));
     if (present_seq == 0) {
         LOG_ERROR(Core, "[nvn] QueuePresentTexture failed (window {:#x}, slot {})", window, slot);
         if (slot >= 0 && slot < 4) {
-            // The game gives the texture up either way: do not leak its slot.
             std::scoped_lock lock{c.runtime.window_mutex};
             if (const auto it = c.runtime.windows.find(window); it != c.runtime.windows.end()) {
                 it->second.acquired_mask &= ~(1u << slot);
             }
         }
+        c.runtime.WakeWaiters();
         return;
     }
     PresentPaceInputs pace;
@@ -724,52 +821,81 @@ void nvnQueuePresentTexture(Call& c) {
             Runtime::WindowState& state = it->second;
             state.acquired_mask &= ~(1u << slot);
             ++state.presents;
-            // The frame is shown at the next display slot after the previous one (interval
-            // vsyncs later), or at once when the game is late. Showing it frees the previous
-            // frame's texture.
-            const u64 now = HostNanoseconds();
+            const u64 now = HostNanoseconds(c);
             const u64 period = ScaledDisplayPeriodNs(
-                DisplayPeriodNs * static_cast<u64>(std::max(pace.present_interval, 0)), pace);
+                DisplayPeriodNs(pace.display_hz) *
+                    static_cast<u64>(std::max(pace.present_interval, 0)),
+                pace);
             const u64 display = state.last_display_ns == 0 ? now : std::max(state.last_display_ns + period, now);
             if (state.displayed_slot >= 0 && state.displayed_slot != slot &&
                 state.displayed_slot < 4) {
                 state.avail_ns[state.displayed_slot] = display;
             }
-            state.avail_ns[slot] = OnDisplay;
+            state.avail_ns[slot] = SlotOnDisplay;
             state.displayed_slot = slot;
             state.last_display_ns = display;
+            state.last_lead_ns = display - now;
+            state.last_display_period_ns = period;
+            state.extra_lead_ns = WindowLeadAfterPresent(state.extra_lead_ns, period);
+            state.limited_presents -= state.limited_presents != 0 ? 1 : 0;
         }
     }
+    c.runtime.WakeWaiters();
     const u64 presents = c.runtime.presents.fetch_add(1, std::memory_order_relaxed) + 1;
     if (presents <= 4 || presents % 600 == 0) {
         LOG_INFO(Core, "[nvn] present #{} (window {:#x}, slot {})", presents, window, slot);
     }
-    // The frame counter and pacing normally run in the nx2:vi2 present service, which this path
-    // replaces: frame-locked key scripts, the census `calls_per_frame` column and the speed limiter
-    // depend on them.
     Core::g_nx2_present_count.fetch_add(1, std::memory_order_relaxed);
+    if (Core::Det::Enabled() && c.system != nullptr) {
+        Core::Det::OnPresent(*c.system);
+    }
+    Nx2Sampler::NotePresent();
     WaitPresentDepth(c, present_seq);
     if (c.system != nullptr) {
         const auto entered = std::chrono::steady_clock::now();
         PacePresent(c, pace);
         const auto paced = std::chrono::steady_clock::now();
+        if (const Kernel::KProcess* const process = c.system->ApplicationProcess();
+            process != nullptr) {
+            static Service::Nx2FrameInterval::Driver frame_interval;
+            static Common::BootCounter boot;
+            if (boot.First()) {
+                frame_interval = {};
+            }
+            frame_interval.Update(c.system->ApplicationMemory(), *process,
+                                  Core::Det::PacingNow(*c.system));
+        }
         Common::FrameStats::AddStall(
             Common::FrameStats::Cause::GuestPace,
             static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(paced - entered).count()));
         Common::FrameStats::OnPresent(entered);
+        VideoCommon::Nx2Spikes::OnPresent(entered, entered, entered, paced);
         Common::DiagRequest::Poll(entered);
         Core::PerfStats& perf = c.system->GetPerfStats();
         perf.EndSystemFrame();
-        // The window-title FPS that tools (eden-mcp perf, ab_runner) read counts game frames, which
-        // the renderer normally reports as it composites a frame; this path draws itself, so the
-        // guest present is the frame.
         perf.EndGameFrame();
         perf.BeginSystemFrame();
         LogPresentStats(entered, paced);
+        if (const auto* const process = c.system->ApplicationProcess(); process != nullptr) {
+            if (const u64 address = process->GetOotDeltaAddress(); address != 0) {
+                c.system->ApplicationMemory().Write32(
+                    address,
+                    std::bit_cast<u32>(oot_frame_delta.Update(Core::Det::PacingNow(*c.system))));
+            }
+        }
     }
 }
 
-} // namespace
+}
+
+WindowSyncWait WaitWindowSync(Call& c, u64 sync, std::chrono::nanoseconds timeout) {
+    return WaitAcquireTextureRelease(
+        c, [sync](u64, u32, u64 other) { return other == sync; }, timeout);
+}
+
+void RestoreWindowHdrRequest(Call& c, u64 window, u32 color_space) {
+    PublishWindowRequest(c, window, color_space, window + WindowHdrDisplayMetadata);
+}
 
 void RegisterWindowFunctions(Registry& registry) {
     NVN_HLE(registry, nvnWindowBuilderSetDefaults);
@@ -804,10 +930,10 @@ void RegisterWindowFunctions(Registry& registry) {
     NVN_HLE(registry, nvnWindowSetCrop);
     NVN_HLE(registry, nvnWindowGetCrop);
     NVN_HLE(registry, nvnWindowSetNumActiveTextures);
-    registry.Add<&nvnWindowGetNumTextures>("nvnWindowGetNumActiveTextures");
+    NVN_HLE(registry, nvnWindowGetNumActiveTextures);
     NVN_HLE(registry, nvnWindowGetNumTextures);
     NVN_HLE(registry, nvnQueueAcquireTexture);
     NVN_HLE(registry, nvnQueuePresentTexture);
 }
 
-} // namespace Core::NvnHle::Hle
+}

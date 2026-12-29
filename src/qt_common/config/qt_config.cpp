@@ -7,6 +7,11 @@
 // SPDX-FileCopyrightText: 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <string_view>
+#include <utility>
+
+#include "common/fs/file.h"
 #include "common/game_presets.h"
 #include "common/logging.h"
 #include "input_common/main.h"
@@ -68,6 +73,15 @@ QtConfig::~QtConfig() {
 }
 
 void QtConfig::ReloadAllValues() {
+    UISettings::values.game_dirs.clear();
+    UISettings::values.recent_files.clear();
+    Settings::values.external_content_dirs.clear();
+    UISettings::values.favorited_ids.clear();
+    UISettings::values.recent_home_backgrounds.clear();
+    UISettings::values.shortcuts.clear();
+    UISettings::values.skipped_recommended_settings.clear();
+    UISettings::values.skip_hardware_warning = false;
+    UISettings::values.multiplayer_ban_list = {};
     Reload();
     ReadQtValues();
     SaveQtValues();
@@ -96,7 +110,6 @@ void QtConfig::ReadQtPlayerValues(const std::size_t player_index) {
         const auto profile_name =
             ReadStringSetting(std::string(player_prefix).append("profile_name"));
         if (profile_name.empty()) {
-            // Use the global input config
             player = Settings::values.players.GetValue(true)[player_index];
             player.profile_name = "";
             return;
@@ -214,8 +227,6 @@ void QtConfig::ReadPathValues() {
     }
     EndArray();
 
-    // Create NAND and SD card directories if empty, these are not removable through the UI,
-    // also carries over old game list settings if present
     if (UISettings::values.game_dirs.empty()) {
         UISettings::GameDir game_dir;
         game_dir.path = std::string("SDMC");
@@ -257,9 +268,6 @@ void QtConfig::ReadShortcutValues() {
         BeginGroup(group);
         BeginGroup(name);
 
-        // No longer using ReadSetting for shortcut.second as it inaccurately returns a value of 1
-        // for WidgetWithChildrenShortcut which is a value of 3. Needed to fix shortcuts the open
-        // a file dialog in windowed mode
         UISettings::values.shortcuts.push_back(
             {name,
              group,
@@ -268,8 +276,8 @@ void QtConfig::ReadShortcutValues() {
               shortcut.context,
               ReadBooleanSetting(std::string("Repeat"), std::optional(shortcut.repeat))}});
 
-        EndGroup(); // name
-        EndGroup(); // group
+        EndGroup();
+        EndGroup();
     }
 
     EndGroup();
@@ -293,7 +301,6 @@ void QtConfig::ReadUIValues() {
 
     auto& skipped = UISettings::values.skipped_recommended_settings;
     skipped.clear();
-    // Preserve choices saved before prompts were indexed by program ID.
     if (!Exists("UI", "skipped_recommended_settings\\size")) {
         if (ReadBooleanSetting("skip_mkw_settings_prompt", false)) {
             skipped.insert(Settings::MarioKartWorldProgramId);
@@ -309,6 +316,9 @@ void QtConfig::ReadUIValues() {
     }
     EndArray();
 
+    UISettings::values.skip_hardware_warning =
+        ReadBooleanSetting("skip_hardware_warning", false);
+
     EndGroup();
 }
 
@@ -322,17 +332,6 @@ void QtConfig::ReadUIGamelistValues() {
         SetArrayIndex(i);
         UISettings::values.favorited_ids.append(
             ReadUnsignedIntegerSetting(std::string("program_id")));
-    }
-    EndArray();
-
-    const int linked_size = BeginArray("ryujinx_linked");
-    for (int i = 0; i < linked_size; ++i) {
-        SetArrayIndex(i);
-
-        QDir ryu_dir = QString::fromStdString(ReadStringSetting("ryujinx_path"));
-        u64 program_id = ReadUnsignedIntegerSetting("program_id");
-
-        UISettings::values.ryujinx_link_paths.insert(program_id, ryu_dir);
     }
     EndArray();
 
@@ -361,7 +360,6 @@ void QtConfig::ReadMultiplayerValues() {
 
     ReadCategory(Settings::Category::Multiplayer);
 
-    // Read ban list back
     int size = BeginArray(std::string("username_ban_list"));
     UISettings::values.multiplayer_ban_list.first.resize(size);
     for (int i = 0; i < size; ++i) {
@@ -402,7 +400,6 @@ void QtConfig::SaveQtPlayerValues(const std::size_t player_index) {
 
     const auto& player = Settings::values.players.GetValue()[player_index];
     if (IsCustomConfig() && player.profile_name.empty()) {
-        // No custom profile selected
         return;
     }
 
@@ -499,8 +496,6 @@ void QtConfig::SavePathValues() {
 void QtConfig::SaveShortcutValues() {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Shortcuts));
 
-    // Lengths of UISettings::values.shortcuts & default_hotkeys are same.
-    // However, their ordering must also be the same.
     for (std::size_t i = 0; i < UISettings::default_hotkeys.size(); i++) {
         const auto& [name, group, shortcut] = UISettings::values.shortcuts[i];
         const auto& default_hotkey = UISettings::default_hotkeys[i].shortcut;
@@ -517,8 +512,8 @@ void QtConfig::SaveShortcutValues() {
         WriteBooleanSetting(std::string("Repeat"), shortcut.repeat,
                             std::make_optional(default_hotkey.repeat));
 
-        EndGroup(); // name
-        EndGroup(); // group
+        EndGroup();
+        EndGroup();
     }
 
     EndGroup();
@@ -537,6 +532,8 @@ void QtConfig::SaveUIValues() {
         WriteIntegerSetting("program_id", program_id);
     }
     EndArray();
+
+    WriteBooleanSetting("skip_hardware_warning", UISettings::values.skip_hardware_warning, false);
 
     WriteStringSetting("theme", UISettings::values.theme, std::string(UISettings::default_theme));
 
@@ -560,22 +557,7 @@ void QtConfig::SaveUIGamelistValues() {
         SetArrayIndex(i);
         WriteIntegerSetting(std::string("program_id"), UISettings::values.favorited_ids[i]);
     }
-    EndArray(); // favorites
-
-    BeginArray(std::string("ryujinx_linked"));
-    int i = 0;
-    QMapIterator iter(UISettings::values.ryujinx_link_paths);
-
-    while (iter.hasNext()) {
-        iter.next();
-
-        SetArrayIndex(i);
-        WriteIntegerSetting("program_id", iter.key());
-        WriteStringSetting("ryujinx_path", iter.value().absolutePath().toStdString());
-        ++i;
-    }
-
-    EndArray(); // ryujinx
+    EndArray();
 
     BeginArray(std::string("recent_home_backgrounds"));
     for (int j = 0; j < UISettings::values.recent_home_backgrounds.size(); ++j) {
@@ -600,21 +582,20 @@ void QtConfig::SaveMultiplayerValues() {
 
     WriteCategory(Settings::Category::Multiplayer);
 
-    // Write ban list
     BeginArray(std::string("username_ban_list"));
     for (std::size_t i = 0; i < UISettings::values.multiplayer_ban_list.first.size(); ++i) {
         SetArrayIndex(static_cast<int>(i));
         WriteStringSetting(std::string("username"),
                            UISettings::values.multiplayer_ban_list.first[i]);
     }
-    EndArray(); // username_ban_list
+    EndArray();
 
     BeginArray(std::string("ip_ban_list"));
     for (std::size_t i = 0; i < UISettings::values.multiplayer_ban_list.second.size(); ++i) {
         SetArrayIndex(static_cast<int>(i));
         WriteStringSetting(std::string("ip"), UISettings::values.multiplayer_ban_list.second[i]);
     }
-    EndArray(); // ip_ban_list
+    EndArray();
 
     EndGroup();
 }
@@ -634,6 +615,89 @@ void QtConfig::ReadQtControlPlayerValues(std::size_t player_index) {
     ReadQtPlayerValues(player_index);
 
     EndGroup();
+}
+
+std::vector<std::size_t> QtConfig::ApplyPlayerValuesFromFile(
+    const std::string& path, const std::vector<std::size_t>& players_to_keep) {
+    CSimpleIniA request;
+    request.SetUnicode(true);
+    request.SetSpaces(false);
+    if (request.LoadData(Common::FS::ReadStringFromFile(path, Common::FS::FileType::TextFile)) <
+        0) {
+        LOG_ERROR(Config, "Could not read the controls request {}", path);
+        return {};
+    }
+
+    const std::string section = Settings::TranslateCategory(Settings::Category::Controls);
+    CSimpleIniA::TNamesDepend keys;
+    request.GetAllKeys(section.c_str(), keys);
+    std::vector<std::size_t> players_in_file;
+    for (std::size_t p = 0; p < Settings::values.players.GetValue().size(); ++p) {
+        const std::string prefix = "player_" + std::to_string(p) + "_";
+        const bool found = std::any_of(keys.begin(), keys.end(), [&prefix](const auto& key) {
+            return std::string_view(key.pItem).starts_with(prefix);
+        });
+        if (found) {
+            players_in_file.push_back(p);
+        }
+    }
+    if (players_in_file.empty()) {
+        return {};
+    }
+
+    const bool players_global = Settings::values.players.UsingGlobal();
+    Settings::values.players.SetGlobal(true);
+
+    auto own_config = std::exchange(config, std::make_unique<CSimpleIniA>());
+    config->SetUnicode(true);
+    config->SetSpaces(false);
+    BeginGroup(section);
+    for (const std::size_t p : players_in_file) {
+        SavePlayerValues(p);
+        SaveQtPlayerValues(p);
+    }
+    EndGroup();
+    for (const auto& key : keys) {
+        const std::string name = key.pItem;
+        if (!name.starts_with("player_")) {
+            continue;
+        }
+        config->SetValue(section.c_str(), name.c_str(),
+                         request.GetValue(section.c_str(), name.c_str()));
+        const std::string default_flag = name + "\\default";
+        if (!name.ends_with("\\default") &&
+            request.GetValue(section.c_str(), default_flag.c_str()) == nullptr) {
+            config->SetValue(section.c_str(), default_flag.c_str(), "false");
+        }
+    }
+    for (const std::size_t p : players_in_file) {
+        ReadQtControlPlayerValues(p);
+    }
+    config = std::move(own_config);
+
+    BeginGroup(section);
+    for (const std::size_t p : players_in_file) {
+        SavePlayerValues(p);
+        SaveQtPlayerValues(p);
+    }
+    EndGroup();
+    WriteToIni();
+
+    std::vector<std::size_t> players_to_apply;
+    Settings::values.players.SetGlobal(false);
+    auto& game_players = Settings::values.players.GetValue();
+    const auto& global_players = Settings::values.players.GetValue(true);
+    for (const std::size_t p : players_in_file) {
+        if (std::find(players_to_keep.begin(), players_to_keep.end(), p) !=
+            players_to_keep.end()) {
+            continue;
+        }
+        game_players[p] = global_players[p];
+        game_players[p].profile_name = "";
+        players_to_apply.push_back(p);
+    }
+    Settings::values.players.SetGlobal(players_global);
+    return players_to_apply;
 }
 
 void QtConfig::SaveQtControlPlayerValues(std::size_t player_index) {

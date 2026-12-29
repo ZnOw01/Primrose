@@ -16,7 +16,8 @@ namespace Vulkan {
 
 vk::Buffer CreateWrappedBuffer(MemoryAllocator& allocator, VkDeviceSize size, MemoryUsage usage);
 
-vk::Image CreateWrappedImage(MemoryAllocator& allocator, VkExtent2D dimensions, VkFormat format);
+vk::Image CreateWrappedImage(MemoryAllocator& allocator, VkExtent2D dimensions, VkFormat format,
+                             VkImageUsageFlags extra_usage = 0);
 void TransitionImageLayout(vk::CommandBuffer& cmdbuf, VkImage image, VkImageLayout target_layout,
                            VkImageLayout source_layout = VK_IMAGE_LAYOUT_GENERAL);
 void UploadImage(const Device& device, MemoryAllocator& allocator, Scheduler& scheduler,
@@ -25,6 +26,10 @@ void UploadImage(const Device& device, MemoryAllocator& allocator, Scheduler& sc
 void DownloadColorImage(vk::CommandBuffer& cmdbuf, VkImage image, VkBuffer buffer,
                         VkExtent3D extent);
 void ClearColorImage(vk::CommandBuffer& cmdbuf, VkImage image);
+void RecordClearImages(vk::CommandBuffer& cmdbuf, std::span<const VkImage> images);
+[[nodiscard]] vk::Buffer RecordUploadImage(vk::CommandBuffer& cmdbuf, MemoryAllocator& allocator,
+                                           VkImage image, VkExtent2D dimensions,
+                                           std::span<const u8> initial_contents);
 
 vk::ImageView CreateWrappedImageView(const Device& device, vk::Image& image, VkFormat format);
 vk::RenderPass CreateWrappedRenderPass(const Device& device, VkFormat format,
@@ -61,11 +66,14 @@ vk::Pipeline CreateWrappedCoverageBlendingPipeline(
 VkWriteDescriptorSet CreateWriteDescriptorSet(std::vector<VkDescriptorImageInfo>& images,
                                               VkSampler sampler, VkImageView view,
                                               VkDescriptorSet set, u32 binding);
-vk::Sampler CreateBilinearSampler(const Device& device);
+vk::Sampler CreateBilinearSampler(
+    const Device& device, VkSamplerAddressMode address_mode = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
 vk::Sampler CreateNearestNeighborSampler(const Device& device);
 vk::Sampler CreateCubicSampler(const Device& device, VkCubicFilterWeightsQCOM qcom_weights);
 
 void BeginRenderPass(vk::CommandBuffer& cmdbuf, VkRenderPass render_pass, VkFramebuffer framebuffer,
                      VkExtent2D extent);
+void BeginRenderPass(vk::CommandBuffer& cmdbuf, VkRenderPass render_pass, VkFramebuffer framebuffer,
+                     VkExtent2D extent, VkExtent2D area);
 
-} // namespace Vulkan
+}

@@ -7,14 +7,9 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <version>
-#if __cpp_lib_chrono >= 201907L
-#include <chrono>
-#include <exception>
-#include <stdexcept>
-#endif
 #include <compare>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <string_view>
@@ -24,6 +19,7 @@
 
 #include "common/settings_enums.h"
 #include "common/assert.h"
+#include "common/exception_boundary.h"
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
@@ -36,7 +32,27 @@
 
 namespace Settings {
 
-// Clang 14 and earlier have errors when explicitly instantiating these classes
+template <>
+void Setting<CpuBackend, true>::LoadString(const std::string& input) {
+    if (input == ToString(CpuBackend::Dynarmic)) {
+        SetValue(CpuBackend::Dynarmic);
+        return;
+    }
+#ifdef HAS_NCE
+    if (input == ToString(CpuBackend::Nce)) {
+        SetValue(CpuBackend::Nce);
+        return;
+    }
+#endif
+#ifdef HAS_SCARLETNX
+    if (input == ToString(CpuBackend::ScarletNx)) {
+        SetValue(CpuBackend::ScarletNx);
+        return;
+    }
+#endif
+    SetValue(GetDefault());
+}
+
 #ifndef CANNOT_EXPLICITLY_INSTANTIATE
 #define SETTING(TYPE, RANGED) template class Setting<TYPE, RANGED>
 #define SWITCHABLE(TYPE, RANGED) template class SwitchableSetting<TYPE, RANGED>
@@ -76,8 +92,6 @@ SWITCHABLE(u32, false);
 SWITCHABLE(u8, false);
 SWITCHABLE(u8, true);
 
-// Used in UISettings
-// TODO see if we can move this to uisettings.cpp
 SWITCHABLE(ConfirmStop, true);
 
 #undef SETTING
@@ -86,43 +100,38 @@ SWITCHABLE(ConfirmStop, true);
 
 Values values;
 
+u32 EffectiveJitCodeCacheSizeMiB(u32 configured_size_mib) {
+    if constexpr (!JitCodeCacheSizeConfigurable) {
+        return 128;
+    }
+
+    if (const char* env = std::getenv("EDEN_JIT_CODE_CACHE_MB"); env && *env != '\0') {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(env, &end, 10);
+        if (end != env && *end == '\0') {
+            return static_cast<u32>(std::clamp<u64>(parsed, JitCodeCacheMinMiB, JitCodeCacheMaxMiB));
+        }
+    }
+    return configured_size_mib;
+}
+
 std::string GetTimeZoneString(TimeZone time_zone) {
     const auto time_zone_index = static_cast<std::size_t>(time_zone);
     ASSERT(time_zone_index < Common::TimeZone::GetTimeZoneStrings().size());
 
-    std::string location_name;
-    if (time_zone_index == 0) { // Auto
-#if __cpp_lib_chrono >= 201907L && !defined(MINGW)
-        // Disabled for MinGW -- tzdb always returns Etc/UTC
-        try {
-            const struct std::chrono::tzdb& time_zone_data = std::chrono::get_tzdb();
-            const std::chrono::time_zone* current_zone = time_zone_data.current_zone();
-            std::string_view current_zone_name = current_zone->name();
-            location_name = current_zone_name;
-        } catch (std::runtime_error& runtime_error) {
-            // VCRUNTIME will throw a runtime_error if the operating system's selected time zone
-            // cannot be found
-            location_name = Common::TimeZone::FindSystemTimeZone();
-            LOG_WARNING(Common,
-                        "Error occurred when trying to determine system time zone:\n{}\nFalling "
-                        "back to hour offset \"{}\"",
-                        runtime_error.what(), location_name);
-        }
-#else
-        location_name = Common::TimeZone::FindSystemTimeZone();
-#endif
-    } else {
-        location_name = Common::TimeZone::GetTimeZoneStrings()[time_zone_index];
+    if (time_zone_index != 0) {
+        return Common::TimeZone::GetTimeZoneStrings()[time_zone_index];
     }
-    return location_name;
+    if (auto location = Common::TryGetHostTimeZone()) {
+        return std::move(*location);
+    }
+    return Common::TimeZone::FindSystemTimeZone();
 }
 
-/// Logs every setting's value, modified ones first, hiding the token secrets.
 void LogSettings() {
     std::deque<std::string> settings_list;
     for (auto& [category, settings] : values.linkage.by_category) {
         for (const auto& setting : settings) {
-            // Hide the token secrets, for security reasons.
             if (setting->Id() != values.eden_token.Id() && setting->Id() != values.mcp_token.Id()) {
                 auto const is_default = setting->ToString() == setting->DefaultToString();
                 auto const name = fmt::format(
@@ -140,6 +149,12 @@ void LogSettings() {
     LOG_INFO(Config, "Eden Configuration:");
     for (auto const& e : settings_list)
         LOG_INFO(Config, "{}", e);
+    if (const u16 knobs = values.debug_knobs.GetValue(); knobs != 0) {
+        LOG_WARNING(Config,
+                    "Debug knobs are set to {}. They change how games are emulated; set them to 0 "
+                    "unless a developer asked for this value",
+                    knobs);
+    }
 #define LOG_PATH(NAME) \
     LOG_INFO(Config, #NAME ": {}", Common::FS::PathToUTF8String(Common::FS::GetEdenPath(Common::FS::EdenPath::NAME)))
     LOG_PATH(CacheDir);
@@ -189,8 +204,6 @@ bool IsFastmemEnabled() {
     else if (values.cpu_accuracy.GetValue() == CpuAccuracy::Unsafe)
         return bool(values.cpuopt_unsafe_host_mmu);
 #if defined(__linux__) && defined(ARCHITECTURE_arm64)
-    // Only 4kb systems support host MMU right now
-    // TODO: Support this
     return getpagesize() == 4096;
 #elif !defined(__APPLE__) && !defined(__ANDROID__) && !defined(_WIN32) && !defined(__linux__) && !defined(__FreeBSD__)
     return false;
@@ -258,6 +271,12 @@ NvnHleChoice ResolveNvnHle() {
                         current_program_is_switch2);
 }
 
+bool EmulatedBindlessTable() {
+    const char* const environment = std::getenv("EDEN_NX2_BINDLESS_TABLE");
+    const bool enabled = environment == nullptr || environment[0] != '0';
+    return enabled && current_program_is_switch2 && !ResolveNvnHle().hle;
+}
+
 const char* NvnHleReasonText(NvnHleReason reason) {
     switch (reason) {
     case NvnHleReason::EnvironmentOn:
@@ -265,7 +284,7 @@ const char* NvnHleReasonText(NvnHleReason reason) {
     case NvnHleReason::EnvironmentOff:
         return "EDEN_NX2_NVN_HLE=0";
     case NvnHleReason::SettingHle:
-        return "Graphics path setting: VTX-HLE (NVN)";
+        return "Graphics path setting: NVN (VTX-HLE)";
     case NvnHleReason::SettingEmulated:
         return "Graphics path setting: Emulated GPU";
     case NvnHleReason::NotSwitch2:
@@ -374,6 +393,8 @@ const char* TranslateCategory(Category category) {
 
 void TranslateResolutionInfo(ResolutionSetup setup, ResolutionScalingInfo& info) {
     info.downscale = false;
+    info.down_divisor = 1;
+    info.preserve_guest_dimensions = false;
     switch (setup) {
     case ResolutionSetup::Res1_4X:
         info.up_scale = 1;
@@ -438,10 +459,63 @@ void TranslateResolutionInfo(ResolutionSetup setup, ResolutionScalingInfo& info)
     info.active = info.up_scale != 1 || info.down_shift != 0;
 }
 
-void UpdateRescalingInfo() {
-    const auto setup = values.resolution_setup.GetValue();
-    auto& info = values.resolution_info;
+void TranslateNx2ResolutionInfo(Nx2RenderTarget target, bool docked,
+                                ResolutionScalingInfo& info) {
+    if (target == Nx2RenderTarget::Legacy) {
+        return;
+    }
+    switch (target) {
+    case Nx2RenderTarget::Target720p:
+        info.up_scale = docked ? 1 : 2;
+        info.down_divisor = docked ? 2 : 3;
+        break;
+    case Nx2RenderTarget::Target1080p:
+        info.up_scale = docked ? 3 : 1;
+        info.down_divisor = docked ? 4 : 1;
+        break;
+    case Nx2RenderTarget::Target1440p:
+        info.up_scale = docked ? 1 : 4;
+        info.down_divisor = docked ? 1 : 3;
+        break;
+    case Nx2RenderTarget::Target2160p:
+        info.up_scale = docked ? 3 : 2;
+        info.down_divisor = docked ? 2 : 1;
+        break;
+    default:
+        return;
+    }
+    info.down_shift = 0;
+    while ((info.down_divisor & 1u) == 0) {
+        info.down_divisor >>= 1;
+        ++info.down_shift;
+    }
+    const u32 denominator = info.down_divisor << info.down_shift;
+    info.up_factor = static_cast<f32>(info.up_scale) / denominator;
+    info.down_factor = static_cast<f32>(denominator) / info.up_scale;
+    info.active = info.up_scale != denominator;
+    info.downscale = info.up_scale < denominator;
+    info.preserve_guest_dimensions = true;
+}
+
+std::optional<Nx2RenderTarget> MatchingNx2RenderTarget(ResolutionSetup setup, bool docked) {
+    ResolutionScalingInfo info{};
     TranslateResolutionInfo(setup, info);
+    const u32 scaled = (docked ? 1440u : 1080u) * info.up_scale;
+    const u32 denominator = 1u << info.down_shift;
+    for (const auto& [height, target] : {
+             std::pair{720u, Nx2RenderTarget::Target720p},
+             std::pair{1080u, Nx2RenderTarget::Target1080p},
+             std::pair{1440u, Nx2RenderTarget::Target1440p},
+             std::pair{2160u, Nx2RenderTarget::Target2160p}}) {
+        if (scaled == height * denominator) {
+            return target;
+        }
+    }
+    return std::nullopt;
+}
+
+void UpdateRescalingInfo() {
+    TranslateResolutionInfo(values.resolution_setup.GetValue(), values.resolution_info);
 }
 
 u32 FrameGenMultiplier() {
@@ -467,7 +541,6 @@ size_t FrameGenMaxGenerations() {
 }
 
 void RestoreGlobalState(bool is_powered_on) {
-    // If a game is running, DO NOT restore the global settings state
     if (is_powered_on) {
         return;
     }
@@ -476,7 +549,6 @@ void RestoreGlobalState(bool is_powered_on) {
         reset();
     }
 
-    // Reset per-game flags
     values.use_squashed_iterated_blend = false;
 }
 
@@ -566,4 +638,4 @@ bool IsOpenGL() {
     }
 }
 
-} // namespace Settings
+}

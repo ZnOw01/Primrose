@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/frame_stats.h"
 #include "core/file_sys/errors.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/fsp/fs_i_file.h"
@@ -33,7 +34,7 @@ Result IFile::Read(
     LOG_DEBUG(Service_FS, "called, option={}, offset={:#x}, length={}", option.value, offset,
               size);
 
-    // Read the data from the Storage backend
+    const Common::FrameStats::Scope timing{Common::FrameStats::Cause::FileRead};
     R_RETURN(
         backend->Read(reinterpret_cast<size_t*>(out_size.Get()), offset, out_buffer.data(), size));
 }
@@ -65,4 +66,4 @@ Result IFile::GetSize(Out<s64> out_size) {
     R_RETURN(backend->GetSize(out_size));
 }
 
-} // namespace Service::FileSystem
+}

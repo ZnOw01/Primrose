@@ -21,6 +21,7 @@
 #include "common/frame_stats.h"
 #include "common/cityhash.h"
 #include "common/thread.h"
+#include "video_core/nvn/guest_memory.h"
 #include "video_core/renderer_vulkan/nvn/nvn_upload.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/decode_bc.h"
@@ -50,10 +51,18 @@ VkImageAspectFlags AspectOf(const HostFormat& host) {
     return VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
-/// A small persistent pool for ASTC / BCn decoding and big unswizzles. The replay thread takes part
-/// in the work, so one decode never waits for a worker that is busy with another.
 class DecodePool {
 public:
+    struct Job {
+        const std::function<void(size_t)>* fn{};
+        size_t count{};
+        std::atomic<size_t> next{0};
+        std::mutex mutex;
+        std::condition_variable done_condition;
+        size_t finished{0};
+        std::function<void(size_t)> owned;
+    };
+
     DecodePool() {
         const unsigned hardware = std::thread::hardware_concurrency();
         const unsigned count = std::clamp(hardware / 4, 2u, 6u);
@@ -83,42 +92,54 @@ public:
         auto job = std::make_shared<Job>();
         job->fn = &fn;
         job->count = count;
-        const size_t helpers = (std::min)(count - 1, threads.size());
-        if (helpers > 0) {
-            {
-                std::scoped_lock lock{mutex};
-                for (size_t i = 0; i < helpers; ++i) {
-                    jobs.push_back(job);
-                }
-            }
-            condition.notify_all();
-        }
-        Work(*job);
-        // Every index was claimed; wait for the ones helpers are still working on.
-        std::unique_lock lock{job->mutex};
-        job->done_condition.wait(lock, [&] { return job->finished == job->count; });
+        Queue(job, (std::min)(count - 1, threads.size()));
+        Finish(*job);
+    }
+
+    std::shared_ptr<Job> Start(size_t count, std::function<void(size_t)> fn) {
+        auto job = std::make_shared<Job>();
+        job->owned = std::move(fn);
+        job->fn = &job->owned;
+        job->count = count;
+        Queue(job, (std::min)(count, threads.size()));
+        return job;
+    }
+
+    static void Finish(Job& job) {
+        Work(job);
+        std::unique_lock lock{job.mutex};
+        job.done_condition.wait(lock, [&] { return job.finished == job.count; });
     }
 
 private:
-    struct Job {
-        const std::function<void(size_t)>* fn{};
-        size_t count{};
-        std::atomic<size_t> next{0};
-        std::mutex mutex;
-        std::condition_variable done_condition;
-        size_t finished{0};
-    };
+    void Queue(const std::shared_ptr<Job>& job, size_t helpers) {
+        if (helpers == 0) {
+            return;
+        }
+        {
+            std::scoped_lock lock{mutex};
+            for (size_t i = 0; i < helpers; ++i) {
+                jobs.push_back(job);
+            }
+        }
+        condition.notify_all();
+    }
 
     static void Work(Job& job) {
+        size_t completed = 0;
         for (;;) {
-            const size_t index = job.next.fetch_add(1);
+            const size_t index = job.next.fetch_add(1, std::memory_order_relaxed);
             if (index >= job.count) {
-                return;
+                break;
             }
             (*job.fn)(index);
+            ++completed;
+        }
+        if (completed != 0) {
             std::scoped_lock lock{job.mutex};
-            if (++job.finished == job.count) {
-                job.done_condition.notify_all();
+            job.finished += completed;
+            if (job.finished == job.count) {
+                job.done_condition.notify_one();
             }
         }
     }
@@ -151,7 +172,7 @@ DecodePool& GetDecodePool() {
     return pool;
 }
 
-} // Anonymous namespace
+}
 
 void RunParallel(size_t count, const std::function<void(size_t)>& fn) {
     if (count <= 1) {
@@ -161,6 +182,91 @@ void RunParallel(size_t count, const std::function<void(size_t)>& fn) {
         return;
     }
     GetDecodePool().Execute(count, fn);
+}
+
+ParallelTask::ParallelTask(size_t count, std::function<void(size_t)> fn) {
+    if (count != 0) {
+        job = GetDecodePool().Start(count, std::move(fn));
+    }
+}
+
+ParallelTask::~ParallelTask() {
+    Wait();
+}
+
+void ParallelTask::Wait() {
+    if (job) {
+        DecodePool::Finish(*static_cast<DecodePool::Job*>(job.get()));
+        job.reset();
+    }
+}
+
+namespace {
+template <typename F>
+void ForUploadSlices(size_t size, F&& copy) {
+    constexpr size_t SLICE = 1 << 20;
+    if (size < 4 * SLICE) {
+        if (size != 0) {
+            copy(0, size);
+        }
+        return;
+    }
+    RunParallel(1 + (size - 1) / SLICE, [&](size_t i) {
+        const size_t offset = i * SLICE;
+        copy(offset, (std::min)(SLICE, size - offset));
+    });
+}
+}
+
+void CopyUploadBytes(u8* destination, const u8* source, size_t size) {
+    ForUploadSlices(size, [=](size_t offset, size_t length) {
+        std::memcpy(destination + offset, source + offset, length);
+    });
+}
+
+bool ReadUploadBytes(VC::GuestMemory& memory, u64 address, u8* destination, size_t size) {
+    std::atomic<bool> complete{true};
+    ForUploadSlices(size, [&](size_t offset, size_t length) {
+        if (!memory.Read(address + offset, destination + offset, length)) {
+            complete.store(false, std::memory_order_relaxed);
+        }
+    });
+    return complete.load(std::memory_order_relaxed);
+}
+
+ParallelTask StartUploadRead(std::function<bool(u64, u8*, size_t)> read, u64 address,
+                             u8* destination, size_t size,
+                             std::shared_ptr<std::atomic<bool>> failed) {
+    static constexpr size_t SLICE = size_t{1} << 20;
+    const size_t count = (size + SLICE - 1) / SLICE;
+    return ParallelTask{count, [read = std::move(read), address, destination, size,
+                                failed = std::move(failed)](size_t i) {
+                            const size_t offset = i * SLICE;
+                            if (!read(address + offset, destination + offset,
+                                      (std::min)(SLICE, size - offset))) {
+                                failed->store(true, std::memory_order_relaxed);
+                            }
+                        }};
+}
+
+u64 HashGuestLevel(const Storage& s, const UploadPlan& plan, u32 level, const u8* data, u64 size) {
+    const u32 block_bytes = FormatBlockInfo(s.desc.format).bytes;
+    u64 hash = 0;
+    for (const UploadPiece& piece : plan.pieces) {
+        if (piece.level != level || piece.guest_offset >= size) {
+            continue;
+        }
+        const u64 available = size - piece.guest_offset;
+        const u64 used = plan.linear
+                             ? available
+                             : Tegra::Texture::CalculateSize(true, block_bytes,
+                                                             piece.RowColumns(), piece.rows,
+                                                             piece.slices, piece.tile_h,
+                                                             piece.tile_d);
+        hash = Common::CityHash64WithSeed(reinterpret_cast<const char*>(data + piece.guest_offset),
+                                          static_cast<size_t>((std::min)(used, available)), hash);
+    }
+    return hash;
 }
 
 u64 HashGuestBytes(const u8* data, u64 size) {
@@ -175,7 +281,6 @@ u64 SampleGuestBytes(const u8* data, u64 size, bool batch_lines) {
     if (size <= LINE * LINES) {
         return HashGuestBytes(data, size);
     }
-    // Evenly spaced 64-byte lines, the first and the last one included.
     const u64 last_line = (size - LINE) / LINE;
     if (batch_lines) {
         std::array<u8, LINE * LINES> samples;
@@ -205,7 +310,6 @@ u64 SampleGuestBytesBy(u64 size,
         return Common::CityHash64(reinterpret_cast<const char*>(all.data()),
                                   static_cast<size_t>(size));
     }
-    // The same lines, in the same order, as SampleGuestBytes.
     const u64 last_line = (size - LINE) / LINE;
     if (batch_lines) {
         std::array<u8, LINE * LINES> samples;
@@ -232,10 +336,12 @@ u32 DecodedTexelBytes(const HostFormat& host) {
 }
 
 void DecodeBlocks(const HostFormat& host, const BlockInfo& block, std::span<const u8> blocks,
-                  u32 width, u32 height, u32 slices, std::span<u8> out) {
+                  u32 width, u32 height, u32 slices, std::span<u8> out,
+                  bool parallel) {
     if (VideoCore::Surface::IsPixelFormatASTC(host.pixel_format)) {
         Tegra::Texture::ASTC::Decompress(blocks, width, height, slices, block.width, block.height,
-                                         out);
+                                         out, VideoCore::Surface::IsPixelFormatSRGB(host.pixel_format),
+                                         parallel);
         return;
     }
     VideoCommon::BufferImageCopy copy{};
@@ -244,9 +350,6 @@ void DecodeBlocks(const HostFormat& host, const BlockInfo& block, std::span<cons
     VideoCommon::DecompressBCn(blocks, out, copy, host.pixel_format);
 }
 
-/// EDEN_NX2_NVN_DUMP_ASTC=<dir>: the base level of every decoded ASTC texture of at least 256
-/// texels (TGA, at most 96 files), named by size, format and order, to look at what the decoder
-/// produced.
 static void DumpDecodedLevel(const Storage& s, const UploadPlan& plan, const UploadPiece& piece,
                              const u8* rgba) {
     static const char* const directory = std::getenv("EDEN_NX2_NVN_DUMP_ASTC");
@@ -311,39 +414,59 @@ UploadPlan PlanStorageUpload(const Storage& s, u64 guest_size) {
     }
     const u32 layer_count = plan.linear ? 1 : s.layers;
     const u32 level_count = plan.linear ? 1 : s.levels;
+    if (layer_count == 0 || guest_size == 0) {
+        return plan;
+    }
+    plan.pieces.reserve((std::min<u64>)(u64{layer_count} * level_count, 4096));
     u64 total = 0;
-    for (u32 layer = 0; layer < layer_count; ++layer) {
-        for (u32 level = 0; level < level_count; ++level) {
-            UploadPiece piece{};
-            piece.level = level;
-            piece.layer = layer;
-            piece.width = Mip(s.extent.width, level);
-            piece.height = Mip(s.extent.height, level);
-            piece.depth = s.type == VK_IMAGE_TYPE_3D ? Mip(s.extent.depth, level) : 1u;
-            piece.cols = CeilDiv(piece.width, block.width);
-            piece.rows = CeilDiv(piece.height, block.height);
-            piece.slices = piece.depth;
-            piece.guest_offset = static_cast<u64>(layer) * s.layout.layer_size +
-                                 (plan.linear ? 0 : TextureLevelOffset(s.desc, level));
-            if (piece.guest_offset >= guest_size) {
-                continue;
+    const auto append = [&](UploadPiece piece) {
+        total = (total + 63) / 64 * 64;
+        piece.staging_offset = total;
+        total += piece.staging_size;
+        plan.pieces.push_back(piece);
+    };
+    for (u32 level = 0; level < level_count; ++level) {
+        UploadPiece piece{};
+        piece.level = level;
+        piece.layer = 0;
+        piece.width = Mip(s.extent.width, level);
+        piece.height = Mip(s.extent.height, level);
+        piece.depth = s.type == VK_IMAGE_TYPE_3D ? Mip(s.extent.depth, level) : 1u;
+        piece.cols = CeilDiv(piece.width, block.width);
+        piece.rows = CeilDiv(piece.height, block.height);
+        piece.slices = piece.depth;
+        piece.guest_offset = plan.linear ? 0 : TextureLevelOffset(s.desc, level);
+        if (piece.guest_offset >= guest_size) {
+            continue;
+        }
+        TextureLevelTiles(s.desc, level, piece.tile_h, piece.tile_d);
+        piece.stride_alignment = TextureLevelStrideAlignment(s.desc, level);
+        switch (plan.decode) {
+        case UploadPlan::Decode::None:
+            piece.staging_size = static_cast<u64>(piece.cols) * block.bytes * piece.rows *
+                                 piece.slices;
+            break;
+        case UploadPlan::Decode::Astc:
+        case UploadPlan::Decode::Bcn:
+            piece.staging_size = static_cast<u64>(piece.width) * piece.height * piece.slices *
+                                 converted_bytes;
+            break;
+        }
+        append(piece);
+    }
+    const size_t mip_count = plan.pieces.size();
+    for (u32 layer = 1; layer < layer_count && mip_count != 0; ++layer) {
+        const u64 base = u64{layer} * s.layout.layer_size;
+        if (base >= guest_size) {
+            break;
+        }
+        for (size_t i = 0; i < mip_count; ++i) {
+            UploadPiece piece = plan.pieces[i];
+            if (piece.guest_offset < guest_size - base) {
+                piece.layer = layer;
+                piece.guest_offset += base;
+                append(piece);
             }
-            TextureLevelTiles(s.desc, level, piece.tile_h, piece.tile_d);
-            switch (plan.decode) {
-            case UploadPlan::Decode::None:
-                piece.staging_size = static_cast<u64>(piece.cols) * block.bytes * piece.rows *
-                                     piece.slices;
-                break;
-            case UploadPlan::Decode::Astc:
-            case UploadPlan::Decode::Bcn:
-                piece.staging_size = static_cast<u64>(piece.width) * piece.height * piece.slices *
-                                     converted_bytes;
-                break;
-            }
-            total = (total + 63) / 64 * 64;
-            piece.staging_offset = total;
-            total += piece.staging_size;
-            plan.pieces.push_back(piece);
         }
     }
     plan.staging_size = total;
@@ -351,7 +474,7 @@ UploadPlan PlanStorageUpload(const Storage& s, u64 guest_size) {
 }
 
 void FillStorageUpload(const Storage& s, const UploadPlan& plan, const u8* guest, u64 guest_size,
-                       u8* staging, UploadStats* stats) {
+                       u8* staging, UploadStats* stats, bool parallel) {
     const BlockInfo block = FormatBlockInfo(s.desc.format);
     const auto begin = std::chrono::steady_clock::now();
     const auto fill = [&](size_t index) {
@@ -365,7 +488,6 @@ void FillStorageUpload(const Storage& s, const UploadPlan& plan, const u8* guest
             block_destination = blocks.data();
         }
         if (plan.linear) {
-            // Rows at the texture's pitch; the copy reads the pitch straight from the guest bytes.
             const u64 pitch = s.layout.layer_size / (std::max)(piece.height, 1u);
             std::memset(block_destination, 0, static_cast<size_t>(block_bytes));
             for (u32 row = 0; row < piece.rows; ++row) {
@@ -379,8 +501,8 @@ void FillStorageUpload(const Storage& s, const UploadPlan& plan, const u8* guest
             }
         }
         if (!plan.linear) {
-            // The unswizzle reads whole GOBs: a storage that stops short of the last one is padded.
-            const u64 needed = Tegra::Texture::CalculateSize(true, block.bytes, piece.cols,
+            const u64 needed = Tegra::Texture::CalculateSize(true, block.bytes,
+                                                             piece.RowColumns(),
                                                              piece.rows, piece.slices,
                                                              piece.tile_h, piece.tile_d);
             const u64 available = guest_size - piece.guest_offset;
@@ -393,18 +515,21 @@ void FillStorageUpload(const Storage& s, const UploadPlan& plan, const u8* guest
             }
             Tegra::Texture::UnswizzleTexture(
                 std::span<u8>{block_destination, static_cast<size_t>(block_bytes)}, input,
-                block.bytes, piece.cols, piece.rows, piece.slices, piece.tile_h, piece.tile_d, 0,
-                true);
+                block.bytes, piece.cols, piece.rows, piece.slices, piece.tile_h, piece.tile_d,
+                piece.stride_alignment, !s.desc.maxwell_gob_layout);
         }
         if (plan.decode != UploadPlan::Decode::None) {
             DecodeBlocks(s.host, block, blocks, piece.width, piece.height, piece.slices,
-                         std::span<u8>{destination, static_cast<size_t>(piece.staging_size)});
+                         std::span<u8>{destination, static_cast<size_t>(piece.staging_size)},
+                         parallel);
             DumpDecodedLevel(s, plan, piece, destination);
         }
     };
-    // Plain copies are memory-bound and small: only decodes and big unswizzles fan out.
-    const bool heavy = plan.decode != UploadPlan::Decode::None || plan.staging_size >= (u64{1} << 20);
-    if (heavy) {
+    constexpr u64 MinParallelDecode = u64{32} << 10;
+    const bool heavy = plan.staging_size >= (plan.decode != UploadPlan::Decode::None
+                                                 ? MinParallelDecode
+                                                 : u64{1} << 20);
+    if (heavy && parallel) {
         RunParallel(plan.pieces.size(), fill);
     } else {
         for (size_t i = 0; i < plan.pieces.size(); ++i) {
@@ -442,4 +567,4 @@ std::vector<VkBufferImageCopy> MakeUploadRegions(const Storage& s, const UploadP
     return regions;
 }
 
-} // namespace Vulkan::Nvn
+}

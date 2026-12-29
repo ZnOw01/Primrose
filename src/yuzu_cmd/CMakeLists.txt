@@ -7,13 +7,9 @@
 # SPDX-FileCopyrightText: 2018 yuzu Emulator Project
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-# Credits to Samantas5855 and others for this function.
 function(create_resource file output filename)
-    # Read hex data from file
     file(READ ${file} filedata HEX)
-    # Convert hex data for C compatibility
     string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," filedata ${filedata})
-    # Write data to output file
     set(RESOURCES_DIR "${PROJECT_BINARY_DIR}/dist" PARENT_SCOPE)
     file(WRITE "${PROJECT_BINARY_DIR}/dist/${output}" "const unsigned char ${filename}[] = {${filedata}};\nconst unsigned ${filename}_size = sizeof(${filename});\n")
 endfunction()
@@ -58,33 +54,35 @@ target_include_directories(yuzu-cmd PRIVATE ${RESOURCES_DIR})
 
 target_link_libraries(yuzu-cmd PRIVATE SDL3::SDL3)
 
+if(ENABLE_QT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(yuzu-cmd PRIVATE
+        ../yuzu/render/performance_overlay.cpp ../yuzu/render/performance_overlay.h
+        ../yuzu/render/perf_metrics.h
+        ../yuzu/render/perf_overlay_layout.h
+        ../yuzu/render/perf_sampler.cpp ../yuzu/render/perf_sampler.h)
+    target_link_libraries(yuzu-cmd PRIVATE Qt6::Widgets)
+    target_compile_definitions(yuzu-cmd PRIVATE EGLANTINE_BENCHMARK_OVERLAY)
+    set_target_properties(yuzu-cmd PROPERTIES AUTOMOC ON)
+endif()
+
 if(UNIX AND NOT APPLE)
     install(TARGETS yuzu-cmd)
 endif()
 
 if(WIN32)
-    # compile as a win32 gui application instead of a console application
-    if(MSVC)
-        # SDL's main implementation provides wmain when UNICODE is defined, which src/CMakeLists.txt
-        # does for cl.exe but not for clang-cl; forcing mainCRTStartup failed to link with cl.exe.
-        if(CXX_CLANG)
-            set(YUZU_CMD_ENTRY mainCRTStartup)
-        else()
-            set(YUZU_CMD_ENTRY wmainCRTStartup)
-        endif()
-        set_target_properties(yuzu-cmd PROPERTIES LINK_FLAGS_RELEASE "/SUBSYSTEM:WINDOWS /ENTRY:${YUZU_CMD_ENTRY}")
-    elseif(MINGW)
-        set_target_properties(yuzu-cmd PROPERTIES LINK_FLAGS_RELEASE "-Wl,--subsystem,windows")
-    endif()
+    set_target_properties(yuzu-cmd PROPERTIES LINK_FLAGS_RELEASE "/SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup")
 endif()
 
 create_target_directory_groups(yuzu-cmd)
 
-# needed for vma
 if (NOT MSVC)
     target_compile_options(yuzu-cmd PRIVATE
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-conversion>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-variable>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-parameter>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>)
+endif()
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_options(yuzu-cmd PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 endif()

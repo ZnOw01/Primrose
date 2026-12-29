@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include "common/common_types.h"
 #include "common/vector_math.h"
 #include "common/typed_address.h"
@@ -18,11 +20,11 @@ class KProcess;
 
 namespace Core {
 class System;
-} // namespace Core
+}
 
 namespace Core::HID {
 class EmulatedConsole;
-} // namespace Core::HID
+}
 
 namespace Service::HID {
 class SevenSixAxis final : public ControllerBase {
@@ -30,24 +32,23 @@ public:
     explicit SevenSixAxis(Core::System& system_);
     ~SevenSixAxis() override;
 
-    // Called when the controller is initialized
     void OnInit() override;
 
-    // When the controller is released
     void OnRelease() override;
 
-    // When the controller is requesting an update for the shared memory
     void OnUpdate(const Core::Timing::CoreTiming& core_timing) override;
 
-    // Called on InitializeSevenSixAxisSensor
     void SetTransferMemoryAddress(Common::ProcessAddress t_mem, Kernel::KProcess* owner);
 
-    // Called on ResetSevenSixAxisSensorTimestamp
+    void ClearTransferMemory();
+
+    void ReleaseProcess(u64 process_id);
+
     void ResetTimestamp();
 
 private:
     struct SevenSixAxisState {
-        INSERT_PADDING_WORDS(2); // unused
+        INSERT_PADDING_WORDS(2);
         u64 timestamp{};
         u64 sampling_number{};
         u64 unknown{};
@@ -65,9 +66,11 @@ private:
 
     SevenSixAxisState next_seven_sixaxis_state{};
     Common::ProcessAddress transfer_memory{};
+    std::mutex transfer_memory_mutex;
     Kernel::KProcess* transfer_memory_owner{};
+    u64 transfer_memory_owner_id{};
     Core::HID::EmulatedConsole* console = nullptr;
 
     Core::System& system;
 };
-} // namespace Service::HID
+}
